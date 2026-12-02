@@ -11,7 +11,7 @@ These are eager: they realize their input, compute on the host in
 meant for the small matrices of analysis and initialization, not for the
 inner loop of a model.
 
-The routines are molina's (`molina.dense`, the linear algebra package
+The routines are molina's (`molina.dense`, the linear algebra split out
 of the same author's MojoDEC); this module converts tensors to and from
 its `RealArray`.
 """

@@ -28,8 +28,7 @@ aggressive fusion) and replaces the implementation underneath.
 All tooling runs through pixi (linux-64 only):
 
 ```sh
-pixi install                 # Mojo 1.3 nightly
-pixi run molina              # link ../MojoDEC/molina into build/deps (test and package run it)
+pixi install                 # Mojo 1.3 nightly, and molina built from git
 pixi run test                # every tests/test_*.mojo
 pixi run test tests/test_view.mojo   # one file
 pixi run format              # mojo format
@@ -47,19 +46,24 @@ MINIGRAD_DEBUG=2 build/mlp   # print every kernel run (and MiniJit replay step),
 MINIGRAD_THREADS=1 build/mlp # cap the threads of every kernel
 ```
 
-Tests import `tests/helpers.mojo`, so they need `-I tests` as well, and
-`minigrad.linalg` needs `-I build/deps` (`tests/run_all.sh` passes
-both).
+Tests import `tests/helpers.mojo`, so they need `-I tests` as well
+(`tests/run_all.sh` passes it).
 
 ## Tech stack
 
 - Mojo 1.3 (nightly), managed with pixi. The engine has no other
   dependencies: no MAX, no Python, no C compiler at run time.
-  `minigrad.linalg` uses molina's dense routines, compiled from source:
-  molina is the linear algebra package in the MojoDEC repository
-  (`$MOLINA_PATH`, default `../MojoDEC/molina`, linked into
-  `build/deps` by `pixi run molina`). molina needs no MAX (its
-  parallel loops run on its own POSIX-threads pool). The
+  `minigrad.linalg` uses the dense routines of molina
+  (https://github.com/bpr/molina, a sibling checkout at `../molina`),
+  the linear algebra split out of MojoDEC. `pixi.toml` takes it as a
+  git dependency pinned to a commit (`rev`); pixi (0.84 or newer)
+  compiles it with the Mojo that `[workspace.build-variants]
+  mojo-compiler` names, which must equal the locked `mojo` (a `.mojoc`
+  loads only in the compiler that built it: move the two together),
+  and installs `molina.mojoc` into the environment, so no `-I` is
+  needed. To work on both at once, set the dependency to `{ path =
+  "../molina" }` locally and don't commit that. molina needs no MAX
+  (its parallel loops run on its own POSIX-threads pool). The
   Python bindings use the pixi environment's Python and NumPy (NumPy is
   optional for the package itself).
 - Stdlib sources: `~/src/mojo/repos/modular/Mojo/stdlib/std`
@@ -190,7 +194,7 @@ Design points that span several files:
   (pivoted LU, Cholesky, `tred2`/`tql2` `eigh`): tensors go to
   `RealArray` by `tolist`, and back by `Tensor.from_list`. It replaced a
   copy of MojoDEC's `dense.mojo` (same bits); fixes go to molina, in
-  `../MojoDEC`.
+  `../molina`, with its tests; then move `rev`.
 - **`MiniJit` replays a tape** recorded in `runtime().tape` while
   `recording` is set: kernels (from `schedule._run`), gathers, and copies
   (`_record` in `tensor.mojo`), by buffer id. Captured buffers are held
@@ -329,6 +333,6 @@ Each of these cost a debugging session.
 ## Working alongside other sessions
 
 Other sessions run Mojo builds and tests in the sibling projects
-(`../MojoDEC`, `../proptest`) at the same time. Never kill processes by
+(`../MojoDEC`, `../molina`, `../proptest`) at the same time. Never kill processes by
 name or pattern (`pkill -f mojo`, `kill $(pgrep ...)`): kill only a PID
 this session started, and run anything that might hang under `timeout`.
