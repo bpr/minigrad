@@ -70,6 +70,16 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 - Language docs and changelog: `~/src/mojo/repos/modular/Mojo/docs`
   (`docs/site/reference/cheat-sheets/` is the fastest way in; check
   these when unsure of an API, the language changes monthly).
+- Modular's official agent skills
+  ([modular/skills](https://github.com/modular/skills)) are cloned at
+  `~/src/mojo/repos/skills` and linked into `~/.claude/skills/`;
+  elsewhere, install them with `npx skills add modular/skills`.
+  `mojo-syntax` corrects outdated Mojo: read it before writing Mojo here;
+  `mojo-python-interop` covers the extension module in `python/minigrad/`.
+  This repository's own skills, `.claude/skills/mojo-code-style` and
+  `.claude/skills/mojo-docstring-style`, apply Modular's stdlib code and
+  docstring style guides with this project's exceptions; other agents can
+  read their `SKILL.md` files directly.
 
 ## Project layout
 
@@ -295,6 +305,10 @@ Each of these cost a debugging session.
 
 ## Coding standards
 
+- Follow Modular's stdlib code and docstring style guides as
+  `.claude/skills/mojo-code-style/SKILL.md` and
+  `.claude/skills/mojo-docstring-style/SKILL.md` apply them here: they
+  hold the current guides and list where this project departs from them.
 - Use American spelling everywhere.
 - Return a small struct with named fields rather than a tuple.
 - Public symbols get Google-style doc strings (`Args:`, `Returns:`,

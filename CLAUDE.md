@@ -11,6 +11,14 @@ AGENTS.md.
 
 ## Workflow
 
+- Load the `mojo-syntax` skill before writing or reviewing Mojo, together
+  with this repository's `mojo-code-style` skill, and
+  `mojo-docstring-style` for doc strings. Add `mojo-python-interop` for
+  the extension module in `python/minigrad/`. The Modular skills are
+  installed from `~/src/mojo/repos/skills` by symlinks in
+  `~/.claude/skills/`; `git pull` there to update them. The style skills
+  live in `.claude/skills/` and say how to refresh their copies of the
+  guides.
 - Run single test files while iterating (`pixi run test tests/test_x.mojo`);
   run `pixi run test` before calling a change done.
 - Build to a binary and run it under `timeout` rather than `mojo run`
@@ -34,6 +42,9 @@ AGENTS.md.
 | Question | Where |
 |---|---|
 | Commands, layout, conventions, Mojo traps | AGENTS.md |
+| Current Mojo syntax and idioms | `mojo-syntax` skill |
+| Code style | `mojo-code-style` skill |
+| Doc string style | `mojo-docstring-style` skill |
 | How a computation flows, and why it is built this way | `docs/architecture.md` |
 | What is next, and what was rejected | `docs/plan.md` |
 | Where minigrad differs from tinygrad | `docs/differences-from-tinygrad.md` |
