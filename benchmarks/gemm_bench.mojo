@@ -8,7 +8,6 @@ the median and best time over REPEATS runs (default 21) and the best
 rate in GFLOPS.
 """
 
-from std.memory import unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 from std.sys import argv
 from std.time import perf_counter_ns
@@ -46,7 +45,6 @@ def _time(
     var bj = _arange(m, k) if transposed_b else _arange(m, 1)
     var times = List[Int]()
     for _ in range(repeats):
-        unsafe_memset_zero(c, n * m)
         var t0 = perf_counter_ns()
         gemm[DType.float32](
             BytePtr(unsafe_from_address=Int(c)),

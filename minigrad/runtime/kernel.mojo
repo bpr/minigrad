@@ -1262,7 +1262,6 @@ def run_plan(
     """
     var rt = runtime()
     if plan.gemm:
-        unsafe_memset_zero(out_ptr, plan.out_size * plan.dtype.itemsize())
         var p = Int(Pointer(to=plan))
         var c = Int(out_ptr)
         var a = Int(ins[plan.gemm_a])

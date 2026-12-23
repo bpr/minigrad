@@ -458,7 +458,10 @@ is the answer to that, and `gemm` is the answer where it matters most.
 `gemm` (`minigrad/runtime/gemm.mojo`) is a Goto/BLIS-style kernel: pack
 blocks through the offset tables, accumulate tiles of the output in
 vector registers with fused multiply-adds, split the work over the
-thread pool (by columns where it can, so B is packed once). A tile is
+thread pool (by columns where it can, so B is packed once). The first
+block of terms stores its sums and later ones add to them, so nobody
+clears the output first. Weights stored `(out, in)`, as in `x @ w.T`,
+are packed by transposing squares of them in registers. A tile is
 two vectors wide and as tall as the registers allow: 8 rows with
 AVX-512's 32 registers, 4 with AVX2's 16 (8 rows spill there, and ran
 at 60% of the speed). On the development machine (Ryzen 7 9800X3D,

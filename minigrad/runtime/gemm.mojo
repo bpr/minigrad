@@ -2,7 +2,7 @@
 
 `gemm` computes a contraction of two operands,
 
-    C[ci[i] + cj[j]] += sum_k A[ai[i] + ak[k]] * B[bk[k] + bj[j]]
+    C[ci[i] + cj[j]] = sum_k A[ai[i] + ak[k]] * B[bk[k] + bj[j]]
 
 where every operand is addressed through *offset tables*: the element for
 row `i` and column `j` lives at `row_offset[i] + col_offset[j]`. A plain
@@ -312,6 +312,68 @@ def _pack_runs[
     return True
 
 
+@always_inline
+def _pack_columns[
+    dt: DType, bdt: DType, NR: Int
+](
+    dst: Pointer[Scalar[dt], MutUntrackedOrigin],
+    b: Pointer[Scalar[bdt], MutUntrackedOrigin],
+    kc: Int,
+    bj: _IntPtr,
+    nr: Int,
+):
+    """Packs the `kc` by `nr` panel of B at columns `bj` into `dst` (`NR`
+    elements per row), when a column's terms are consecutive from `b` on:
+    weights stored `(out, in)`, as in `x @ w.T`. Squares of `W` columns by
+    `W` terms are transposed in registers."""
+    comptime W = simd_width_of[dt]()
+    comptime HALF = W // 2
+    var j = 0
+    while j + W <= nr:
+        var k = 0
+        while k + W <= kc:
+            var v = Array[SIMD[dt, W], W](fill=SIMD[dt, W](0))
+            comptime for i in range(W):
+                v[i] = (
+                    b.unsafe_offset(bj[unsafe_offset=j + i])
+                    .unsafe_load[width=W, alignment=1](k)
+                    .cast[dt]()
+                )
+            # Interleaving the first half of the rows with the second is a
+            # rotation of the bits of an element's place in the square: after
+            # log2(W) of them, rows and columns have changed places.
+            comptime for _ in range(_log2(W)):
+                var u = Array[SIMD[dt, W], W](fill=SIMD[dt, W](0))
+                comptime for i in range(HALF):
+                    var both = v[i].interleave(v[i + HALF])
+                    u[2 * i] = both.slice[W, offset=0]()
+                    u[2 * i + 1] = both.slice[W, offset=W]()
+                v = u^
+            comptime for i in range(W):
+                dst.unsafe_store((k + i) * NR + j, v[i])
+            k += W
+        for i in range(W):
+            var column = b.unsafe_offset(bj[unsafe_offset=j + i])
+            for t in range(k, kc):
+                dst[unsafe_offset=t * NR + j + i] = column[
+                    unsafe_offset=t
+                ].cast[dt]()
+        j += W
+    while j < nr:
+        var column = b.unsafe_offset(bj[unsafe_offset=j])
+        for t in range(kc):
+            dst[unsafe_offset=t * NR + j] = column[unsafe_offset=t].cast[dt]()
+        j += 1
+
+
+def _log2(n: Int) -> Int:
+    """The exponent of a power of two."""
+    var e = 0
+    while 1 << e < n:
+        e += 1
+    return e
+
+
 @fieldwise_init
 struct _Job(Copyable):
     """One thread's share of a `gemm`: rows `[i_lo, i_hi)` and columns
@@ -425,7 +487,7 @@ def _block_dots[dt: DType, bdt: DType](job: _Job):
             for r in range(rows):
                 var crow = c.unsafe_offset(ci[unsafe_offset=i + r])
                 for q in range(nj):
-                    crow[unsafe_offset=cj[unsafe_offset=j + q]] += tile[
+                    crow[unsafe_offset=cj[unsafe_offset=j + q]] = tile[
                         unsafe_offset=r * DOT_COLS + q
                     ]
             j += nj
@@ -435,8 +497,11 @@ def _block_dots[dt: DType, bdt: DType](job: _Job):
 
 
 def _block[dt: DType, bdt: DType](job: _Job):
-    """Adds the contraction into the job's rows and columns of C. B is
-    stored as `bdt` and converted to `dt` as it is packed."""
+    """Computes the job's rows and columns of C. B is stored as `bdt` and
+    converted to `dt` as it is packed.
+
+    The first block of terms stores its sums in C and the others add
+    theirs, so that C need not be cleared before."""
     comptime W = simd_width_of[dt]()
     comptime NR = NV * W
     comptime NC = NC_VECTORS * W
@@ -496,6 +561,7 @@ def _block[dt: DType, bdt: DType](job: _Job):
             )
             var ak = _IntPtr(unsafe_from_address=job.ak).unsafe_offset(kp)
             var bk = _IntPtr(unsafe_from_address=job.bk).unsafe_offset(kp)
+            var bk_unit = _is_unit(bk, kc)
             # Pack B[kp:kp+kc, jc:jc+nc] into panels of NR columns, kc by
             # NR each, padding the last panel with zeros.
             for p in range(jpanels):
@@ -523,6 +589,15 @@ def _block[dt: DType, bdt: DType](job: _Job):
                     if _pack_runs[dt, bdt, NR](
                         dst, b, bk, kc, bj.unsafe_offset(j0), nr, last_b, runs
                     ):
+                        continue
+                    if bk_unit:
+                        _pack_columns[dt, bdt, NR](
+                            dst,
+                            b.unsafe_offset(bk[unsafe_offset=0]),
+                            kc,
+                            bj.unsafe_offset(j0),
+                            nr,
+                        )
                         continue
                     for k in range(kc):
                         var row = b.unsafe_offset(bk[unsafe_offset=k])
@@ -640,15 +715,19 @@ def _block[dt: DType, bdt: DType](job: _Job):
                                     cj[unsafe_offset=j0]
                                 )
                                 comptime for v in range(NV):
-                                    dst.unsafe_store(
-                                        v * W,
-                                        dst.unsafe_load[width=W, alignment=1](
-                                            v * W
-                                        )
-                                        + trow.unsafe_load[
+                                    var sum = trow.unsafe_load[
+                                        width=W, alignment=1
+                                    ](v * W)
+                                    if kp > 0:
+                                        sum += dst.unsafe_load[
                                             width=W, alignment=1
-                                        ](v * W),
-                                    )
+                                        ](v * W)
+                                    dst.unsafe_store(v * W, sum)
+                            elif kp == 0:
+                                for j in range(nr):
+                                    crow[
+                                        unsafe_offset=cj[unsafe_offset=j0 + j]
+                                    ] = trow[unsafe_offset=j]
                             else:
                                 for j in range(nr):
                                     crow[
@@ -746,8 +825,8 @@ def _gemv_strip[
     cj: _IntPtr,
     j: Int,
 ):
-    """Adds `sum_k arow[k] * b[bk[k] + v]` for the `V * W` consecutive
-    columns at `b` into C's row `crow`, at columns `j ..` of `cj`."""
+    """Stores `sum_k arow[k] * b[bk[k] + v]` for the `V * W` consecutive
+    columns at `b` in C's row `crow`, at columns `j ..` of `cj`."""
     comptime W = simd_width_of[dt]()
     var acc = Array[SIMD[dt, W], V](fill=SIMD[dt, W](0))
     for k in range(nk):
@@ -759,7 +838,7 @@ def _gemv_strip[
             )
     comptime for v in range(V):
         comptime for l in range(W):
-            crow[unsafe_offset=cj[unsafe_offset=j + v * W + l]] += acc[v][l]
+            crow[unsafe_offset=cj[unsafe_offset=j + v * W + l]] = acc[v][l]
 
 
 def _gemv[dt: DType, bdt: DType](job: _Job):
@@ -791,7 +870,7 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
             for i in range(ni):
                 c[
                     unsafe_offset=ci[unsafe_offset=i] + cj_lo[unsafe_offset=j]
-                ] += _dot[dt, bdt](a.unsafe_offset(i * nk), col, nk)
+                ] = _dot[dt, bdt](a.unsafe_offset(i * nk), col, nk)
         return
     if _is_unit(bj_lo, nj):
         # Strips of columns, their sums in registers across all the
@@ -817,7 +896,7 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
                         arow[unsafe_offset=k]
                         * col[unsafe_offset=bk[unsafe_offset=k]].cast[dt]()
                     )
-                crow[unsafe_offset=cj_lo[unsafe_offset=j]] += sum
+                crow[unsafe_offset=cj_lo[unsafe_offset=j]] = sum
                 j += 1
         return
     for i in range(ni):
@@ -831,7 +910,7 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
                     arow[unsafe_offset=k]
                     * base[unsafe_offset=bk[unsafe_offset=k]].cast[dt]()
                 )
-            crow[unsafe_offset=cj_lo[unsafe_offset=j]] += s
+            crow[unsafe_offset=cj_lo[unsafe_offset=j]] = s
 
 
 def _gemv_task[dt: DType, bdt: DType](ctx: Int, i: Int):
@@ -932,7 +1011,7 @@ def gemm[
     bj: List[Int],
     threads: Int,
 ):
-    """Adds a contraction of A and B into C; see the module docstring.
+    """Computes a contraction C of A and B; see the module docstring.
 
     B may be stored in a narrower type `bdt` (16-bit floats, `int8`): it
     is converted to `dt` as it is read, never copied whole.
@@ -942,7 +1021,7 @@ def gemm[
     columns makes more tiles.
 
     Args:
-        c: The output; the elements addressed must be initialized.
+        c: The output. What it held is overwritten.
         ci: The offset of each of the I rows of C, in elements.
         cj: The offset of each of the J columns of C.
         a: The first operand.
@@ -958,7 +1037,14 @@ def gemm[
     var ni = len(ci)
     var nj = len(cj)
     var nk = len(ak)
-    if ni == 0 or nj == 0 or nk == 0:
+    if ni == 0 or nj == 0:
+        return
+    if nk == 0:
+        # A sum of no terms.
+        var pc = c.unsafe_bitcast[Scalar[dt]]()
+        for i in ci:
+            for j in cj:
+                pc[unsafe_offset=i + j] = 0
         return
     if ni <= GEMV_ROWS:
         _gemv_all[dt, bdt](c, ci, cj, a, ai, ak, b, bk, bj, threads)

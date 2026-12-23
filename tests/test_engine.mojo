@@ -483,15 +483,17 @@ def _gemm_check(
     threads: Int,
 ) raises:
     """`gemm` on these tables against a plain loop, with B exactly
-    `b_size` elements, so that its last windows end at its last element."""
+    `b_size` elements, so that its last windows end at its last element.
+    What C held before must not matter, nor change where nothing is
+    computed."""
     var a = List[Float32](capacity=a_size)
     for i in range(a_size):
         a.append(Float32((i * 37) % 23) * 0.25 - 2.0)
     var b = List[Float32](capacity=b_size)
     for i in range(b_size):
         b.append(Float32((i * 11) % 19) * 0.125 - 1.0)
-    var c = List[Float32](length=c_size, fill=0.0)
-    var expect = List[Float64](length=c_size, fill=0.0)
+    var c = List[Float32](length=c_size, fill=7.0)
+    var expect = List[Float64](length=c_size, fill=7.0)
     for i in range(len(ci)):
         for j in range(len(cj)):
             var sum = 0.0
@@ -523,6 +525,42 @@ def _arange(n: Int, step: Int) -> List[Int]:
     for i in range(n):
         out.append(i * step)
     return out^
+
+
+def test_gemm_layouts() raises:
+    """Matrix products with B stored either way, for sizes that take each
+    path: few rows, whole and partial panels, and more terms than one
+    block has."""
+    var sizes: List[Tuple[Int, Int, Int]] = [
+        (1, 70, 37),
+        (3, 33, 100),
+        (5, 50, 19),
+        (8, 48, 16),
+        (41, 131, 77),
+        (64, 97, 600),
+        (40, 7, 3),
+        (6, 20, 0),
+    ]
+    for size in sizes:
+        var n = size[0]
+        var m = size[1]
+        var k = size[2]
+        for transposed in [False, True]:
+            for scattered in [False, True]:
+                # Scattered: C stored transposed.
+                for threads in [1, 4]:
+                    _gemm_check(
+                        _arange(n, 1) if scattered else _arange(n, m),
+                        _arange(m, n) if scattered else _arange(m, 1),
+                        _arange(n, k),
+                        _arange(k, 1),
+                        _arange(k, 1) if transposed else _arange(k, m),
+                        _arange(m, k) if transposed else _arange(m, 1),
+                        n * k + 1,
+                        k * m + 1,
+                        n * m + 1,
+                        threads,
+                    )
 
 
 def test_gemm_convolution_tables() raises:
