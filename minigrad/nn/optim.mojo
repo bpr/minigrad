@@ -164,8 +164,12 @@ struct Adam(Movable):
         self.b2 = b2
         self.eps = eps
         self.weight_decay = weight_decay
-        self.b1_t = Tensor.full([], 1.0).contiguous().realize()
-        self.b2_t = Tensor.full([], 1.0).contiguous().realize()
+        # Beside the parameters: every operand must be on one device.
+        var one = Tensor.full([], 1.0)
+        if len(self.params) > 0:
+            one = one.to(self.params[0].device())
+        self.b1_t = one.contiguous().realize()
+        self.b2_t = one.contiguous().realize()
         self.m = List[Tensor]()
         self.v = List[Tensor]()
         for p in self.params:

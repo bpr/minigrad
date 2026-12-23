@@ -19,6 +19,7 @@ functions that write the kernel's output.
 from std.math import exp, log, sin, sqrt, trunc
 from std.memory import bitcast, unsafe_memcpy
 from std.sys import simd_width_of
+from std.utils.numerics import min_finite
 
 from minigrad.dtype import DT
 from minigrad.graph import (
@@ -605,7 +606,7 @@ def _fill_identity[dt: DType](rop: Int, o: BytePtr, n: Int):
         comptime if dt.is_floating_point():
             v = Scalar[dt](-1.0) / Scalar[dt](0.0)
         else:
-            v = Scalar[dt].MIN
+            v = min_finite[dt]()
     for i in range(n):
         po[unsafe_offset=i] = v
 

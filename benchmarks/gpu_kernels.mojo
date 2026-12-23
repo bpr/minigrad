@@ -1,0 +1,74 @@
+"""Times elementwise kernels, reductions, and a convolution on the CPU and
+the GPU, each the best of several runs after the first, which compiles.
+
+The activations are larger than the GPU's cache, as in training.
+
+Run: `mojo run -I . benchmarks/gpu_kernels.mojo`. Takes about 1 GB on
+each.
+"""
+
+from std.time import perf_counter_ns
+
+from minigrad.device import Device
+from minigrad.runtime.cuda import cuda
+from minigrad.tensor import Tensor
+
+
+def _best(f: Some[def() raises -> Tensor]) raises -> Float64:
+    """The least time of a run, in milliseconds."""
+    var best = 1e30
+    for i in range(8):
+        cuda()[].wait()
+        var t = perf_counter_ns()
+        var y = f().realize()
+        cuda()[].wait()
+        if i > 0:
+            best = min(best, Float64(perf_counter_ns() - t) / 1e6)
+        _ = y^
+    return best
+
+
+def main() raises:
+    var a = Tensor.randn(256, 64, 32, 32).realize()
+    var b = Tensor.randn(256, 64, 32, 32).realize()
+    var small = Tensor.randn(256, 512).realize()
+    var image = Tensor.randn(32, 64, 32, 32).realize()
+    var weight = Tensor.randn(64, 64, 3, 3).realize()
+    print("milliseconds (CPU, GPU, ratio); activations 256 x 64 x 32 x 32")
+    for k in range(8):
+        var name = String()
+        var times = List[Float64]()
+        for device in [Device.CPU, Device.CUDA]:
+            var x = a.to(device).realize()
+            var y = b.to(device).realize()
+            var s = small.to(device).realize()
+            var im = image.to(device).realize()
+            var w = weight.to(device).realize()
+
+            def run() raises {ref name, imm} -> Tensor:
+                if k == 0:
+                    name = "relu"
+                    return x.relu()
+                if k == 1:
+                    name = "momentum update"
+                    return x * 0.9 + y * 0.1
+                if k == 2:
+                    name = "exp, log, sin"
+                    return x.exp() + (x * x + 1.0).log() + x.sin()
+                if k == 3:
+                    name = "sum of all"
+                    return (x * y).sum()
+                if k == 4:
+                    name = "mean per channel"
+                    return x.mean(0, 2, 3)
+                if k == 5:
+                    name = "sum over the batch"
+                    return x.sum(0)
+                if k == 6:
+                    name = "softmax 256 x 512"
+                    return s.softmax()
+                name = "conv 3 x 3, batch 32"
+                return im.conv2d(w, padding=1)
+
+            times.append(_best(run))
+        print(name, times[0], times[1], times[0] / times[1])

@@ -59,6 +59,30 @@ assignment; it broke `BatchNorm`, whose `bias` and `running_mean` are both
 "three zeros".) The cost is that an optimizer step writes parameters to
 fresh memory from the pool rather than over the old values.
 
+### Every node has a device
+
+A node is on the device of its inputs; `COPY`, which `Tensor.to` builds,
+is the one node on another. Mixing devices raises when the graph is built,
+as a shape mismatch does. Constants are on no device (`Device.ANY`) and
+combine with either; what is computed from them alone lands on the CPU,
+and a GPU kernel that reads it gets a copy.
+
+A `COPY` always reads a buffer or a `CONTIGUOUS`, so rearranging happens
+on the source's device and the copy itself is one transfer. All kernels
+pass through `schedule.run_kernel`, which is where a device is chosen.
+
+GPU kernels are generated from the same plans, but from `Plan.dims`, the
+merged dimensions before loops are chosen for the CPU. `runtime/ptx.mojo`
+writes the text, and `runtime/gpu.mojo` compiles it on a plan's first run
+and keeps it. Large `float32` products take the kernel of
+`runtime/contraction.mojo` instead, which reads the plan's offset tables.
+A kernel whose indices do not fit in 32 bits runs on the
+CPU, on copies (`Stats.kernels_staged`).
+
+The devices agree up to rounding, not to the bit: sums add in another
+order, and `exp`, `log`, `sin`, and `pow` are other approximations (`exp`
+of minus infinity is 0 on the GPU and about 4e-39 on the CPU).
+
 ## Tensors are references; values are immutable
 
 `Tensor` holds an `ArcPointer[TensorCell]`, and the cell holds the `UOp`.

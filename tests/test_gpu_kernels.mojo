@@ -1,0 +1,703 @@
+"""The kernels generated for the GPU, checked against the CPU's results
+and, for `exp`, `log`, `sin`, and `pow`, against the C library's. Without
+a GPU nothing runs."""
+
+from std.ffi import external_call
+from std.math import isnan
+from std.testing import TestSuite, assert_equal, assert_true
+
+from minigrad.dtype import DT
+from minigrad.graph import (
+    OP_ADD,
+    OP_AND,
+    OP_CMPEQ,
+    OP_CMPLT,
+    OP_CMPNE,
+    OP_DIV,
+    OP_EXP,
+    OP_LOG,
+    OP_MAX,
+    OP_MOD,
+    OP_MUL,
+    OP_NEG,
+    OP_OR,
+    OP_RECIP,
+    OP_SIN,
+    OP_SQRT,
+    OP_SUB,
+    OP_TRUNC,
+    OP_XOR,
+    graph,
+)
+from minigrad.runtime.cuda import cuda
+from minigrad.runtime.kernel import runtime
+from minigrad.tensor import Tensor
+
+
+def _has_gpu() -> Bool:
+    try:
+        _ = cuda()
+        return True
+    except e:
+        print("skipped:", e)
+        return False
+
+
+def _epsilon(dt: DT) -> Float64:
+    if dt == DT.float16:
+        return 9.765625e-4
+    if dt == DT.bfloat16:
+        return 7.8125e-3
+    return 1.1920928955078125e-07 if dt == DT.float32 else 2.220446049250313e-16
+
+
+def _tiny(dt: DT) -> Float64:
+    """The least normal number: below it, results may be flushed."""
+    if dt == DT.float16:
+        return 6.103515625e-05
+    return 2.2250738585072014e-308 if dt == DT.float64 else 1.1754943508e-38
+
+
+def _check(got: Tensor, want: Tensor, what: String, ulps: Float64 = 0) raises:
+    """Checks that a GPU tensor equals a CPU one: to the bit for integers,
+    within `ulps` for floats, where any NaN equals any other."""
+    assert_equal(got.shape(), want.shape())
+    assert_true(got.dtype() == want.dtype())
+    var g = got.to("CPU").contiguous().realize()
+    var w = want.contiguous().realize()
+    var n = w.numel()
+    var dt = w.dtype()
+    if not dt.is_float():
+        var pg = g.data_ptr()
+        var pw = w.data_ptr()
+        for i in range(n * dt.itemsize()):
+            if pg[unsafe_offset=i] != pw[unsafe_offset=i]:
+                var at = i // dt.itemsize()
+                raise Error(
+                    t"{what} of {dt}, element {at}: GPU {g.tolist()[at]}, CPU"
+                    t" {w.tolist()[at]}"
+                )
+        _ = g^
+        _ = w^
+        return
+    var a = g.tolist()
+    var b = w.tolist()
+    for i in range(n):
+        if a[i] == b[i] or (isnan(a[i]) and isnan(b[i])):
+            continue
+        var limit = ulps * _epsilon(dt) * abs(b[i])
+        if ulps > 0:
+            limit += _tiny(dt)
+        if not abs(a[i] - b[i]) <= limit:
+            raise Error(t"{what} of {dt}, element {i}: GPU {a[i]}, CPU {b[i]}")
+
+
+def _staged() -> Int:
+    return graph()[].stats.kernels_staged
+
+
+def _values(dt: DT) raises -> Tensor:
+    """Numbers of a type that are likely to go wrong."""
+    if dt.is_float():
+        var big = 6e4 if dt == DT.float16 else 1e30
+        var x = Tensor.from_list(
+            [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                0.5,
+                -1.5,
+                2.5,
+                3.0,
+                -7.25,
+                0.001,
+                100.0,
+                -0.3,
+                big,
+                -big,
+                FloatLiteral.infinity,
+                FloatLiteral.negative_infinity,
+                FloatLiteral.nan,
+            ],
+            [17],
+            DT.float64,
+        )
+        return x.cast(dt).realize()
+    # Integers wrap to the narrower types. The least of each signed type
+    # is left out: dividing it by -1 is an error on some processors.
+    var d: List[Float64] = [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        7.0,
+        100.0,
+        127.0,
+        200.0,
+        -1.0,
+        -2.0,
+        -3.0,
+        -7.0,
+        -127.0,
+        32767.0,
+        40000.0,
+        -32767.0,
+        2147483647.0,
+        -2147483647.0,
+        4294967290.0,
+        1099511627777.0,
+        -1099511627783.0,
+        4611686018427387904.0,
+    ]
+    return Tensor.from_list(d, [len(d)], DT.int64).cast(dt).realize()
+
+
+def _binary(op: Int, a: Tensor, b: Tensor) raises -> Tensor:
+    return Tensor(a.uop().alu2(op, b.uop()))
+
+
+def test_binary() raises:
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    for c in range(DT.COUNT):
+        var dt = DT(c)
+        var v = _values(dt)
+        var n = v.numel()
+        var a = v.reshape(n, 1).expand([n, n]).contiguous().realize()
+        var b = v.reshape(1, n).expand([n, n]).contiguous().realize()
+        var x = a.to("CUDA").realize()
+        var y = b.to("CUDA").realize()
+        var ops: List[Int] = [OP_CMPLT, OP_CMPNE, OP_CMPEQ, OP_MAX]
+        if not dt.is_bool():
+            ops += [OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD]
+        if not dt.is_float():
+            ops += [OP_AND, OP_OR, OP_XOR]
+        for op in ops:
+            if op == OP_MOD and dt.is_float():
+                # x - trunc(x / d) d is meaningless once the quotient has
+                # more digits than the type: keep to small numbers. Its
+                # error is relative to x.
+                var s = a.abs().lt(200.0).logical_and(b.abs().lt(200.0))
+                var p = s.where(a, 1.0).realize()
+                var q = s.logical_and(b.abs().gt(0.1)).where(b, 1.0).realize()
+                var got = _binary(op, p.to("CUDA"), q.to("CUDA")).to("CPU")
+                # The CPU rounds a 16-bit quotient before truncating it.
+                var wide = DT.float32 if dt.is_half() else dt
+                var want = _binary(op, p.cast(wide), q.cast(wide)).cast(dt)
+                var error = (got - want).abs().max().item()
+                assert_true(error <= 200 * _epsilon(dt), String(t"mod of {dt}"))
+                continue
+            _check(_binary(op, x, y), _binary(op, a, b), String(t"op {op}"))
+        var pick = a.ne(b)
+        _check(pick.to("CUDA").realize().where(x, y), pick.where(a, b), "where")
+    assert_equal(_staged(), staged)
+
+
+def test_unary() raises:
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    for c in range(1, DT.COUNT):
+        var dt = DT(c)
+        var a = _values(dt)
+        var x = a.to("CUDA").realize()
+        _check(x.neg(), a.neg(), "neg")
+        if dt.is_float():
+            for op in [OP_SQRT, OP_RECIP, OP_TRUNC]:
+                _check(
+                    Tensor(x.uop().alu1(op)),
+                    Tensor(a.uop().alu1(op)),
+                    String(t"op {op}"),
+                )
+    assert_equal(_staged(), staged)
+
+
+def test_casts() raises:
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    for s in range(DT.COUNT):
+        var src = DT(s)
+        for d in range(DT.COUNT):
+            var dst = DT(d)
+            var a = _values(src)
+            if src.is_float() and dst.is_int():
+                # Out of range, the result is whatever the CPU makes of it.
+                var least = 0.0 if dst.is_unsigned() else -101.0
+                a = a.gt(least).logical_and(a.lt(101.0)).where(a, 0.0)
+                a = a.realize()
+            var x = a.to("CUDA").realize()
+            _check(x.cast(dst), a.cast(dst), String(t"cast from {src}"))
+    assert_equal(_staged(), staged)
+
+
+def test_half_rounding() raises:
+    """Every tie and its neighbors, from `float32` and `float64`."""
+    if not _has_gpu():
+        return
+    for src in [DT.float32, DT.float64]:
+        for dst in [DT.float16, DT.bfloat16]:
+            var d = List[Float64]()
+            var unit = _epsilon(dst) / 2
+            for i in range(64):
+                for nudge in [-1.0, 0.0, 1.0]:
+                    var v = 1.0 + unit * (Float64(i) + nudge * 0.001)
+                    d.append(v)
+                    d.append(-v * 0.0001220703125)
+            var a = Tensor.from_list(d, [len(d)], src).realize()
+            _check(
+                a.to("CUDA").cast(dst), a.cast(dst), String(t"rounding {src}")
+            )
+
+
+# ---- functions
+
+
+def _c(name: Int, x: Float64) -> Float64:
+    if name == OP_EXP:
+        return external_call["exp", Float64](x)
+    if name == OP_LOG:
+        return external_call["log", Float64](x)
+    return external_call["sin", Float64](x)
+
+
+def _worst(
+    got: List[Float64], want: List[Float64], xs: List[Float64], dt: DT
+) raises -> Float64:
+    """The largest error in units in the last place."""
+    var worst = 0.0
+    for i in range(len(got)):
+        var w = want[i]
+        if dt == DT.float32:
+            w = Float64(Float32(w))
+        if got[i] == w or (isnan(got[i]) and isnan(w)):
+            continue
+        var e = abs(got[i] - w) / max(_epsilon(dt) * abs(w), _tiny(dt) * 1e-3)
+        if not e < 1e6:
+            raise Error(t"at {xs[i]}: got {got[i]}, expected {w}")
+        worst = max(worst, e)
+    return worst
+
+
+def test_functions() raises:
+    """`exp`, `log`, and `sin` over their whole ranges."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    for dt in [DT.float32, DT.float64]:
+        var double = dt == DT.float64
+        for op in [OP_EXP, OP_LOG, OP_SIN]:
+            var d: List[Float64] = [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                FloatLiteral.infinity,
+                FloatLiteral.negative_infinity,
+                FloatLiteral.nan,
+                1e30,
+                -1e30,
+            ]
+            if op == OP_SIN:
+                d = [0.0, 1.0, -1.0, FloatLiteral.infinity, FloatLiteral.nan]
+            for i in range(20000):
+                var t = Float64(i) / 20000
+                if op == OP_EXP:
+                    var least = -750.0 if double else -106.0
+                    d.append(least + t * (-least + (715.0 if double else 90.0)))
+                    d.append((t - 0.5) * 2)
+                elif op == OP_LOG:
+                    var span = 1400.0 if double else 170.0
+                    d.append(_c(OP_EXP, (t - 0.5) * span))
+                    d.append(0.5 + t * 1.5)
+                else:
+                    d.append((t - 0.5) * 20)
+                    d.append((t - 0.5) * 2e5)
+            if op == OP_LOG:
+                d.append(1e-310 if double else 1e-42)  # below the normals
+            var x = Tensor.from_list(d, [len(d)], dt).realize()
+            var xs = x.tolist()
+            var want = List[Float64]()
+            for v in xs:
+                want.append(_c(op, v))
+            var got = Tensor(x.to("CUDA").uop().alu1(op)).tolist()
+            var e = _worst(got, want, xs, dt)
+            print("op", op, dt, "worst error", e, "ulp")
+            assert_true(e < 3)
+    assert_equal(_staged(), staged)
+
+
+def test_pow() raises:
+    if not _has_gpu():
+        return
+    for dt in [DT.float32, DT.float64]:
+        var bases = List[Float64]()
+        var powers = List[Float64]()
+        var want = List[Float64]()
+        for a in [
+            0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            2.0,
+            -2.0,
+            3.7,
+            -3.0,
+            10.0,
+            0.013,
+            1e10,
+            FloatLiteral.infinity,
+            FloatLiteral.nan,
+        ]:
+            for b in [
+                0.0,
+                1.0,
+                -1.0,
+                2.0,
+                3.0,
+                -3.0,
+                0.5,
+                -0.5,
+                2.7,
+                10.0,
+                -7.0,
+                100.0,
+                FloatLiteral.nan,
+            ]:
+                bases.append(Float64(Float32(a)))
+                powers.append(Float64(Float32(b)))
+                want.append(
+                    external_call["pow", Float64](
+                        Float64(Float32(a)), Float64(Float32(b))
+                    )
+                )
+        var n = len(bases)
+        var x = Tensor.from_list(bases, [n], dt).to("CUDA").realize()
+        var y = Tensor.from_list(powers, [n], dt).to("CUDA").realize()
+        var e = _worst(x.pow(y).tolist(), want, bases, dt)
+        print("pow", dt, "worst error", e, "ulp")
+        assert_true(e < (2.0 if dt == DT.float32 else 1000.0))
+
+
+# ---- views and reductions
+
+
+struct _Random:
+    var state: UInt64
+
+    def __init__(out self, seed: Int):
+        self.state = UInt64(seed)
+
+    def below(mut self, n: Int) -> Int:
+        self.state = self.state * 6364136223846793005 + 1442695040888963407
+        return Int((self.state >> 33) % UInt64(n))
+
+
+def _counting(shape: List[Int], dt: DT) raises -> Tensor:
+    """Small whole numbers of both signs, whose sums are exact."""
+    var n = 1
+    for s in shape:
+        n *= s
+    var x = Tensor.arange(n) % 10007 * 7919 % 251 - 125
+    return x.reshape(shape).cast(dt).contiguous().realize()
+
+
+def _shuffle(mut r: _Random, x: Tensor, steps: List[Int]) raises -> Tensor:
+    """Applies the movement operations that `steps` encodes."""
+    var t = x
+    for s in steps:
+        var n = t.ndim()
+        var d = (s // 8) % n
+        var size = t.shape()[d]
+        var amount = 1 + (s // 64) % 3
+        var pairs = List[Int](length=2 * n, fill=0)
+        if s % 8 < 2:
+            pairs[2 * d] = amount
+            pairs[2 * d + 1] = (s // 256) % 3
+            t = t.pad(pairs)
+        elif s % 8 == 2:
+            for i in range(n):
+                pairs[2 * i + 1] = t.shape()[i]
+            if size > amount + 1:
+                pairs[2 * d] = amount
+            t = t.shrink(pairs)
+        elif s % 8 == 3:
+            t = t.flip(d)
+        elif s % 8 == 4:
+            t = t.transpose(d, (d + 1) % n)
+        elif s % 8 == 5 and n < 5:
+            var shape = t.shape()
+            shape.insert(d, amount + 1)
+            t = t.unsqueeze(d).expand(shape)
+        elif s % 8 == 6 and n > 2:
+            t = t.flatten(0, 1)
+        elif s % 8 == 7:
+            t = t + 1
+    return t
+
+
+def test_views_and_reductions() raises:
+    """Random movement operations, then an expression of two such views
+    or a reduction of it."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    var r = _Random(11)
+    var types: List[DT] = [
+        DT.float32,
+        DT.int32,
+        DT.uint8,
+        DT.float64,
+        DT.int64,
+        DT.bfloat16,
+    ]
+    for trial in range(150):
+        var dt = types[trial % len(types)]
+        var a = _counting([6, 5, 4], dt)
+        var x = a.to("CUDA").realize()
+        var steps = List[Int]()
+        for _ in range(1 + r.below(6)):
+            steps.append(r.below(1 << 12))
+        var u = _shuffle(r, a, steps)
+        var v = _shuffle(r, x, steps)
+        var what = String(t"trial {trial}, steps {steps}")
+        _check(v * 3, u * 3, what)
+        _check(v + v.flip(0), u + u.flip(0), what)
+        var axes = List[Int]()
+        for d in range(u.ndim()):
+            if r.below(2) == 1:
+                axes.append(d)
+        if len(axes) == 0:
+            axes.append(0)
+        _check(v.sum(axes), u.sum(axes), what + " sum")
+        _check(v.max(axes), u.max(axes), what + " max")
+        _check((v - v.flip(0)).max(axes), (u - u.flip(0)).max(axes), what)
+    assert_equal(_staged(), staged)
+
+
+def test_large_reductions() raises:
+    """Sizes that take each way of dividing a reduction, and its edges."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    var shapes: List[List[Int]] = [
+        [1, 255],
+        [1, 256],
+        [1, 257],
+        [3, 1023],
+        [300, 1000],
+        [2, 2049],
+        [3, 100001],
+        [1, 3000003],
+        [70000, 300],
+        [257, 5],
+    ]
+    for shape in shapes:
+        for dt in [DT.float32, DT.int32]:
+            var a = _counting(shape, dt)
+            var x = a.to("CUDA").realize()
+            var what = String(t"{shape}")
+            for axis in [0, 1]:
+                _check(x.sum(axis), a.sum(axis), what + " sum")
+                _check(x.max(axis), a.max(axis), what + " max")
+                _check((x - 200).max(axis), (a - 200).max(axis), what)
+            _check((x * 2 + 1).sum(), (a * 2 + 1).sum(), what + " full")
+    for c in range(DT.COUNT):
+        # Through parts, and by a thread for each output.
+        var a = _counting([2, 20000], DT.int32)
+        a = (a.gt(0.0) if c == 0 else a.cast(DT(c))).realize()
+        var x = a.to("CUDA").realize()
+        for axis in [0, 1]:
+            _check(x.sum(axis), a.sum(axis), "sum")
+            _check(x.max(axis), a.max(axis), "max")
+    assert_equal(_staged(), staged)
+
+
+def test_reductions_at_the_edges() raises:
+    if not _has_gpu():
+        return
+    var a = _counting([4, 3000], DT.float32)
+    var x = a.to("CUDA").realize()
+    # Of a value that does not depend on the term, and of a
+    # masked view.
+    var pairs: List[Int] = [1, 2, 700, 3]
+    _check(x.pad(pairs).sum(1), a.pad(pairs).sum(1), "padded")
+    _check((x - 300).pad(pairs).max(1), (a - 300).pad(pairs).max(1), "padded")
+    _check((x - 300).max(), (a - 300).max(), "negative")
+    var one = x.shrink([0, 4, 0, 1])
+    var uno = a.shrink([0, 4, 0, 1])
+    _check(
+        (one.expand([4, 3000]) + x).sum(1),
+        (uno.expand([4, 3000]) + a).sum(1),
+        "broadcast",
+    )
+    # Not a number: neither maximum keeps it, wherever it is.
+    var nan = a.eq(5.0).where(FloatLiteral.nan, a).realize()
+    _check(nan.to("CUDA").max(1), nan.max(1), "NaN")
+
+
+def _fractions(shape: List[Int], dt: DT, seed: Int) raises -> Tensor:
+    """Whole numbers from -4 to 4, whose products' sums are exact."""
+    var n = 1
+    for s in shape:
+        n *= s
+    var x = (Tensor.arange(n) + seed) % 10007 * 7919 % 9 - 4
+    return x.reshape(shape).cast(dt).contiguous().realize()
+
+
+def test_products() raises:
+    for tiles in [False, True]:
+        runtime()[].tile_all_products = tiles
+        try:
+            _products()
+        finally:
+            runtime()[].tile_all_products = False
+
+
+def _products() raises:
+    """Shapes that take each tile, with edges inside and at its bounds,
+    divided terms, and both orders of the operands."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    var shapes: List[List[Int]] = [
+        [1, 1, 5],
+        [1, 9, 40],
+        [40, 1, 9],
+        [2, 2, 1],
+        [16, 8, 16],
+        [17, 9, 17],
+        [100, 3, 33],
+        [3, 100, 33],
+        [129, 127, 31],
+        [128, 128, 256],
+        [600, 600, 40],
+        [1000, 20, 7],
+        [20, 1000, 300],
+        [64, 64, 20000],
+        [5, 3, 100000],
+        [300, 129, 1500],
+    ]
+    for s in shapes:
+        var a = _fractions([s[0], s[2]], DT.float32, 1)
+        var b = _fractions([s[2], s[1]], DT.float32, 5)
+        var x = a.to("CUDA").realize()
+        var y = b.to("CUDA").realize()
+        _check(x.dot(y), a.dot(b), String(t"product {s}"))
+        # Transposed operands, one of them read backwards.
+        _check(
+            y.transpose().flip(1).dot(x.transpose()),
+            b.transpose().flip(1).dot(a.transpose()),
+            String(t"transposed {s}"),
+        )
+    assert_equal(_staged(), staged)
+
+
+def test_batched_and_converted_products() raises:
+    for tiles in [False, True]:
+        runtime()[].tile_all_products = tiles
+        try:
+            _batched_and_converted_products()
+        finally:
+            runtime()[].tile_all_products = False
+
+
+def _batched_and_converted_products() raises:
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    for s in [
+        [7, 20, 30, 40],
+        [3, 130, 140, 64],
+        [300, 2, 5, 3],
+        [2, 40, 40, 9000],
+    ]:
+        var a = _fractions([s[0], s[1], s[3]], DT.float32, 1)
+        var b = _fractions([s[0], s[3], s[2]], DT.float32, 5)
+        var x = a.to("CUDA").realize()
+        var y = b.to("CUDA").realize()
+        _check(x.matmul(y), a.matmul(b), "batch")
+        _check(x.flip(0).matmul(y), a.flip(0).matmul(b), "batch, backwards")
+    for dt in [DT.float16, DT.bfloat16, DT.int8, DT.float64]:
+        for s in [[50, 60, 70], [60, 50, 70], [300, 20, 5000]]:
+            var wide = DT.float64 if dt == DT.float64 else DT.float32
+            var a = _fractions([s[0], s[2]], wide, 1)
+            var b = _fractions([s[2], s[1]], dt, 5)
+            var x = a.to("CUDA").realize()
+            var y = b.to("CUDA").realize()
+            _check(x.dot(y.cast(wide)), a.dot(b.cast(wide)), String(dt))
+            _check(
+                y.transpose().cast(wide).dot(x.transpose()),
+                b.transpose().cast(wide).dot(a.transpose()),
+                String(dt),
+            )
+    assert_equal(_staged(), staged)
+
+
+def test_convolutions() raises:
+    for tiles in [False, True]:
+        runtime()[].tile_all_products = tiles
+        try:
+            _convolutions()
+        finally:
+            runtime()[].tile_all_products = False
+
+
+def _convolutions() raises:
+    """Convolutions and both of their gradients."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    # Batch, channels in and out, side, kernel, stride, padding, groups.
+    for c in [
+        [4, 3, 8, 16, 3, 1, 1, 1],
+        [8, 16, 32, 17, 3, 2, 1, 1],
+        [8, 32, 64, 9, 1, 2, 0, 1],
+        [2, 8, 8, 12, 5, 1, 2, 4],
+        [4, 16, 16, 10, 3, 1, 1, 16],
+        [64, 64, 64, 18, 3, 1, 1, 1],
+    ]:
+        var image = _fractions([c[0], c[1], c[3], c[3]], DT.float32, 1)
+        var filter = _fractions([c[2], c[1] // c[7], c[4], c[4]], DT.float32, 5)
+        var results = List[Tensor]()
+        for device in ["CPU", "CUDA"]:
+            var x = image.to(String(device)).realize().requires_grad_()
+            var w = filter.to(String(device)).realize().requires_grad_()
+            var y = x.conv2d(w, stride=c[5], padding=c[6], groups=c[7])
+            var up = _fractions(y.shape(), DT.float32, 3).to(String(device))
+            (y * up).sum().backward()
+            results += [y, x.grad(), w.grad()]
+        for i in range(3):
+            _check(results[3 + i], results[i], String(t"convolution {c}, {i}"))
+    assert_equal(_staged(), staged)
+
+
+def test_fallback() raises:
+    """A kernel whose indices need more than 32 bits runs on the CPU."""
+    if not _has_gpu():
+        return
+    var a = _counting([50000, 1], DT.int32)
+    var x = a.to("CUDA").realize()
+    var staged = _staged()
+    var got = x.expand([50000, 50000]).sum().realize()
+    assert_equal(_staged(), staged + 1)
+    _check(got, a.expand([50000, 50000]).sum(), "2.5e9 terms")
+
+
+def test_constants() raises:
+    """One compiled kernel serves every value of its constants."""
+    if not _has_gpu():
+        return
+    for c in range(1, DT.COUNT):
+        var dt = DT(c)
+        var a = _counting([50], dt)
+        var x = a.to("CUDA").realize()
+        for k in [3, 100, 5]:
+            _check(x * k + (k + 1), a * k + (k + 1), "constants")
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

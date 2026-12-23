@@ -210,6 +210,35 @@ struct PlanLoad(Copyable):
         self.table = List[Int]()
 
 
+struct Dims(Movable):
+    """A kernel's iteration space after `make_plan` has merged its
+    dimensions, before it chooses loops for the CPU: what a GPU kernel is
+    generated from."""
+
+    var sizes: List[Int]
+    var reduced: List[Bool]
+    var out_strides: List[Int]
+    """Output elements per step of each dimension (0 if reduced)."""
+    var offsets: List[Int]
+    """The buffer element each load reads at index zero."""
+    var strides: List[List[Int]]
+    """Per load, elements per step of each dimension."""
+    var masks: List[List[Int]]
+    """Per load, `(lo, hi)` for each dimension: outside, it reads as
+    zero."""
+    var zero: List[Bool]
+    """Per load, whether nothing is inside its mask."""
+
+    def __init__(out self):
+        self.sizes = List[Int]()
+        self.reduced = List[Bool]()
+        self.out_strides = List[Int]()
+        self.offsets = List[Int]()
+        self.strides = List[List[Int]]()
+        self.masks = List[List[Int]]()
+        self.zero = List[Bool]()
+
+
 struct Plan(Movable):
     """A kernel lowered to loops over blocks."""
 
@@ -232,6 +261,10 @@ struct Plan(Movable):
     var slots: List[Int]
     """The block temporary each instruction writes."""
     var nslots: Int
+    var dims: Dims
+    var copies: Bool
+    """Whether the kernel only copies the first `out_size` elements of
+    its one load, in order."""
     var gemm: Bool
     """Whether the kernel is a contraction `C[i,j] = sum_k A[i,k] B[k,j]`
     run by `minigrad.runtime.gemm` instead of the block loops; the
@@ -266,6 +299,8 @@ struct Plan(Movable):
         self.instrs = List[Instr]()
         self.slots = List[Int]()
         self.nslots = 0
+        self.dims = Dims()
+        self.copies = False
         self.gemm = False
         self.gemm_a = 0
         self.gemm_b = 1
@@ -354,6 +389,13 @@ def make_plan(k: Kernel) -> Plan:
     var n = len(k.shape)
     var nl = len(k.loads)
     var plan = Plan(k.dtype, k.reduce_op, k.out_size())
+    plan.copies = (
+        k.reduce_op < 0
+        and nl == 1
+        and len(k.instrs) == 1
+        and k.instrs[0].op == K_LOAD
+        and k.loads[0].view == View.identity(k.shape)
+    )
     var reduced = List[Bool](length=n, fill=False)
     for a in k.reduce_axes:
         reduced[a] = True
@@ -419,6 +461,21 @@ def make_plan(k: Kernel) -> Plan:
             lmask[l].append(0)
             lmask[l].append(1)
     var ng = len(gsize)
+    plan.dims.sizes = gsize.copy()
+    plan.dims.reduced = gred.copy()
+    plan.dims.out_strides = gostride.copy()
+    plan.dims.strides = lstride.copy()
+    plan.dims.masks = lmask.copy()
+    for l in k.loads:
+        plan.dims.offsets.append(l.view.offset)
+        var empty = False
+        if l.view.has_mask():
+            for d in range(n):
+                if l.view.mask[2 * d] >= l.view.mask[2 * d + 1]:
+                    empty = True
+        plan.dims.zero.append(empty)
+    for ins in k.instrs:
+        plan.instrs.append(ins.copy())
 
     # A sum of products of two loads, where each output dimension
     # belongs to one operand only, is a contraction: hand it to gemm.
@@ -654,7 +711,6 @@ def make_plan(k: Kernel) -> Plan:
     var nslots = 0
     for i in range(ni):
         ref ins = k.instrs[i]
-        plan.instrs.append(ins.copy())
         var pinned = ins.op == K_CONST or (
             ins.op == K_LOAD and plan.loads[ins.a].persistent
         )
@@ -902,6 +958,9 @@ struct Runtime(Movable):
     var cache_schedules: Bool
     """False when the environment variable `MINIGRAD_SCHEDULE_CACHE` is
     0, to compare against scheduling every time."""
+    var tile_all_products: Bool
+    """Whether the GPU computes even small `float32` products in tiles:
+    for tests of that kernel."""
     var recording: Bool
     """Whether a `MiniJit` is capturing: kernels and eager operations
     are appended to `tape`, and their buffers held."""
@@ -925,6 +984,7 @@ struct Runtime(Movable):
         self.schedules = List[List[CachedKernel]]()
         self.schedule_index = Dict[NodeKey, Int]()
         self.cache_schedules = getenv("MINIGRAD_SCHEDULE_CACHE") != "0"
+        self.tile_all_products = False
         self.recording = False
         self.tape = List[JitStep]()
         self.scratch_slots = 32

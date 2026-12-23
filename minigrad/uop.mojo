@@ -12,6 +12,7 @@ over these.
 from std.math import exp, log, sin, sqrt, trunc
 from std.memory import bitcast
 
+from minigrad.device import Device
 from minigrad.dtype import DT
 from minigrad.graph import (
     graph,
@@ -25,6 +26,7 @@ from minigrad.graph import (
     OP_CMPNE,
     OP_CONST,
     OP_CONTIGUOUS,
+    OP_COPY,
     OP_CONV,
     OP_DETACH,
     OP_DIV,
@@ -113,6 +115,21 @@ def broadcast_shapes(a: List[Int], b: List[Int]) raises -> List[Int]:
     return out^
 
 
+def _common_device(a: UOp, b: UOp) raises -> Device:
+    """Where an operation on `a` and `b` runs.
+
+    Raises:
+        If they are on different devices.
+    """
+    var da = a.device()
+    var db = b.device()
+    if da == Device.ANY or da == db:
+        return db
+    if db == Device.ANY:
+        return da
+    raise Error(t"operands on different devices, {da} and {db}: use to()")
+
+
 struct UOp(Equatable, ImplicitlyCopyable):
     """A counted reference to a node of the graph."""
 
@@ -147,6 +164,10 @@ struct UOp(Equatable, ImplicitlyCopyable):
     def dtype(self) -> DT:
         """The element type."""
         return graph()[].nodes[self.id].dtype
+
+    def device(self) -> Device:
+        """Where the array is."""
+        return graph()[].nodes[self.id].device
 
     def shape(self) -> List[Int]:
         """A copy of the shape."""
@@ -238,18 +259,25 @@ struct UOp(Equatable, ImplicitlyCopyable):
         return UOp(id=graph()[].add(op, dtype, shape^, a.id, b.id, c.id, arg^))
 
     @staticmethod
-    def const(dt: DT, v: Float64, shape: List[Int]) -> UOp:
+    def const(
+        dt: DT, v: Float64, shape: List[Int], device: Device = Device.ANY
+    ) -> UOp:
         """An array of `shape` whose elements all equal `v`.
 
         Args:
             dt: The element type.
             v: The value, converted to `dt`.
             shape: The shape.
+            device: Where it is if it is ever materialized. On the CPU
+                that is the same as `ANY`.
 
         Returns:
             A `CONST` node reshaped and expanded to `shape`.
         """
-        var c = UOp._make0(OP_CONST, dt, List[Int](), [const_bits(dt, v)])
+        var d = Device.ANY if device == Device.CPU else device
+        var c = UOp._make0(
+            OP_CONST, dt, List[Int](), [const_bits(dt, v), d.code]
+        )
         if len(shape) == 0:
             return c
         var ones = List[Int](length=len(shape), fill=1)
@@ -259,8 +287,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
         return UOp._make1(OP_EXPAND, dt, shape.copy(), shape.copy(), r)
 
     def const_like(self, v: Float64) -> UOp:
-        """A constant with this node's shape and element type."""
-        return UOp.const(self.dtype(), v, self.shape())
+        """A constant with this node's shape, element type, and device."""
+        return UOp.const(self.dtype(), v, self.shape(), self.device())
 
     @staticmethod
     def new_buffer(dt: DT, shape: List[Int]) -> UOp:
@@ -301,7 +329,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             )
         var c = self.const_value()
         if c:
-            return UOp.const(self.dtype(), c.value(), new_shape)
+            return UOp.const(self.dtype(), c.value(), new_shape, self.device())
         var base = self
         if g[].nodes[self.id].op == OP_RESHAPE:
             base = self.src(0)
@@ -332,7 +360,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             shape.append(graph()[].nodes[self.id].shape[a])
         var c = self.const_value()
         if c:
-            return UOp.const(self.dtype(), c.value(), shape)
+            return UOp.const(self.dtype(), c.value(), shape, self.device())
         return UOp._make1(OP_PERMUTE, self.dtype(), shape^, axes.copy(), self)
 
     def expand(self, new_shape: List[Int]) raises -> UOp:
@@ -349,7 +377,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
                 raise Error(t"cannot expand {self.shape()} to {new_shape}")
         var c = self.const_value()
         if c:
-            return UOp.const(self.dtype(), c.value(), new_shape)
+            return UOp.const(self.dtype(), c.value(), new_shape, self.device())
         return UOp._make1(
             OP_EXPAND, self.dtype(), new_shape.copy(), new_shape.copy(), self
         )
@@ -407,7 +435,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return self
         var c = self.const_value()
         if c:
-            return UOp.const(self.dtype(), c.value(), shape)
+            return UOp.const(self.dtype(), c.value(), shape, self.device())
         return UOp._make1(OP_SHRINK, self.dtype(), shape^, arg.copy(), self)
 
     def flip(self, axes: List[Int]) raises -> UOp:
@@ -461,7 +489,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             arg.append(dilation[j])
         var c = self.const_value()
         if c:
-            return UOp.const(self.dtype(), c.value(), shape)
+            return UOp.const(self.dtype(), c.value(), shape, self.device())
         return UOp._make1(OP_WINDOW, self.dtype(), shape^, arg^, self)
 
     # ---- elementwise
@@ -475,7 +503,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             var v = c.value()
             if not dt.is_float() and self.dtype().is_float():
                 v = trunc(v)
-            return UOp.const(dt, v, self.shape())
+            return UOp.const(dt, v, self.shape(), self.device())
         # Convert before a movement that does not drop elements: if the
         # cast is materialized (a contraction operand gemm cannot
         # convert), it is then the size of its source, not of a window
@@ -542,6 +570,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             raise Error(
                 t"binary op on shapes {self.shape()} and {other.shape()}"
             )
+        _ = _common_device(self, other)
         var is_cmp = op == OP_CMPLT or op == OP_CMPNE or op == OP_CMPEQ
         var is_bitwise = op == OP_AND or op == OP_OR or op == OP_XOR
         if is_bitwise and dt.is_float():
@@ -580,7 +609,9 @@ struct UOp(Equatable, ImplicitlyCopyable):
             else:
                 folded = False
             if folded:
-                return UOp.const(out_dt, r, self.shape())
+                return UOp.const(
+                    out_dt, r, self.shape(), _common_device(self, other)
+                )
         if cy:
             var b = cy.value()
             if b == 0 and (op == OP_ADD or op == OP_SUB):
@@ -615,6 +646,9 @@ struct UOp(Equatable, ImplicitlyCopyable):
             raise Error(
                 t"where on shapes {self.shape()}, {a.shape()}, {b.shape()}"
             )
+        _ = _common_device(self, a)
+        _ = _common_device(self, b)
+        _ = _common_device(a, b)
         var c = self.const_value()
         if c:
             return a if c.value() != 0 else b
@@ -656,7 +690,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             var v = c.value()
             if rop == REDUCE_SUM:
                 v *= Float64(count)
-            return UOp.const(self.dtype(), v, shape)
+            return UOp.const(self.dtype(), v, shape, self.device())
         var arg = List[Int](capacity=1 + len(kept))
         arg.append(rop)
         for a in kept:
@@ -679,6 +713,28 @@ struct UOp(Equatable, ImplicitlyCopyable):
         a copy, when realized."""
         return UOp._make1(
             OP_CONTIGUOUS, self.dtype(), self.shape(), List[Int](), self
+        )
+
+    def to(self, device: Device) -> UOp:
+        """This array on `device`: itself if it is there or can be
+        anywhere, else a copy, made when realized."""
+        var here = self.device()
+        if here == device or device == Device.ANY:
+            return self
+        if here == Device.ANY:
+            if device == Device.CPU:
+                return self
+            var c = self.const_value()
+            if c:
+                return UOp.const(self.dtype(), c.value(), self.shape(), device)
+        # The source is computed where it is, in order, and only then
+        # copied: no kernel then reads one device and writes another.
+        return UOp._make1(
+            OP_COPY,
+            self.dtype(),
+            self.shape(),
+            [device.code],
+            self.contiguous(),
         )
 
     def as_conv(self, x: UOp, w: UOp, arg: List[Int]) -> UOp:

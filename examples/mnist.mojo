@@ -1,7 +1,7 @@
 """Train a small convolutional network on MNIST.
 
     bash examples/get_mnist.sh
-    mojo run -I . examples/mnist.mojo [STEPS] [BATCH]
+    mojo run -I . examples/mnist.mojo [STEPS] [BATCH] [DEVICE]
 
 The model and settings are tinygrad's `examples/beautiful_mnist.py`: four
 convolutions with batch normalization and max pooling, Adam, batches of
@@ -12,6 +12,7 @@ from std.sys import argv
 from std.time import perf_counter_ns
 
 from minigrad.datasets import Mnist
+from minigrad.device import Device
 from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.nn import Adam, BatchNorm, Conv2d, Linear, Module, collect
@@ -49,7 +50,7 @@ struct Model(Module, Movable):
         )
 
 
-def accuracy(model: Model, data: Mnist) raises -> Float64:
+def accuracy(model: Model, data: Mnist, device: Device) raises -> Float64:
     """The fraction of the test set classified correctly."""
     Tensor.train(False)
     var correct = 0.0
@@ -60,7 +61,13 @@ def accuracy(model: Model, data: Mnist) raises -> Float64:
         for i in range(start, min(n, start + size)):
             indices.append(i)
         var batch = data.test_batch(indices)
-        correct += model(batch.x).argmax(1).eq(batch.y).sum().item()
+        correct += (
+            model(batch.x.to(device))
+            .argmax(1)
+            .eq(batch.y.to(device))
+            .sum()
+            .item()
+        )
     return correct / Float64(n)
 
 
@@ -68,9 +75,12 @@ def main() raises:
     var args = argv()
     var steps = atol(args[1]) if len(args) > 1 else 70
     var batch_size = atol(args[2]) if len(args) > 2 else 512
+    var device = Device.named(String(args[3]) if len(args) > 3 else "CPU")
     Tensor.manual_seed(0)
     var data = Mnist()
     var model = Model()
+    for p in model.parameters():
+        _ = p.to_(device)
     var opt = Adam(model.parameters())
     var t_start = perf_counter_ns()
     for step in range(steps):
@@ -78,7 +88,9 @@ def main() raises:
         var t0 = perf_counter_ns()
         var batch = data.random_train_batch(batch_size)
         opt.zero_grad()
-        var loss = model(batch.x).sparse_categorical_crossentropy(batch.y)
+        var loss = model(batch.x.to(device)).sparse_categorical_crossentropy(
+            batch.y.to(device)
+        )
         loss.backward()
         opt.step([loss])
         var value = loss.item()
@@ -92,7 +104,7 @@ def main() raises:
                 " ",
                 ms,
                 "ms/step   test accuracy",
-                accuracy(model, data) * 100.0,
+                accuracy(model, data, device) * 100.0,
                 "%",
             )
         else:

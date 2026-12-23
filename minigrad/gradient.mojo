@@ -16,12 +16,14 @@ from std.math import pi
 from minigrad.dtype import DT
 from minigrad.graph import (
     graph,
+    is_movement,
     OP_ADD,
     OP_CAST,
     OP_CMPEQ,
     OP_CMPLT,
     OP_CONTIGUOUS,
     OP_CONV,
+    OP_COPY,
     OP_DIV,
     OP_EXP,
     OP_EXPAND,
@@ -50,6 +52,34 @@ from minigrad.uop import UOp
 
 def _mul(a: UOp, b: UOp) raises -> UOp:
     return a.alu2(OP_MUL, b)
+
+
+def _is_broadcast_product(u: UOp) -> Bool:
+    """Whether `u` is a product with an operand repeated along some
+    dimension, as in a matrix product."""
+    if u.op() != OP_MUL:
+        return False
+    for i in range(2):
+        var s = u.src(i)
+        while is_movement(s.op()):
+            if s.op() == OP_EXPAND:
+                return True
+            s = s.src(0)
+    return False
+
+
+def _sum_terms(ctx: UOp, axes: List[Int]) raises -> UOp:
+    """The sum of `ctx` over `axes`. A weight used by several matrix
+    products (a layer applied to two inputs) gets the sum of a product
+    from each; summed apart, each is a matrix product again."""
+    if ctx.op() == OP_ADD:
+        var a = ctx.src(0)
+        var b = ctx.src(1)
+        if _is_broadcast_product(b) and (
+            a.op() == OP_ADD or _is_broadcast_product(a)
+        ):
+            return _sum_terms(a, axes).alu2(OP_ADD, _sum_terms(b, axes))
+    return ctx.reduce(REDUCE_SUM, axes)
 
 
 def _window_grad(ctx: UOp, ret: UOp) raises -> UOp:
@@ -259,7 +289,7 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
         for d in range(len(src_shape)):
             if src_shape[d] != ret_shape[d]:
                 axes.append(d)
-        out.append(ctx.reduce(REDUCE_SUM, axes))
+        out.append(_sum_terms(ctx, axes))
     elif op == OP_PAD:
         var arg = ret.arg()
         var src_shape = ret.src(0).shape()
@@ -356,6 +386,8 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
             out.append(_mul(mask.alu2(OP_DIV, count), ctx.expand(shape)))
     elif op == OP_CONTIGUOUS:
         out.append(ctx)
+    elif op == OP_COPY:
+        out.append(ctx.to(ret.src(0).device()))
     elif op == OP_CONV:
         # Not through s0, the operations that compute the convolution:
         # differentiating those costs a tensor the size of the input

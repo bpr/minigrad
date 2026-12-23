@@ -25,6 +25,7 @@ roots and scheduling starts again.
 
 from std.time import perf_counter_ns
 
+from minigrad.device import Device
 from minigrad.dtype import DT
 from minigrad.graph import (
     BytePtr,
@@ -38,6 +39,7 @@ from minigrad.graph import (
     OP_CONST,
     OP_CONTIGUOUS,
     OP_CONV,
+    OP_COPY,
     OP_DETACH,
     OP_DIV,
     OP_EXP,
@@ -58,6 +60,8 @@ from minigrad.graph import (
     REDUCE_SUM,
 )
 from minigrad.runtime.blockops import fill_block
+from minigrad.runtime.cuda import cuda
+from minigrad.runtime.gpu import can_run, run_on_gpu
 from minigrad.runtime.kernel import (
     Instr,
     K_CONST,
@@ -145,7 +149,7 @@ struct _Scheduler(Movable):
             self.is_root[g[].pos[f]] = True
         for i in range(n):
             var op = g[].nodes[self.order[i]].op
-            if op == OP_REDUCE or op == OP_CONTIGUOUS:
+            if op == OP_REDUCE or op == OP_CONTIGUOUS or op == OP_COPY:
                 self.is_root[i] = True
         # A sum of products whose operands each skip an output dimension
         # is a contraction: give both operands buffers, so the kernel is
@@ -385,6 +389,7 @@ struct _Scheduler(Movable):
             )
         elif (
             op == OP_CONTIGUOUS
+            or op == OP_COPY
             or op == OP_DETACH
             or op == OP_REDUCE
             or op == OP_CONV
@@ -503,12 +508,114 @@ struct _Scheduler(Movable):
         return None
 
 
+def run_kernel(
+    plan_id: Int, out_buf: Int, in_bufs: List[Int], instrs: List[Instr]
+) raises:
+    """Runs a plan from buffers into a buffer, on any device.
+
+    A kernel runs where its output is. Inputs elsewhere (computed from
+    constants alone, see `Device.ANY`) are copied there first. A kernel
+    the GPU cannot run is run by the CPU, on copies
+    (`Stats.kernels_staged`).
+
+    Args:
+        plan_id: The plan, an index into `runtime().plans`.
+        out_buf: The buffer to fill.
+        in_bufs: The buffer each of the plan's loads reads.
+        instrs: The kernel's program, for the values of its constants.
+    """
+    var g = graph()
+    ref plan = runtime()[].plans[plan_id]
+    g[].stats.kernels_run += 1
+    if plan.gemm:
+        g[].stats.gemm_kernels += 1
+    var on_cpu = g[].buffers[out_buf].device == Device.CPU
+    var ins = List[BytePtr](capacity=len(in_bufs))
+    for b in in_bufs:
+        on_cpu = on_cpu and g[].buffers[b].device == Device.CPU
+        ins.append(g[].buffers[b].ptr)
+    if not on_cpu:
+        if plan.copies:
+            var count = plan.out_size * plan.dtype.itemsize()
+            g[].copy_buffer(in_bufs[0], out_buf, count)
+        elif g[].buffers[out_buf].device == Device.CUDA and can_run(plan_id):
+            _run_on_gpu(plan_id, out_buf, in_bufs, instrs)
+        else:
+            _run_staged(plan_id, out_buf, in_bufs, instrs)
+        return
+    run_plan(plan, g[].buffers[out_buf].ptr, ins, instrs)
+
+
+def _run_on_gpu(
+    plan_id: Int, out_buf: Int, in_bufs: List[Int], instrs: List[Instr]
+) raises:
+    var g = graph()
+    var bufs = in_bufs.copy()
+    var copied = List[Int]()
+    try:
+        for i in range(len(bufs)):
+            if g[].buffers[bufs[i]].device == Device.CUDA:
+                continue
+            var size = g[].buffers[bufs[i]].nbytes
+            var there = g[].alloc_buffer(size, Device.CUDA)
+            g[].buffers[there].rc = 1
+            copied.append(there)
+            g[].copy_buffer(bufs[i], there, size)
+            bufs[i] = there
+        run_on_gpu(plan_id, out_buf, bufs, instrs)
+    finally:
+        for b in copied:
+            g[].release_buffer(b)
+
+
+def _run_staged(
+    plan_id: Int, out_buf: Int, in_bufs: List[Int], instrs: List[Instr]
+) raises:
+    """Runs a plan on the CPU, on copies of the buffers that are not
+    there."""
+    var g = graph()
+    ref plan = runtime()[].plans[plan_id]
+    g[].stats.kernels_staged += 1
+    var staged = List[Int]()
+
+    def stage(b: Int) raises {mut staged, g} -> Int:
+        var s = g[].alloc_buffer(g[].buffers[b].nbytes)
+        g[].buffers[s].rc = 1
+        staged.append(s)
+        return s
+
+    try:
+        var ins = List[BytePtr](capacity=len(in_bufs))
+        for i in range(len(in_bufs)):
+            var b = in_bufs[i]
+            if g[].buffers[b].device == Device.CPU:
+                ins.append(g[].buffers[b].ptr)
+                continue
+            var seen = in_bufs.index(b)
+            if seen < i:
+                ins.append(ins[seen])
+                continue
+            var s = stage(b)
+            g[].copy_buffer(b, s, g[].buffers[b].nbytes)
+            ins.append(g[].buffers[s].ptr)
+        var result = out_buf
+        if g[].buffers[out_buf].device != Device.CPU:
+            result = stage(out_buf)
+        run_plan(plan, g[].buffers[result].ptr, ins, instrs)
+        if result != out_buf:
+            var count = plan.out_size * plan.dtype.itemsize()
+            g[].copy_buffer(result, out_buf, count)
+    finally:
+        for s in staged:
+            g[].release_buffer(s)
+
+
 def _run(ck: CachedKernel, root: Int, in_bufs: List[Int]) raises:
     """Runs one kernel, reading buffers `in_bufs`, into a new buffer, and
     makes `root` that buffer. A `MiniJit` capture records it."""
     var g = graph()
     var rt = runtime()
-    var out_buf = g[].alloc_buffer(ck.nbytes)
+    var out_buf = g[].alloc_buffer(ck.nbytes, g[].nodes[root].device)
     if rt[].recording:
         for b in in_bufs:
             g[].hold(b)
@@ -520,15 +627,11 @@ def _run(ck: CachedKernel, root: Int, in_bufs: List[Int]) raises:
         )
     if ck.plan >= 0:
         var t0 = perf_counter_ns() if rt[].debug >= 2 else 0
-        ref plan = rt[].plans[ck.plan]
-        var ins = List[BytePtr](capacity=len(in_bufs))
-        for b in in_bufs:
-            ins.append(g[].buffers[b].ptr)
-        run_plan(plan, g[].buffers[out_buf].ptr, ins, ck.instrs)
-        g[].stats.kernels_run += 1
-        if plan.gemm:
-            g[].stats.gemm_kernels += 1
+        run_kernel(ck.plan, out_buf, in_bufs, ck.instrs)
         if rt[].debug >= 2:
+            ref plan = rt[].plans[ck.plan]
+            if g[].buffers[out_buf].device == Device.CUDA:
+                cuda()[].wait()  # time the kernel, not its launch
             var kind = String("gemm  ") if plan.gemm else String("blocks")
             print(
                 t"{kind} {Float64(perf_counter_ns() - t0) / 1e3} us "
@@ -548,6 +651,7 @@ def _signature(order: List[Int], roots: List[Int]) -> NodeKey:
         ref node = g[].nodes[n]
         d.append(node.op)
         d.append(node.dtype.code)
+        d.append(node.device.code)
         d.append(g[].pos[node.s0] if node.s0 >= 0 else -1)
         d.append(g[].pos[node.s1] if node.s1 >= 0 else -1)
         d.append(g[].pos[node.s2] if node.s2 >= 0 else -1)

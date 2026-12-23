@@ -21,7 +21,7 @@ for batch in batches:
 What a replay does, and so what the function may do:
 
 - **Inputs** are the tensors passed in. Every call must pass tensors of
-  the shapes and element types of the second call. Anything else the
+  the shapes, element types, and devices of the second call. Anything else the
   function reads (weights, a cache) is read from the buffers it had
   during the capture.
 - **Host values are fixed at the capture.** Python-style numbers, loop
@@ -38,11 +38,11 @@ What a replay does, and so what the function may do:
 - The function must not read values on the host (`item`, `tolist`).
 """
 
-from std.memory import unsafe_memcpy
 from std.time import perf_counter_ns
 
+from minigrad.device import Device
 from minigrad.dtype import DT
-from minigrad.graph import BytePtr, OP_BUFFER, graph
+from minigrad.graph import OP_BUFFER, graph
 from minigrad.runtime.kernel import (
     JitStep,
     STEP_COPY,
@@ -52,9 +52,9 @@ from minigrad.runtime.kernel import (
     run_copy,
     run_gather,
     run_scatter,
-    run_plan,
     runtime,
 )
+from minigrad.schedule import run_kernel
 from minigrad.tensor import Tensor, jit_state
 from minigrad.uop import UOp
 
@@ -68,6 +68,7 @@ struct MiniJit(Movable):
     """The buffer of each input during the capture."""
     var in_shapes: List[List[Int]]
     var in_dtypes: List[DT]
+    var in_devices: List[Device]
     var outputs: List[Int]
     """The buffer of each output."""
     var out_shapes: List[List[Int]]
@@ -86,6 +87,7 @@ struct MiniJit(Movable):
         self.inputs = List[Int]()
         self.in_shapes = List[List[Int]]()
         self.in_dtypes = List[DT]()
+        self.in_devices = List[Device]()
         self.outputs = List[Int]()
         self.out_shapes = List[List[Int]]()
         self.out_dtypes = List[DT]()
@@ -148,6 +150,7 @@ struct MiniJit(Movable):
             self.inputs.append(_buffer_of(x))
             self.in_shapes.append(x.shape())
             self.in_dtypes.append(x.dtype())
+            self.in_devices.append(x.device())
         rt[].tape.clear()
         jit_state()[].tensors.clear()
         jit_state()[].before.clear()
@@ -162,6 +165,7 @@ struct MiniJit(Movable):
         self.inputs.clear()
         self.in_shapes.clear()
         self.in_dtypes.clear()
+        self.in_devices.clear()
         self.outputs.clear()
 
     def end_capture(mut self, outputs: List[Tensor]) raises -> List[Tensor]:
@@ -260,28 +264,35 @@ struct MiniJit(Movable):
                     t" {inputs[i].shape()}, captured as {self.in_dtypes[i]}"
                     t" {self.in_shapes[i]}"
                 )
+            if inputs[i].device() != self.in_devices[i]:
+                raise Error(
+                    t"MiniJit: input {i} is on {inputs[i].device()}, captured"
+                    t" on {self.in_devices[i]}"
+                )
             now[self.inputs[i]] = _buffer_of(inputs[i])
-        var ins = List[BytePtr]()
+        var bufs = List[Int]()
         var trace = rt[].debug >= 2
         var start = perf_counter_ns()
         for s in self.tape:
             var t0 = perf_counter_ns() if trace else 0
-            ins.clear()
+            bufs.clear()
             for b in s.ins:
-                ins.append(g[].buffers[now.get(b, b)].ptr)
-            var dst = g[].buffers[now.get(s.out, s.out)].ptr
+                bufs.append(now.get(b, b))
+            var out_buf = now.get(s.out, s.out)
             if s.kind == STEP_KERNEL:
                 if s.plan >= 0:
-                    run_plan(rt[].plans[s.plan], dst, ins, s.instrs)
-                    g[].stats.kernels_run += 1
-                    if rt[].plans[s.plan].gemm:
-                        g[].stats.gemm_kernels += 1
-            elif s.kind == STEP_GATHER:
-                run_gather(ins[0], ins[1], dst, s)
-            elif s.kind == STEP_SCATTER:
-                run_scatter(ins[0], ins[1], dst, s)
+                    run_kernel(s.plan, out_buf, bufs, s.instrs)
             else:
-                run_copy(ins[0], ins[1], dst, s)
+                # Eager operations: `Tensor` ran them on the CPU only.
+                var a = g[].buffers[bufs[0]].ptr
+                var index = g[].buffers[bufs[1]].ptr
+                var dst = g[].buffers[out_buf].ptr
+                if s.kind == STEP_GATHER:
+                    run_gather(a, index, dst, s)
+                elif s.kind == STEP_SCATTER:
+                    run_scatter(a, index, dst, s)
+                else:
+                    run_copy(a, index, dst, s)
             if trace:
                 var us = Float64(perf_counter_ns() - t0) / 1e3
                 if s.kind == STEP_KERNEL and s.plan >= 0:
@@ -317,10 +328,8 @@ def _buffer_of(t: Tensor) raises -> Int:
     return graph()[].nodes[t.uop().id].arg[0]
 
 
-def _copy_buffer(src: Int, dst: Int):
+def _copy_buffer(src: Int, dst: Int) raises:
     var g = graph()
-    unsafe_memcpy(
-        dest=g[].buffers[dst].ptr,
-        src=g[].buffers[src].ptr,
-        count=min(g[].buffers[src].nbytes, g[].buffers[dst].nbytes),
+    g[].copy_buffer(
+        src, dst, min(g[].buffers[src].nbytes, g[].buffers[dst].nbytes)
     )

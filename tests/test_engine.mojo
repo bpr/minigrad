@@ -653,5 +653,30 @@ def test_blocks_split_over_threads() raises:
     assert_true(rt[].kernels_split >= split + 30)
 
 
+def test_shared_weight_gradient() raises:
+    """The gradient of a weight that three products share is three matrix
+    products, not one sum over all their terms."""
+    var w = Tensor.randn(20, 30).realize().requires_grad_()
+    var inputs = List[Tensor]()
+    var total: Optional[Tensor] = None
+    for i in range(3):
+        inputs.append(Tensor.randn(8 + i, 20).realize())
+        var y = inputs[i].dot(w).square().sum()
+        total = total.value() + y if total else y
+    total.value().backward()
+    var before = graph()[].stats.gemm_kernels
+    var got = w.grad().realize()
+    # Each output, and each term of the gradient.
+    assert_equal(graph()[].stats.gemm_kernels, before + 6)
+    var want: Optional[Tensor] = None
+    for x in inputs:
+        var term = x.transpose().dot(x.dot(w.detach()).realize()) * 2.0
+        want = want.value() + term if want else term
+    var a = got.tolist()
+    var b = want.value().tolist()
+    for i in range(len(a)):
+        assert_true(abs(a[i] - b[i]) < 1e-3)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

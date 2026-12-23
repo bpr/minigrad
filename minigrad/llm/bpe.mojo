@@ -275,11 +275,7 @@ struct BPETokenizer(Movable):
     ):
         """Appends the tokens of the piece `bytes[lo:hi]`, through the
         cache."""
-        var key = String(
-            unsafe_from_utf8=Span[Byte, origin_of(bytes)](
-                unsafe_ptr=bytes.unsafe_ptr().unsafe_offset(lo), length=hi - lo
-            )
-        )
+        var key = String(unsafe_from_utf8=Span(bytes)[lo:hi])
         var found = self.cache.get(key)
         if found:
             for t in found.value():

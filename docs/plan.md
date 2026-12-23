@@ -77,11 +77,16 @@ API (`docs/python.md`). CPU only. Numbers are in
    13 ms (with backward masks) of 250 ms of kernels; the MLP's, 25 of
    2,530 µs. Fusing keeps the arithmetic, so expect 1-3%: deferred
    behind convolution packing in `gemm`.
-4. **GPU.** Mojo compiles kernels for NVIDIA and AMD ahead of time
-   (`max.gpu`, and `mojo build --emit` lists `nvptx`), which fits this
-   design: the block instruction set and `gemm` become GPU kernels, and
-   the plan picks them. Needs a device field on buffers, transfers, and
-   an allocator per device.
+4. **GPU.** See [gpu-plan.md](../gpu-plan.md). The block interpreter does
+   not carry over; the plan is to generate PTX from each `Kernel` at run
+   time, for NVIDIA only, with MAX as an optional extra unless it
+   proves indispensable. A prototype of the contraction kernel ran a
+   ResNet-18 step's 13 times faster than the CPU. The driver binding,
+   transfers, an allocator per device, and PTX for elementwise kernels
+   and reductions are done, and so is the contraction kernel: mojepa's
+   ResNet-18 step takes 0.22 s, 15 times less than on the CPU, and
+   PyTorch 0.15 s in the same precision. Next: `bfloat16` arithmetic and
+   tensor cores, and memory held.
 5. **The benchmark matrix** of the brief: PyTorch (eager and compiled),
    llama.cpp, and MAX as comparators; vision models; dynamic shapes;
    memory.

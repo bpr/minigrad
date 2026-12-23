@@ -15,6 +15,7 @@ Layers and optimizers are in `minigrad.nn`; the MNIST loader is in
 `minigrad.datasets`. `docs/architecture.md` describes how it works.
 """
 
+from .device import Device
 from .dtype import DT, promote
 from .graph import graph
 from .tensor import Tensor

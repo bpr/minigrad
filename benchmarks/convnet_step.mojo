@@ -1,7 +1,7 @@
 """Time per training step of the MNIST convolutional network on random
 data.
 
-    mojo run -I . benchmarks/convnet_step.mojo [BATCH] [STEPS]
+    mojo run -I . benchmarks/convnet_step.mojo [BATCH] [STEPS] [DEVICE]
 
 The model is `examples/mnist.mojo`'s (tinygrad's `beautiful_mnist`): four
 convolutions, two batch normalizations, two max pools, a linear layer;
@@ -12,6 +12,7 @@ benchmarks/tinygrad/convnet_step.py.
 from std.sys import argv
 from std.time import perf_counter_ns
 
+from minigrad.device import Device
 from minigrad.graph import graph
 from minigrad.nn import Adam, BatchNorm, Conv2d, Linear, Module, collect
 from minigrad.tensor import Tensor
@@ -52,11 +53,14 @@ def main() raises:
     var args = argv()
     var batch = atol(args[1]) if len(args) > 1 else 512
     var steps = atol(args[2]) if len(args) > 2 else 20
+    var device = Device.named(String(args[3]) if len(args) > 3 else "CPU")
     Tensor.manual_seed(0)
     Tensor.train(True)
-    var x = Tensor.rand(batch, 1, 28, 28)
-    var y = Tensor.randint([batch], 0, 10)
+    var x = Tensor.rand(batch, 1, 28, 28).to(device).realize()
+    var y = Tensor.randint([batch], 0, 10).to(device).realize()
     var model = Model()
+    for p in model.parameters():
+        _ = p.to_(device)
     var opt = Adam(model.parameters())
     var times = List[Int]()
     var first = 0

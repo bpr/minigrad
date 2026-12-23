@@ -16,10 +16,13 @@ what makes sharing nodes sound: there is no in-place assignment.
 """
 
 from std.ffi import _Global
+from std.memory import unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
 
+from minigrad.device import Device
 from minigrad.dtype import DT
+from minigrad.runtime.cuda import cuda
 
 comptime BytePtr = Pointer[Byte, MutUntrackedOrigin]
 
@@ -28,7 +31,8 @@ comptime BytePtr = Pointer[Byte, MutUntrackedOrigin]
 comptime OP_BUFFER = 0
 """A realized array; `arg[0]` is its buffer id."""
 comptime OP_CONST = 1
-"""A scalar constant; `arg[0]` holds the value's bits."""
+"""A scalar constant; `arg[0]` holds the value's bits, and `arg[1]` the
+device it is for."""
 
 comptime OP_RESHAPE = 2
 comptime OP_PERMUTE = 3
@@ -76,6 +80,9 @@ comptime OP_CONV = 63
 of `s1` by the weight `s2`; `arg` is the groups, stride, dilation, and
 padding. The scheduler looks through it. It exists for `gradient`, which
 differentiates it as a convolution instead of differentiating `s0`."""
+
+comptime OP_COPY = 64
+"""The input, on the device whose code is `arg[0]`."""
 
 comptime REDUCE_SUM = 0
 comptime REDUCE_MAX = 1
@@ -151,6 +158,8 @@ def op_name(op: Int) -> String:
         return "DETACH"
     if op == OP_CONV:
         return "CONV"
+    if op == OP_COPY:
+        return "COPY"
     return "?"
 
 
@@ -176,6 +185,8 @@ struct Node(Movable):
     """The shape of the result."""
     var arg: List[Int]
     """Operation-specific integers (axes, padding, constant bits, ...)."""
+    var device: Device
+    """Where the result is."""
 
     def __init__(
         out self,
@@ -186,6 +197,7 @@ struct Node(Movable):
         s1: Int,
         s2: Int,
         var arg: List[Int],
+        device: Device,
     ):
         self.op = op
         self.dtype = dtype
@@ -195,6 +207,7 @@ struct Node(Movable):
         self.s2 = s2
         self.shape = shape^
         self.arg = arg^
+        self.device = device
 
 
 struct NodeKey(Copyable, Equatable, Hashable):
@@ -211,7 +224,10 @@ struct Buffer(Movable):
     """A block of memory holding a realized array."""
 
     var ptr: BytePtr
-    """The first byte."""
+    """The first byte. On a GPU it is an address the CPU must not read:
+    see `Graph.buffer_ptr`."""
+    var device: Device
+    """Whose memory it is."""
     var nbytes: Int
     """The size in bytes (0 for a free slot)."""
     var rc: Int
@@ -220,8 +236,9 @@ struct Buffer(Movable):
     """References from `MiniJit` captures, which replay into the buffer
     (counted in `rc` too)."""
 
-    def __init__(out self, ptr: BytePtr, nbytes: Int):
+    def __init__(out self, ptr: BytePtr, nbytes: Int, device: Device):
         self.ptr = ptr
+        self.device = device
         self.nbytes = nbytes
         self.rc = 0
         self.held = 0
@@ -255,6 +272,12 @@ struct Stats(Copyable):
     """Calls to the scheduler."""
     var gemm_kernels: Int
     """Kernels run by the tuned matrix-multiply kernel."""
+    var kernels_staged: Int
+    """Kernels on GPU tensors that the CPU ran, on copies of their
+    inputs."""
+    var device_copies: Int
+    """Buffers copied between the CPU and the GPU, those for
+    `kernels_staged` included."""
     var schedule_hits: Int
     """Calls to the scheduler answered from the schedule cache."""
     var ns_group: Int
@@ -272,6 +295,8 @@ struct Stats(Copyable):
         self.kernels_compiled = 0
         self.schedules = 0
         self.gemm_kernels = 0
+        self.kernels_staged = 0
+        self.device_copies = 0
         self.schedule_hits = 0
         self.ns_group = 0
         self.ns_build = 0
@@ -280,6 +305,12 @@ struct Stats(Copyable):
 
 comptime POOL_LIMIT_BYTES = 1 << 31
 """Freed buffer memory kept for reuse before it goes back to the system."""
+
+
+def _padded(nbytes: Int) -> Int:
+    """Whole cache lines, plus one the SIMD loops may read or write past
+    the last element."""
+    return ((nbytes + 63) // 64) * 64 + 64
 
 
 struct Graph(Movable):
@@ -367,16 +398,41 @@ struct Graph(Movable):
         Returns:
             The node id.
         """
+        var device = self._device_of(op, s0, s1, s2, arg)
         if op != OP_BUFFER and op != OP_CONTIGUOUS:
             var key = Self._key(op, dtype, s0, s1, s2, arg)
             var found = self.table.get(key)
             if found:
                 self.stats.nodes_reused += 1
                 return found.value()
-            var id = self._new_slot(Node(op, dtype, shape^, s0, s1, s2, arg^))
+            var id = self._new_slot(
+                Node(op, dtype, shape^, s0, s1, s2, arg^, device)
+            )
             self.table[key^] = id
             return id
-        return self._new_slot(Node(op, dtype, shape^, s0, s1, s2, arg^))
+        return self._new_slot(Node(op, dtype, shape^, s0, s1, s2, arg^, device))
+
+    def _device_of(
+        self, op: Int, s0: Int, s1: Int, s2: Int, arg: List[Int]
+    ) -> Device:
+        """Where a node's result is: with its inputs. The builders in
+        `UOp` have checked that the inputs agree."""
+        if op == OP_BUFFER:
+            return self.buffers[arg[0]].device
+        if op == OP_CONST:
+            return Device(arg[1])
+        if op == OP_COPY:
+            return Device(arg[0])
+        var code = Device.ANY.code
+        if s0 >= 0:
+            code = self.nodes[s0].device.code
+        if s1 >= 0:
+            code = max(code, self.nodes[s1].device.code)
+        if s2 >= 0:
+            code = max(code, self.nodes[s2].device.code)
+        if op == OP_CONTIGUOUS:
+            return Device(code).or_cpu()
+        return Device(code)
 
     def _new_slot(mut self, var node: Node) -> Int:
         self.stats.nodes_created += 1
@@ -452,6 +508,7 @@ struct Graph(Movable):
         self._unlink(n, dead)
         self.buffers[buffer].rc += 1
         self.nodes[n].op = OP_BUFFER
+        self.nodes[n].device = self.buffers[buffer].device
         self.nodes[n].arg.clear()
         self.nodes[n].arg.append(buffer)
         while len(dead) > 0:
@@ -513,14 +570,12 @@ struct Graph(Movable):
 
     def alloc_buffer(mut self, nbytes: Int) -> Int:
         """Allocates at least `nbytes` of uninitialized, 64-byte-aligned
-        memory, padded by 64 bytes.
+        memory on the CPU, padded by 64 bytes.
 
         Returns:
             The buffer id, with a reference count of zero.
         """
-        # Whole cache lines, plus one the SIMD loops may read or write
-        # past the last element.
-        var size = ((nbytes + 63) // 64) * 64 + 64
+        var size = _padded(nbytes)
         var pooled: Optional[BytePtr] = None
         if size in self.pool:
             try:
@@ -533,14 +588,32 @@ struct Graph(Movable):
         var ptr = pooled.value() if pooled else unsafe_alloc[Byte](
             size, alignment=64
         )
+        return self._new_buffer(ptr, size, Device.CPU)
+
+    def alloc_buffer(mut self, nbytes: Int, device: Device) raises -> Int:
+        """Allocates a buffer like `alloc_buffer(nbytes)` on `device`.
+
+        Raises:
+            If the device has not enough memory.
+        """
+        if device.or_cpu() == Device.CPU:
+            return self.alloc_buffer(nbytes)
+        var size = _padded(nbytes)
+        var address = cuda()[].alloc(size)
+        return self._new_buffer(
+            BytePtr(unsafe_from_address=Int(address)), size, device
+        )
+
+    def _new_buffer(mut self, ptr: BytePtr, size: Int, device: Device) -> Int:
         if len(self.free_buffers) > 0:
             var id = self.free_buffers.pop()
             self.buffers[id].ptr = ptr
+            self.buffers[id].device = device
             self.buffers[id].nbytes = size
             self.buffers[id].rc = 0
             self.buffers[id].held = 0
             return id
-        self.buffers.append(Buffer(ptr, size))
+        self.buffers.append(Buffer(ptr, size, device))
         return len(self.buffers) - 1
 
     def release_buffer(mut self, id: Int):
@@ -553,6 +626,14 @@ struct Graph(Movable):
         var ptr = self.buffers[id].ptr
         self.buffers[id].nbytes = 0
         self.free_buffers.append(id)
+        if self.buffers[id].device == Device.CUDA:
+            try:
+                cuda()[].free(UInt64(Int(ptr)), size)
+            except e:
+                # The driver refuses only after a failure it has already
+                # reported, or for memory that was never its own.
+                print("minigrad: GPU memory not freed:", e)
+            return
         if self.pool_bytes + size > POOL_LIMIT_BYTES:
             ptr.unsafe_free()
             return
@@ -574,9 +655,32 @@ struct Graph(Movable):
         self.buffers[id].held -= 1
         self.release_buffer(id)
 
+    def copy_buffer(mut self, src: Int, dst: Int, count: Int) raises:
+        """Copies the first `count` bytes of buffer `src` into `dst`,
+        whichever devices they are on."""
+        ref s = self.buffers[src]
+        ref d = self.buffers[dst]
+        if s.device == Device.CPU and d.device == Device.CPU:
+            unsafe_memcpy(dest=d.ptr, src=s.ptr, count=count)
+            return
+        var gpu = cuda()
+        if s.device == Device.CPU:
+            gpu[].upload(UInt64(Int(d.ptr)), s.ptr, count)
+        elif d.device == Device.CPU:
+            gpu[].download(d.ptr, UInt64(Int(s.ptr)), count)
+        else:
+            gpu[].copy(UInt64(Int(d.ptr)), UInt64(Int(s.ptr)), count)
+            return
+        self.stats.device_copies += 1
+
     def buffer_ptr(self, node: Int) -> BytePtr:
-        """The memory of `BUFFER` node `node`."""
-        return self.buffers[self.nodes[node].arg[0]].ptr
+        """The memory of `BUFFER` node `node`, which must be on the CPU."""
+        ref buffer = self.buffers[self.nodes[node].arg[0]]
+        if buffer.device != Device.CPU:
+            # A caller that can raise checks first; reading on would be a
+            # segmentation fault with no explanation.
+            abort("minigrad: the CPU cannot read a tensor on the GPU")
+        return buffer.ptr
 
     # ---- gradient slots
 

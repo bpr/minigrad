@@ -16,6 +16,10 @@ in `docs/python.md`.
   there is no way to update part of a buffer. Reason: nodes are
   hash-consed, so tensors with equal values share buffers.
 - **`+=`, `-=`, `*=`** rebind the tensor the same way.
+- **Devices are `Device.CPU` and `Device.CUDA`** (or their names), and
+  tensors are made on the CPU: there is no `device=` argument and no
+  default device. Move them with `to` or, in place, `to_`. `to_` realizes
+  the tensor; tinygrad's is lazy.
 - **`MiniJit`**, minigrad's `TinyJit`, is called as `jit(f, inputs)`
   with a list of tensors,
   not as a decorator. A replay copies each tensor assigned in the step

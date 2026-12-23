@@ -44,6 +44,7 @@ pixi run mojo run -I . examples/mnist.mojo
 pixi run mojo build -I . -o build/mlp benchmarks/mlp_step.mojo
 MINIGRAD_DEBUG=2 build/mlp   # print every kernel run (and MiniJit replay step), with its time
 MINIGRAD_THREADS=1 build/mlp # cap the threads of every kernel
+MINIGRAD_CUDA_MEMORY=1024 build/mlp # cap the GPU memory held, in MiB
 ```
 
 Tests import `tests/helpers.mojo`, so they need `-I tests` as well
@@ -86,6 +87,7 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | Path | Contents |
 |---|---|
 | `minigrad/dtype.mojo` | `DT`, the element types, and their promotion lattice |
+| `minigrad/device.mojo` | `Device`: the CPU, or the first NVIDIA GPU |
 | `minigrad/view.mojo` | `View`: strided, masked views; every movement op as a view-to-view map |
 | `minigrad/graph.mojo` | The node arena: hash-consing, reference counts, buffers and their pool |
 | `minigrad/uop.mojo` | `UOp`, a counted handle to a node, and the node-building operations (shape checks, constant folding) |
@@ -94,6 +96,10 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | `minigrad/runtime/kernel.mojo` | `Kernel`, `Plan`, `make_plan` (lowering), `run_plan` (the executor) |
 | `minigrad/runtime/blockops.mojo` | Typed SIMD loops over one block: the executor's instruction set |
 | `minigrad/runtime/gemm.mojo` | The tuned matrix-multiply kernel (also runs convolutions), and its matrix-vector path |
+| `minigrad/runtime/ptx.mojo` | Writes a plan's kernel as PTX: elementwise and reductions |
+| `minigrad/runtime/contraction.mojo` | PTX for matrix products and convolutions, in tiles |
+| `minigrad/runtime/gpu.mojo` | Compiles GPU kernels, one for each plan, and launches them |
+| `minigrad/runtime/cuda.mojo` | The GPU through `libcuda`: memory and its pool, copies, compiling and launching PTX |
 | `minigrad/runtime/pool.mojo` | The persistent thread pool: `run_parallel[task](ctx, n)` |
 | `minigrad/tensor.mojo` | `Tensor`: the user API |
 | `minigrad/nn/` | Layers (`Linear`, `Conv2d`, `BatchNorm`, `LayerNorm`) and optimizers (`SGD`, `Adam`, `AdamW`) |
@@ -229,6 +235,16 @@ Design points that span several files:
   method needs that the engine lacks goes in Python when it composes
   from existing operations, in Mojo (plus one `_ext` line) when not.
   Rebuild `_ext.so` after any change to the engine.
+- **GPU tensors** (`docs/architecture.md`, "Every node has a device"):
+  never read `Buffer.ptr` directly; `Graph.buffer_ptr` checks that the CPU
+  can. Read values through `Tensor._host_uop`, and end with `_ = u^`,
+  since a copy from the GPU has no other handle. An operation that makes a
+  tensor of its own (`arange` in `argmax`) puts it beside its input with
+  `_beside`. The GPU also drives the display here: cap memory in tests and
+  keep kernels short. A new elementwise operation needs a case in
+  `runtime/ptx.mojo` as well as in `blockops.mojo`, and one in
+  `tests/test_gpu_kernels.mojo`. Small products run as plain reductions;
+  `runtime()[].tile_all_products` sends them to the contraction kernel.
 - **Threads come from one pool** (`runtime/pool.mojo`), used by `gemm`,
   batched products, and block kernels of 32K loop elements or more. Jobs
   are split into several chunks per thread where that costs nothing, so

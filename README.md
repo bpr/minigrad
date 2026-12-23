@@ -89,7 +89,7 @@ Early. What works, on CPU:
   `beautiful_mnist.py` runs on it with its imports changed
   (`examples/beautiful_mnist.py`). See `docs/python.md`.
 
-What does not exist yet: a GPU backend, an HTTP server in front of the
+What does not exist yet: a GPU backend for cards other than NVIDIA's, an HTTP server in front of the
 batcher, group-wise or 4-bit quantization, slicing and index tensors
 in the Mojo API (Python has them), and models beyond GPT-2. `docs/plan.md` has the order of
 work.

@@ -18,6 +18,7 @@ job that has already moved on.
 
 from std.atomic import Atomic
 from std.ffi import _get_global, external_call
+from std.memory import OpaquePointer
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv
 from std.sys import num_physical_cores
@@ -153,8 +154,8 @@ def _pool_init() -> _Opaque:
 
 def _pool_destroy(p: _Opaque):
     """Stops and joins the threads. The `_State` is left allocated."""
-    if case .Some(ptr) = p:
-        var s = _StatePtr(unsafe_from_address=Int(ptr))
+    if p:
+        var s = _StatePtr(unsafe_from_address=Int(p.value()))
         Atomic[Int32].store(Pointer(to=s[].stop), 1)
         _ = Atomic[Int32].fetch_add(Pointer(to=s[].gen), 1)
         _futex(Pointer(to=s[].gen), 129, 1 << 30)  # FUTEX_WAKE_PRIVATE

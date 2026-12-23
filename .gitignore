@@ -9,3 +9,7 @@ build/
 # the Python bindings engine, built by pixi run python-build
 python/minigrad/_ext.so
 __pycache__/
+
+# experiments and commit message drafts, kept out of the repository
+/prototypes/
+/commit_msg.txt

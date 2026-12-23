@@ -18,6 +18,7 @@ from std.memory import ArcPointer, unsafe_memcpy
 from std.os import abort
 from std.utils.numerics import inf
 
+from minigrad.device import Device
 from minigrad.dtype import DT, promote, sum_acc_dtype
 from minigrad.gradient import compute_gradients
 from minigrad.graph import (
@@ -59,6 +60,7 @@ from minigrad.runtime.kernel import (
     run_scatter,
     runtime,
 )
+from minigrad.runtime.cuda import cuda
 from minigrad.schedule import realize
 from minigrad.uop import UOp, broadcast_shapes
 from minigrad.view import prod
@@ -74,6 +76,11 @@ def read_element(dt: DT, p: BytePtr, i: Int) -> Float64:
         if dt.code == c:
             return _read[mojo_dtype(c)](p, i)
     return 0.0
+
+
+def _require_cpu(u: UOp, what: String) raises:
+    if u.device() != Device.CPU:
+        raise Error(t"{what} works on the CPU only: use to(Device.CPU)")
 
 
 def _record(var s: JitStep):
@@ -384,6 +391,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """The element type."""
         return self.cell[].uop.dtype()
 
+    def device(self) -> Device:
+        """Where the tensor's memory is, or will be."""
+        return self.cell[].uop.device().or_cpu()
+
     def ndim(self) -> Int:
         """The number of dimensions."""
         return self.cell[].uop.ndim()
@@ -398,6 +409,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             self.shape(),
             " dtype=",
             self.dtype(),
+            " device=",
+            self.device(),
             " realized" if self.uop().is_realized() else " lazy",
             ">",
         )
@@ -407,6 +420,72 @@ struct Tensor(ImplicitlyCopyable, Writable):
         self.cell[].uop = u
         if self.cell[].slot >= 0:
             graph()[].grad_slots[self.cell[].slot].node = u.id
+
+    # ---- devices
+
+    def to(self, device: Device) raises -> Tensor:
+        """This tensor on `device`: the tensor itself if it is there, else
+        a lazy copy. Gradients flow back through the copy.
+
+        ```mojo
+        var x = Tensor.rand(256, 512).to(Device.CUDA)
+        ```
+
+        The operands of an operation must be on one device, except that
+        constants (`zeros`, `full`, numbers) go with either.
+
+        Raises:
+            If the device is a GPU and there is none.
+        """
+        if device == Device.CUDA:
+            _ = cuda()
+        if self.uop().device() == device:
+            return self
+        return Tensor(self.uop().to(device))
+
+    def to(self, device: String) raises -> Tensor:
+        """This tensor on the device called "CPU" or "CUDA"; see the
+        overload taking a `Device`."""
+        return self.to(Device.named(device))
+
+    def to_(self, device: Device) raises -> Tensor:
+        """Moves this tensor (every copy of it) and its gradient to
+        `device`, now. Move a model's parameters before making its
+        optimizer, which keeps its state beside them:
+
+        ```mojo
+        for p in model.parameters():
+            _ = p.to_(Device.CUDA)
+        var opt = SGD(model.parameters())
+        ```
+
+        Returns:
+            This tensor, realized.
+
+        Raises:
+            If the device is a GPU and there is none, or it is out of
+            memory.
+        """
+        var g = graph()
+        var moved = self.to(device).uop().contiguous()
+        var both: List[UOp] = [moved]
+        var slot = self.cell[].slot
+        var had_grad = slot >= 0 and g[].grad_slots[slot].grad >= 0
+        if had_grad:
+            var grad = UOp(id=g[].grad_slots[slot].grad)
+            both.append(grad.to(device).contiguous())
+        realize(both)
+        self._replace(moved)
+        if had_grad:
+            g[].incref(both[1].id)
+            g[].decref(g[].grad_slots[slot].grad)
+            g[].grad_slots[slot].grad = both[1].id
+        return self
+
+    def to_(self, device: String) raises -> Tensor:
+        """Moves this tensor to the device called "CPU" or "CUDA"; see the
+        overload taking a `Device`."""
+        return self.to_(Device.named(device))
 
     # ---- realization and data
 
@@ -439,19 +518,34 @@ struct Tensor(ImplicitlyCopyable, Writable):
             realize([u])
         return u
 
+    def _beside(self, x: Tensor) -> Tensor:
+        """`x`, made on the CPU, where this tensor is."""
+        return Tensor(x.uop().to(self.uop().device()))
+
+    def _host_uop(self) raises -> UOp:
+        """A realized node holding the elements in row-major order in the
+        CPU's memory: a copy if the tensor is on the GPU."""
+        var u = self._contiguous_uop()
+        if u.device() != Device.CPU:
+            u = u.to(Device.CPU)
+            realize([u])
+        return u
+
     def tolist(self) raises -> List[Float64]:
         """The elements in row-major order, realizing the tensor.
 
         Returns:
             Every element converted to `Float64`.
         """
-        var u = self._contiguous_uop()
+        var u = self._host_uop()
         var p = graph()[].buffer_ptr(u.id)
         var dt = u.dtype()
         var out = List[Float64](capacity=u.size())
         comptime for c in range(DT.COUNT):
             if dt.code == c:
                 _read_all[mojo_dtype(c)](p, u.size(), out)
+        # A copy from the GPU has no other handle: keep it past the read.
+        _ = u^
         return out^
 
     def item(self) raises -> Float64:
@@ -464,8 +558,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
             raise Error(
                 t"item() needs one element, the shape is {self.shape()}"
             )
-        var u = self._contiguous_uop()
-        return read_element(u.dtype(), graph()[].buffer_ptr(u.id), 0)
+        var u = self._host_uop()
+        var v = read_element(u.dtype(), graph()[].buffer_ptr(u.id), 0)
+        _ = u^  # a copy from the GPU has no other handle
+        return v
 
     def data_ptr(self) raises -> BytePtr:
         """The tensor's memory, realizing it in place.
@@ -476,13 +572,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
         tensors that have the same value.
 
         Raises:
-            If the tensor is a view that is not its own buffer.
+            If the tensor is a view that is not its own buffer, or is on
+            the GPU.
         """
         var u = self.uop()
         if u.op() != OP_BUFFER:
             realize([u])
         if u.op() != OP_BUFFER:
             raise Error("data_ptr() of a view; call contiguous() first")
+        _require_cpu(u, "data_ptr()")
         return graph()[].buffer_ptr(u.id)
 
     # ---- eager operations (outside the lazy graph)
@@ -533,6 +631,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             raise Error(t"take_rows(): indices of shape {idx.shape()}")
         var out_shape = shape.copy()
         out_shape[0] = idx.size()
+        _require_cpu(u, "take_rows()")
+        _require_cpu(idx, "take_rows()")
         var res = UOp.new_buffer(u.dtype(), out_shape)
         var g = graph()
         var s = JitStep(
@@ -618,6 +718,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var at = start._contiguous_uop()
         if at.size() != 1:
             raise Error("write_(): the start must be a one-element tensor")
+        for x in [u, v, at]:
+            _require_cpu(x, "write_()")
         var st = JitStep(
             STEP_COPY,
             -1,
@@ -686,6 +788,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 t" {shape}"
             )
         var v = value.cast(u.dtype())._contiguous_uop()
+        for x in [u, v, idx]:
+            _require_cpu(x, "put_rows_()")
         var st = JitStep(
             STEP_SCATTER,
             -1,
@@ -874,6 +978,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
             raise Error(t"assign of shape {v.shape()} to {u.shape()}")
         if u.dtype() != v.dtype():
             raise Error(t"assign of dtype {v.dtype()} to {u.dtype()}")
+        if v.device() == Device.ANY:
+            v = v.to(u.device())
+        elif u.device() != Device.ANY and u.device() != v.device():
+            raise Error(t"assign from {v.device()} to a tensor on {u.device()}")
         if runtime()[].recording:
             # A MiniJit capture remembers the value each tensor had
             # before the step, to copy the new value back into it.
@@ -1675,7 +1783,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         # Weight position i by n - i: the largest weight is the first hit.
         var shape = List[Int](length=self.ndim(), fill=1)
         shape[a] = n
-        var w = Tensor.arange(n, 0, -1).reshape(shape)
+        var w = self._beside(Tensor.arange(n, 0, -1)).reshape(shape)
         var hit = (m.cast(DT.int32) * w)._reduce(REDUCE_MAX, [a], False)
         return n - hit
 
@@ -1972,9 +2080,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             var t = self.shape()[self.ndim() - 2]
             var l = key.shape()[key.ndim() - 2]
             var allowed = (
-                Tensor.arange(l)
+                self._beside(Tensor.arange(l))
                 .reshape(1, l)
-                .le((Tensor.arange(t) + (l - t)).reshape(t, 1))
+                .le((self._beside(Tensor.arange(t)) + (l - t)).reshape(t, 1))
             )
             scores = allowed.where(scores, -inf[DType.float64]())
         if attn_mask:
@@ -1990,9 +2098,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var r = self.shape()[self.ndim() - 2]
         var c = self.shape()[self.ndim() - 1]
         var keep = (
-            Tensor.arange(c)
+            self._beside(Tensor.arange(c))
             .reshape(1, c)
-            .le((Tensor.arange(r) + diagonal).reshape(r, 1))
+            .le((self._beside(Tensor.arange(r)) + diagonal).reshape(r, 1))
         )
         return keep.where(self, self._scalar(0.0, True))
 
@@ -2001,9 +2109,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var r = self.shape()[self.ndim() - 2]
         var c = self.shape()[self.ndim() - 1]
         var keep = (
-            Tensor.arange(c)
+            self._beside(Tensor.arange(c))
             .reshape(1, c)
-            .ge((Tensor.arange(r) + diagonal).reshape(r, 1))
+            .ge((self._beside(Tensor.arange(r)) + diagonal).reshape(r, 1))
         )
         return keep.where(self, self._scalar(0.0, True))
 
@@ -2012,7 +2120,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def one_hot(self, num_classes: Int) raises -> Tensor:
         """A new last dimension of size `num_classes` holding 1 at each
         element's index and 0 elsewhere, as `bool`."""
-        return self.unsqueeze(-1).eq(Tensor.arange(num_classes))
+        return self.unsqueeze(-1).eq(self._beside(Tensor.arange(num_classes)))
 
     def sparse_categorical_crossentropy(self, target: Tensor) raises -> Tensor:
         """The mean cross-entropy between these logits (classes along the
@@ -2028,7 +2136,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         scales the rest by `1 / (1 - p)`; otherwise the identity."""
         if not graph()[].training or p == 0.0:
             return self
-        var keep = Tensor.uniform(self.shape(), 0.0, 1.0).ge(p)
+        var keep = self._beside(Tensor.uniform(self.shape(), 0.0, 1.0)).ge(p)
         return keep.where(self, 0.0) * (1.0 / (1.0 - p))
 
     def layernorm(self, axis: Int = -1, eps: Float64 = 1e-5) raises -> Tensor:
