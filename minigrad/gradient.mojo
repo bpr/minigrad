@@ -28,6 +28,7 @@ from minigrad.graph import (
     OP_EXP,
     OP_EXPAND,
     OP_FLIP,
+    OP_GATHER,
     OP_LOG,
     OP_MAX,
     OP_MUL,
@@ -384,6 +385,8 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
             var mask = x.alu2(OP_CMPEQ, ret.expand(shape)).cast(ctx.dtype())
             var count = mask.reduce(REDUCE_SUM, axes).expand(shape)
             out.append(_mul(mask.alu2(OP_DIV, count), ctx.expand(shape)))
+    elif op == OP_GATHER:
+        raise Error("gather() has no gradient yet")
     elif op == OP_CONTIGUOUS:
         out.append(ctx)
     elif op == OP_COPY:

@@ -1592,6 +1592,43 @@ struct Tensor(ImplicitlyCopyable, Writable):
         _ = shape.pop(d)
         return s.reshape(shape)
 
+    def gather(self, dim: Int, index: Tensor) raises -> Tensor:
+        """The elements at `index` along dimension `dim`:
+        `out[i][j] = self[index[i][j]][j]` for a matrix and `dim` 0.
+
+        Args:
+            dim: The dimension the indices are for; negative counts from
+                the end.
+            index: The indices, of an integer type, with as many
+                dimensions as this tensor. In the dimensions other than
+                `dim` it can be smaller, and then reads the first ones.
+
+        Returns:
+            A tensor of the shape of `index`. Realizing it raises an error
+            if an index is negative or past the end.
+
+        Raises:
+            If the shapes do not fit, or the indices are not integers.
+        """
+        var d = self._axis(dim)
+        var shape = self.shape()
+        var index_shape = index.shape()
+        if len(index_shape) != len(shape):
+            raise Error(
+                t"gather(): indices of shape {index_shape} for a tensor of"
+                t" shape {shape}"
+            )
+        var keep = List[Int]()
+        for i in range(len(shape)):
+            if i != d and index_shape[i] > shape[i]:
+                raise Error(
+                    t"gather(): indices of shape {index_shape} for a tensor"
+                    t" of shape {shape}"
+                )
+            keep.append(0)
+            keep.append(shape[i] if i == d else index_shape[i])
+        return Tensor(self.uop().shrink(keep).gather(d, index.uop()))
+
     def __getitem__(self, *index: Int) raises -> Tensor:
         """Indexes the leading dimensions, dropping them."""
         var out = self

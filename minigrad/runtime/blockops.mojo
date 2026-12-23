@@ -485,6 +485,89 @@ def gather_table_block(
             return
 
 
+def index_element(dt: DT, p: BytePtr, i: Int) -> Int:
+    """Reads one of a block of indices.
+
+    Args:
+        dt: The type of the indices: `int32` or `int64`.
+        p: The block.
+        i: The position in the block.
+
+    Returns:
+        The index there.
+    """
+    if dt == DT.int32:
+        return Int(p.unsafe_bitcast[Int32]()[unsafe_offset=i])
+    return Int(p.unsafe_bitcast[Int64]()[unsafe_offset=i])
+
+
+def _gather_indexed[
+    dt: DType, index_dt: DType
+](
+    a: BytePtr,
+    stride: Int,
+    index: BytePtr,
+    scale: Int,
+    limit: Int,
+    o: BytePtr,
+    n: Int,
+) -> Int:
+    var pa = a.unsafe_bitcast[Scalar[dt]]()
+    var pi = index.unsafe_bitcast[Scalar[index_dt]]()
+    var po = o.unsafe_bitcast[Scalar[dt]]()
+    var bad = -1
+    for i in range(n):
+        var at = Int(pi[unsafe_offset=i])
+        if at >= 0 and at < limit:
+            po[unsafe_offset=i] = pa[unsafe_offset=i * stride + at * scale]
+        else:
+            po[unsafe_offset=i] = 0
+            if bad < 0:
+                bad = i
+    return bad
+
+
+def gather_indexed_block(
+    dt: DT,
+    index_dt: DT,
+    a: BytePtr,
+    stride: Int,
+    index: BytePtr,
+    scale: Int,
+    limit: Int,
+    o: BytePtr,
+    n: Int,
+) -> Int:
+    """Copies elements at computed positions to a block:
+    `o[i] = a[i * stride + index[i] * scale]`, and zero where `index[i]`
+    is not in `[0, limit)`. Touches exactly `n` elements.
+
+    Args:
+        dt: The type of the elements.
+        index_dt: The type of the indices: `int32` or `int64`.
+        a: The element that position 0 with index 0 reads.
+        stride: Elements per step of the position.
+        index: The block of indices.
+        scale: Elements per step of the index.
+        limit: The number of indices there are.
+        o: The block to fill.
+        n: The number of elements.
+
+    Returns:
+        The first position whose index is out of range, or -1.
+    """
+    comptime for c in range(DT.COUNT):
+        if dt.code == c:
+            if index_dt == DT.int32:
+                return _gather_indexed[mojo_dtype(c), DType.int32](
+                    a, stride, index, scale, limit, o, n
+                )
+            return _gather_indexed[mojo_dtype(c), DType.int64](
+                a, stride, index, scale, limit, o, n
+            )
+    return -1
+
+
 # ---- output
 
 

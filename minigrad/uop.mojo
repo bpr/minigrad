@@ -33,6 +33,7 @@ from minigrad.graph import (
     OP_EXP,
     OP_EXPAND,
     OP_FLIP,
+    OP_GATHER,
     OP_LOG,
     OP_MAX,
     OP_MOD,
@@ -656,6 +657,67 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return a
         return UOp._make3(
             OP_WHERE, a.dtype(), self.shape(), List[Int](), self, a, b
+        )
+
+    # ---- gather
+
+    def _before_cast(self) -> UOp:
+        """This array without the casts at the bottom of its movements:
+        casting the result to this array's type gives this array."""
+        var op = self.op()
+        if op == OP_CAST:
+            return self.src(0)
+        if not is_movement(op):
+            return self
+        var inner = self.src(0)._before_cast()
+        if inner.dtype() == self.dtype():
+            return self
+        return UOp._make1(op, inner.dtype(), self.shape(), self.arg(), inner)
+
+    def gather(self, dim: Int, index: UOp) raises -> UOp:
+        """Reads this array at computed indices along one dimension:
+        `out[.., i, ..] = self[.., index[.., i, ..], ..]`.
+
+        Args:
+            dim: The dimension the indices are for.
+            index: The indices, of an integer type. It has this array's
+                shape in every dimension but `dim`.
+
+        Returns:
+            An array of the shape of `index`. Realizing it raises an
+            error if an index is out of range.
+
+        Raises:
+            If the shapes do not fit, the indices are not integers, or
+            the arrays are on different devices.
+        """
+        var shape = self.shape()
+        var index_shape = index.shape()
+        var fits = len(shape) == len(index_shape) and dim < len(shape)
+        if fits:
+            for d in range(len(shape)):
+                if d != dim and shape[d] != index_shape[d]:
+                    fits = False
+        if not fits:
+            raise Error(
+                t"gather along dimension {dim} of {shape} by indices of"
+                t" shape {index_shape}"
+            )
+        var dt = index.dtype()
+        if not dt.is_int():
+            raise Error(t"gather needs integer indices, got {dt}")
+        _ = _common_device(self, index)
+        # A cast is done on what is read, not on all there is to read.
+        var stored = self._before_cast()
+        if stored.dtype() != self.dtype():
+            return stored.gather(dim, index).cast(self.dtype())
+        # The executor reads two index types.
+        if dt == DT.uint32 or dt == DT.uint64:
+            dt = DT.int64
+        elif dt != DT.int64:
+            dt = DT.int32
+        return UOp._make2(
+            OP_GATHER, self.dtype(), index_shape^, [dim], self, index.cast(dt)
         )
 
     # ---- reduce

@@ -13,7 +13,7 @@ from minigrad.dtype import DT
 from minigrad.graph import BytePtr, graph
 from minigrad.runtime.contraction import Tiles, choose_tiles, contraction_ptx
 from minigrad.runtime.cuda import cuda
-from minigrad.runtime.kernel import Instr, K_CONST, Plan, runtime
+from minigrad.runtime.kernel import Instr, K_CONST, K_GATHER, Plan, runtime
 from minigrad.runtime.ptx import (
     THREADS,
     Tiling,
@@ -98,9 +98,12 @@ comptime _COMPILED = _Global["minigrad_gpu_kernels", _init_compiled]
 
 
 def can_run(plan_id: Int) -> Bool:
-    """Whether a plan's indices fit the 32 bits its GPU kernel would
-    compute them in."""
+    """Whether the GPU can run a plan: it does not gather, and its
+    indices fit the 32 bits its GPU kernel would compute them in."""
     ref plan = runtime()[].plans[plan_id]
+    for ins in plan.instrs:
+        if ins.op == K_GATHER:
+            return False
     ref dims = plan.dims
     comptime MOST = (1 << 31) - 1
     var elements = 1

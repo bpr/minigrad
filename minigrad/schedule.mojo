@@ -21,6 +21,10 @@ A reshape that is not expressible as one strided view of what lies below
 it (see `View.reshape`), or sliding windows over a padded view (see
 `View.window`), cannot fuse: the input of that movement is added to the
 roots and scheduling starts again.
+
+A `GATHER` fuses like an elementwise operation: its index is part of the
+kernel's program, and what it reads is a buffer (a root, if it was not
+one) seen through one view, moved by the index.
 """
 
 from std.time import perf_counter_ns
@@ -45,6 +49,7 @@ from minigrad.graph import (
     OP_EXP,
     OP_EXPAND,
     OP_FLIP,
+    OP_GATHER,
     OP_LOG,
     OP_MOD,
     OP_MUL,
@@ -65,6 +70,7 @@ from minigrad.runtime.gpu import can_run, run_on_gpu
 from minigrad.runtime.kernel import (
     Instr,
     K_CONST,
+    K_GATHER,
     K_LOAD,
     Kernel,
     CachedKernel,
@@ -96,6 +102,12 @@ def _breaks_zeros(op: Int) -> Bool:
         or op == OP_POW
         or op == OP_CMPEQ
     )
+
+
+def _looks_through(op: Int) -> Bool:
+    """Whether `op` computes nothing: it moves its first input or marks
+    it for `gradient`."""
+    return is_movement(op) or op == OP_DETACH or op == OP_CONV
 
 
 struct _Scheduler(Movable):
@@ -188,6 +200,18 @@ struct _Scheduler(Movable):
                 var sop = g[].nodes[s].op
                 if sop != OP_BUFFER and sop != OP_CONST:
                     self.is_root[g[].pos[s]] = True
+        # What a gather reads, below its movements, needs a buffer. (A
+        # constant too: its one element.)
+        for i in range(n):
+            if g[].nodes[self.order[i]].op != OP_GATHER:
+                continue
+            var s = g[].nodes[self.order[i]].s0
+            while not self.is_root[g[].pos[s]] and _looks_through(
+                g[].nodes[s].op
+            ):
+                s = g[].nodes[s].s0
+            if g[].nodes[s].op != OP_BUFFER:
+                self.is_root[g[].pos[s]] = True
         # Parents before inputs: each node learns which kernel reads it.
         for ii in range(n):
             var i = n - 1 - ii
@@ -289,8 +313,12 @@ struct _Scheduler(Movable):
         """The view through which a kernel reads `leaf` after the
         movements of `chain`, or `None` (setting `fail_node`) when a
         reshape does not fuse."""
+        return self._through(View.identity(graph()[].nodes[leaf].shape), chain)
+
+    def _through(mut self, var v: View, chain: Int) -> Optional[View]:
+        """The view `v` after the movements of `chain`, or `None`
+        (setting `fail_node`) when a reshape does not fuse."""
         var g = graph()
-        var v = View.identity(g[].nodes[leaf].shape)
         var c = chain
         while c != 0:
             var m = self.chain_node[c]
@@ -340,6 +368,54 @@ struct _Scheduler(Movable):
                     return i
         k.loads.append(Load(node, view^, dt))
         k.instrs.append(Instr(K_LOAD, dt, dt, len(k.loads) - 1, -1, -1))
+        return len(k.instrs) - 1
+
+    def _emit_gather(mut self, mut k: Kernel, node: Int, chain: Int) -> Int:
+        """Appends the instructions of the `GATHER` `node` seen through
+        `chain`, as `_emit` does.
+
+        The load's view gives the position read at index zero: what is
+        gathered from, with its dimension cut to the first element and
+        repeated for every index, then the movements of `chain`. Each
+        step of the index adds the stride that dimension had."""
+        var g = graph()
+        var x = g[].nodes[node].s0
+        var index = g[].nodes[node].s1
+        var d = g[].nodes[node].arg[0]
+        var leaf = x
+        var below = 0
+        while g[].nodes[leaf].op != OP_BUFFER and (
+            not self.is_root[g[].pos[leaf]]
+        ):
+            if is_movement(g[].nodes[leaf].op):
+                below = self._chain(below, leaf)
+            leaf = g[].nodes[leaf].s0
+        var source = self._leaf_view(leaf, below)
+        if not source:
+            return -1
+        if source.value().has_mask():
+            # A load has one mask, and this one's belongs to the pads in
+            # `chain`, where the index means nothing. Pad a buffer.
+            self.fail_node = x
+            return -1
+        var first = List[Int]()
+        for i in range(len(g[].nodes[x].shape)):
+            first.append(0)
+            first.append(1 if i == d else g[].nodes[x].shape[i])
+        var scale = source.value().strides[d]
+        var view = self._through(
+            source.value().shrink(first).expand(g[].nodes[index].shape), chain
+        )
+        if not view:
+            return -1
+        var limit = g[].nodes[x].shape[d]
+        var dt = g[].nodes[node].dtype
+        var index_dt = g[].nodes[index].dtype
+        var at = self._emit(k, index, chain, False)
+        if at < 0:
+            return -1
+        k.loads.append(Load(leaf, view.value().copy(), dt, scale, limit))
+        k.instrs.append(Instr(K_GATHER, dt, index_dt, at, len(k.loads) - 1, -1))
         return len(k.instrs) - 1
 
     def _emit(mut self, mut k: Kernel, node: Int, chain: Int, top: Bool) -> Int:
@@ -395,6 +471,8 @@ struct _Scheduler(Movable):
             or op == OP_CONV
         ):
             idx = self._emit(k, g[].nodes[node].s0, chain, False)
+        elif op == OP_GATHER:
+            idx = self._emit_gather(k, node, chain)
         else:
             if self.chain_padded[chain] and _breaks_zeros(op):
                 # A pad moved onto the loads leaves zeros where it pads;
@@ -627,7 +705,13 @@ def _run(ck: CachedKernel, root: Int, in_bufs: List[Int]) raises:
         )
     if ck.plan >= 0:
         var t0 = perf_counter_ns() if rt[].debug >= 2 else 0
-        run_kernel(ck.plan, out_buf, in_bufs, ck.instrs)
+        try:
+            run_kernel(ck.plan, out_buf, in_bufs, ck.instrs)
+        except e:
+            # Nothing refers to the output yet: `root` stays as it was.
+            g[].buffers[out_buf].rc += 1
+            g[].release_buffer(out_buf)
+            raise e^
         if rt[].debug >= 2:
             ref plan = rt[].plans[ck.plan]
             if g[].buffers[out_buf].device == Device.CUDA:

@@ -40,6 +40,10 @@ in `docs/python.md`.
   tinygrad's GPT-2 example does not have.
 - **`take_rows(ids)` is an eager, host-side embedding lookup** with a
   list of ints; tinygrad's `Embedding` is lazy and differentiable.
+- **`gather` raises on an index out of range**, as PyTorch does, when the
+  result is computed; tinygrad's reads zero. Negative indices are out of
+  range too. It reads the elements directly, where tinygrad sums over a
+  one-hot mask, and has no gradient yet.
 - **GPT-2 decode attends to the cache rounded up to 64 rows**, masked;
   tinygrad's example masks the whole `MAX_CONTEXT` cache and uses
   symbolic shapes. Both keep shapes fixed across steps for replay.
@@ -120,14 +124,16 @@ in `docs/python.md`.
 
 ## Engine
 
-- **No code generation.** Kernels run on a block interpreter and a tuned
-  matrix-multiply kernel, both compiled ahead of time; tinygrad renders
-  and compiles a kernel per fused expression.
+- **No code generation on the CPU.** Kernels run on a block interpreter
+  and a tuned matrix-multiply kernel, both compiled ahead of time;
+  tinygrad renders and compiles a kernel per fused expression, as
+  minigrad does for the GPU, in PTX.
 - **One view per load**; tinygrad's original ShapeTracker stacked views.
   minigrad copies instead when views do not compose.
 - **Reductions always get a buffer**; tinygrad can fuse elementwise work
   after a reduction into the same kernel.
-- **CPU only**, for now.
+- **Two devices**: the CPU, and one NVIDIA GPU. tinygrad has many
+  backends, and splits tensors over several devices.
 - **The GPT-2 tokenizer is a hand-written matcher** for GPT-2's
   pre-tokenizing regex. It is exact for ASCII and Latin-1 and agrees
   with tiktoken on the test texts (including emoji and CJK), but it

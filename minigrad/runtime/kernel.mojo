@@ -17,6 +17,10 @@ are cached by `Kernel.key()` and a training loop lowers each kernel once.
 `run_plan` executes a plan: an odometer over the outer dimensions, and
 for each position the instructions run block by block along the vector
 dimension (see `minigrad.runtime.blockops`).
+
+A `K_GATHER` instruction is a load whose position includes an index the
+kernel computed. An index out of range reads as zero, and `run_plan`
+raises when its threads are done.
 """
 
 from std.ffi import _Global
@@ -50,7 +54,9 @@ from minigrad.runtime.blockops import (
     fill_block,
     fill_identity,
     gather_block,
+    gather_indexed_block,
     gather_table_block,
+    index_element,
     reduce_into_block,
     segment_reduce_block,
     splat_block,
@@ -65,6 +71,9 @@ comptime K_LOAD = 100
 """Instruction: read load `a` of the kernel."""
 comptime K_CONST = 101
 """Instruction: the constant whose `CONST` argument is `a`."""
+comptime K_GATHER = 102
+"""Instruction: read load `b` of the kernel, moved by the index that
+instruction `a` computes."""
 
 comptime SLOT_BYTES = 2176
 """Bytes per block temporary: `BLOCK` 8-byte elements plus padding,
@@ -76,7 +85,7 @@ struct Instr(Copyable):
     of earlier instructions."""
 
     var op: Int
-    """An elementwise `OP_*` code, `K_LOAD`, or `K_CONST`."""
+    """An elementwise `OP_*` code, `K_LOAD`, `K_CONST`, or `K_GATHER`."""
     var dtype: DT
     """The element type of the result."""
     var src_dtype: DT
@@ -96,6 +105,26 @@ struct Instr(Copyable):
         self.b = b
         self.c = c
 
+    def operand(self, j: Int) -> Int:
+        """Finds the instruction whose value is an operand of this one.
+
+        The fields `a`, `b`, and `c` can also hold a load's number or a
+        constant, which are not operands.
+
+        Args:
+            j: Which operand: 0, 1, or 2.
+
+        Returns:
+            The index of the instruction, or -1 if there is none.
+        """
+        if self.op == K_LOAD or self.op == K_CONST:
+            return -1
+        if self.op == K_GATHER:
+            return self.a if j == 0 else -1
+        if j == 0:
+            return self.a
+        return self.b if j == 1 else self.c
+
 
 struct Load(Copyable):
     """A read of a buffer through a view whose shape is the kernel's
@@ -105,11 +134,25 @@ struct Load(Copyable):
     """The graph node to read: a `BUFFER` by the time the kernel runs."""
     var view: View
     var dtype: DT
+    var scale: Int
+    """For a load a `K_GATHER` reads, the buffer elements per step of the
+    index, which add to the position the view gives."""
+    var limit: Int
+    """For a load a `K_GATHER` reads, the number of indices there are."""
 
-    def __init__(out self, node: Int, var view: View, dtype: DT):
+    def __init__(
+        out self,
+        node: Int,
+        var view: View,
+        dtype: DT,
+        scale: Int = 0,
+        limit: Int = 0,
+    ):
         self.node = node
         self.view = view^
         self.dtype = dtype
+        self.scale = scale
+        self.limit = limit
 
 
 struct Kernel(Movable):
@@ -162,6 +205,8 @@ struct Kernel(Movable):
         d.append(len(self.loads))
         for l in self.loads:
             d.append(l.dtype.code)
+            d.append(l.scale)
+            d.append(l.limit)
             d.append(l.view.offset)
             for s in l.view.strides:
                 d.append(s)
@@ -199,10 +244,21 @@ struct PlanLoad(Copyable):
     """Empty, or (when the vector dimension is several dimensions
     flattened) the offset of each of its elements from the element at
     its start, `MASKED` where masked."""
+    var scale: Int
+    """As in `Load`."""
+    var limit: Int
+    """As in `Load`."""
+    var row: Bool
+    """For a load a `K_GATHER` reads, whether the index is constant along
+    the vector dimension: the load then walks one row of its buffer, as
+    an ordinary load does."""
 
-    def __init__(out self, dtype: DT, offset: Int):
-        self.dtype = dtype
-        self.offset = offset
+    def __init__(out self, load: Load):
+        self.dtype = load.dtype
+        self.offset = load.view.offset
+        self.scale = load.scale
+        self.limit = load.limit
+        self.row = False
         self.strides = List[Int]()
         self.mask = List[Int]()
         self.zero = False
@@ -377,6 +433,42 @@ def _contraction_conversion(k: Kernel) -> Int:
     return converted
 
 
+def _index_varies(
+    k: Kernel,
+    gsize: List[Int],
+    lstride: List[List[Int]],
+    lmask: List[List[Int]],
+) -> List[List[Bool]]:
+    """For each load that a `K_GATHER` reads, and each merged dimension,
+    whether the index changes along it. Empty for the other loads."""
+    var out = List[List[Bool]]()
+    for _ in range(len(k.loads)):
+        out.append(List[Bool]())
+    var ng = len(gsize)
+    # Per instruction, the dimensions its value changes along.
+    var varies = List[List[Bool]]()
+    for ins in k.instrs:
+        var v = List[Bool](length=ng, fill=False)
+        for j in range(3):
+            var o = ins.operand(j)
+            if o >= 0:
+                for g in range(ng):
+                    v[g] = v[g] or varies[o][g]
+        if ins.op == K_GATHER:
+            out[ins.b] = v.copy()
+        if ins.op == K_LOAD or ins.op == K_GATHER:
+            var l = ins.a if ins.op == K_LOAD else ins.b
+            for g in range(ng):
+                if (
+                    lstride[l][g] != 0
+                    or lmask[l][2 * g] != 0
+                    or lmask[l][2 * g + 1] != gsize[g]
+                ):
+                    v[g] = True
+        varies.append(v^)
+    return out^
+
+
 def make_plan(k: Kernel) -> Plan:
     """Lowers a kernel to loops.
 
@@ -532,6 +624,10 @@ def make_plan(k: Kernel) -> Plan:
     # flat index fold into consecutive output elements. Costs are rough
     # nanoseconds: a fixed price per run of the vector loop, and a price
     # per element that grows with loads that are not contiguous.
+    var varies = _index_varies(k, gsize, lstride, lmask)
+    var gathering = False
+    for l in range(nl):
+        gathering = gathering or len(varies[l]) > 0
     var total = 1
     for g in range(ng):
         total *= gsize[g]
@@ -544,8 +640,10 @@ def make_plan(k: Kernel) -> Plan:
             continue
         var gathers = 0
         for l in range(nl):
-            if (lstride[l][g] != 0 and lstride[l][g] != 1) or (
-                lmask[l][2 * g] != 0 or lmask[l][2 * g + 1] != gsize[g]
+            if (
+                (lstride[l][g] != 0 and lstride[l][g] != 1)
+                or (lmask[l][2 * g] != 0 or lmask[l][2 * g + 1] != gsize[g])
+                or (len(varies[l]) > 0 and varies[l][g])
             ):
                 gathers += 1
         var cost = (total // gsize[g]) * per_run + total * (
@@ -571,7 +669,9 @@ def make_plan(k: Kernel) -> Plan:
     var group = 1
     # Per load, its offset table over the flattened dimensions.
     var tables = List[List[Int]]()
-    if ng - first >= 2:
+    # An offset table holds no computed positions, so a kernel that
+    # gathers is not flattened.
+    if ng - first >= 2 and not gathering:
         for g in range(first, ng):
             if gred[g]:
                 group *= gsize[g]
@@ -626,7 +726,7 @@ def make_plan(k: Kernel) -> Plan:
         plan.group = group
         for l in range(nl):
             ref v = k.loads[l].view
-            var pl = PlanLoad(k.loads[l].dtype, v.offset)
+            var pl = PlanLoad(k.loads[l])
             if v.has_mask():
                 for d in range(n):
                     if v.mask[2 * d] >= v.mask[2 * d + 1]:
@@ -663,7 +763,7 @@ def make_plan(k: Kernel) -> Plan:
 
         for l in range(nl):
             ref v = k.loads[l].view
-            var pl = PlanLoad(k.loads[l].dtype, v.offset)
+            var pl = PlanLoad(k.loads[l])
             var masked = False
             for g in range(ng):
                 if lmask[l][2 * g] != 0 or lmask[l][2 * g + 1] != gsize[g]:
@@ -689,6 +789,10 @@ def make_plan(k: Kernel) -> Plan:
                     and lmask[l][2 * best + 1] == gsize[best]
                 )
             )
+            if len(varies[l]) > 0:
+                # The index is not known when persistent loads are read.
+                pl.persistent = False
+                pl.row = not varies[l][best]
             plan.loads.append(pl^)
 
     if plan.reduce_op >= 0:
@@ -699,13 +803,10 @@ def make_plan(k: Kernel) -> Plan:
     var ni = len(k.instrs)
     var last_use = List[Int](length=ni, fill=-1)
     for i in range(ni):
-        ref ins = k.instrs[i]
-        if ins.op != K_LOAD and ins.op != K_CONST:
-            last_use[ins.a] = i
-            if ins.b >= 0:
-                last_use[ins.b] = i
-            if ins.c >= 0:
-                last_use[ins.c] = i
+        for j in range(3):
+            var o = k.instrs[i].operand(j)
+            if o >= 0:
+                last_use[o] = i
     last_use[ni - 1] = ni
     var free = List[Int]()
     var nslots = 0
@@ -719,22 +820,17 @@ def make_plan(k: Kernel) -> Plan:
             nslots += 1
         else:
             plan.slots.append(free.pop())
-        if ins.op != K_LOAD and ins.op != K_CONST:
-            for j in range(3):
-                var o = ins.a
-                if j == 1:
-                    o = ins.b
-                elif j == 2:
-                    o = ins.c
-                if o < 0 or last_use[o] != i:
-                    continue
-                ref oi = k.instrs[o]
-                var opinned = oi.op == K_CONST or (
-                    oi.op == K_LOAD and plan.loads[oi.a].persistent
-                )
-                if not opinned:
-                    last_use[o] = -2  # released once
-                    free.append(plan.slots[o])
+        for j in range(3):
+            var o = ins.operand(j)
+            if o < 0 or last_use[o] != i:
+                continue
+            ref oi = k.instrs[o]
+            var opinned = oi.op == K_CONST or (
+                oi.op == K_LOAD and plan.loads[oi.a].persistent
+            )
+            if not opinned:
+                last_use[o] = -2  # released once
+                free.append(plan.slots[o])
     plan.nslots = nslots
     return plan^
 
@@ -1100,7 +1196,7 @@ def _gemm[
 
 def run_plan(
     plan: Plan, out_ptr: BytePtr, ins: List[BytePtr], instrs: List[Instr]
-):
+) raises:
     """Executes a plan.
 
     Args:
@@ -1110,6 +1206,10 @@ def run_plan(
         instrs: The instructions of the kernel being run, which supply
             the values of its constants (the plan may have been built
             from a kernel with other values).
+
+    Raises:
+        If the kernel gathers by an index that is out of range. The
+        output then holds zeros in the places that read there.
     """
     var rt = runtime()
     if plan.gemm:
@@ -1168,6 +1268,8 @@ def run_plan(
     if chunks > 1:
         rt[].kernels_split += 1
     rt[].reserve(chunks * plan.nslots)
+    # Tasks cannot raise: each notes the first bad index it meets.
+    var bad = List[_BadIndex](length=chunks, fill=_BadIndex(0, -1))
     if chunks == 1:
         _run_blocks(
             Pointer[Plan, MutUntrackedOrigin](
@@ -1186,7 +1288,11 @@ def run_plan(
             positions,
             0,
             length,
+            Pointer[_BadIndex, MutUntrackedOrigin](
+                unsafe_from_address=Int(bad.unsafe_ptr())
+            ),
         )
+        _check_indices(bad)
         return
     var blocks = List[_Blocks]()
     blocks.append(
@@ -1202,11 +1308,32 @@ def run_plan(
             kept,
             inner,
             unit,
+            Int(bad.unsafe_ptr()),
         )
     )
     run_parallel[_blocks_task](Int(blocks.unsafe_ptr()), chunks)
     # The tasks read `blocks` through an address: keep it alive.
     _ = blocks^
+    _check_indices(bad)
+
+
+@fieldwise_init
+struct _BadIndex(ImplicitlyCopyable):
+    """An index out of range that a chunk of a kernel met."""
+
+    var index: Int
+    var limit: Int
+    """The number of indices there were, or -1 for no bad index."""
+
+
+def _check_indices(bad: List[_BadIndex]) raises:
+    """Raises an error for the first bad index, if there is one."""
+    for b in bad:
+        if b.limit >= 0:
+            raise Error(
+                t"gather(): index {b.index} out of range for a dimension of"
+                t" size {b.limit}"
+            )
 
 
 comptime BLOCK_PARALLEL_WORK = 1 << 15
@@ -1241,6 +1368,8 @@ struct _Blocks(Copyable):
     var unit: Int
     """Elements of the vector dimension a chunk boundary is a multiple
     of: whole blocks, and whole groups of a segmented reduction."""
+    var bad: Int
+    """A `_BadIndex` for each chunk."""
 
 
 def _blocks_task(ctx: Int, i: Int):
@@ -1273,6 +1402,9 @@ def _blocks_task(ctx: Int, i: Int):
         p_hi,
         j_lo,
         j_hi,
+        Pointer[_BadIndex, MutUntrackedOrigin](
+            unsafe_from_address=job[].bad
+        ).unsafe_offset(i),
     )
 
 
@@ -1287,9 +1419,11 @@ def _run_blocks(
     p_hi: Int,
     j_lo: Int,
     j_hi: Int,
+    bad: Pointer[_BadIndex, MutUntrackedOrigin],
 ):
     """Runs outer positions `p_lo .. p_hi` (in odometer order) of a
-    block plan, over elements `j_lo .. j_hi` of the vector dimension."""
+    block plan, over elements `j_lo .. j_hi` of the vector dimension.
+    Sets `bad` if an index is out of range."""
     if p_lo >= p_hi or j_lo >= j_hi:
         return
     ref plan = pp[]
@@ -1374,8 +1508,8 @@ def _run_blocks(
                 if op == K_CONST:
                     continue
                 var dst = scratch.unsafe_offset(plan.slots[i] * SLOT_BYTES)
-                if op == K_LOAD:
-                    var l = ins_i.a
+                if op == K_LOAD or op == K_GATHER:
+                    var l = ins_i.a if op == K_LOAD else ins_i.b
                     ref ld = plan.loads[l]
                     if ld.persistent:
                         continue
@@ -1403,6 +1537,44 @@ def _run_blocks(
                     if len(ld.mask) > 0:
                         lo = min(max(ld.mask[2 * nouter] - j0, 0), n)
                         hi = min(max(ld.mask[2 * nouter + 1] - j0, 0), n)
+                    if op == K_GATHER and lo < hi:
+                        # What a mask hides is zero whatever its index is.
+                        var index = regs[ins_i.a]
+                        var index_dt = ins_i.src_dtype
+                        var wrong = -1
+                        if ld.row:
+                            var at = index_element(index_dt, index, lo)
+                            if at >= 0 and at < ld.limit:
+                                base += at * ld.scale
+                            else:
+                                wrong = lo
+                                hi = lo  # reads nothing: zeros
+                        else:
+                            if lo > 0 or hi < n:
+                                unsafe_memset_zero(dst, n * isz)
+                            wrong = gather_indexed_block(
+                                ins_i.dtype,
+                                index_dt,
+                                ins[unsafe_offset=l].unsafe_offset(
+                                    (base + lo * vs) * isz
+                                ),
+                                vs,
+                                index.unsafe_offset(lo * index_dt.itemsize()),
+                                ld.scale,
+                                ld.limit,
+                                dst.unsafe_offset(lo * isz),
+                                hi - lo,
+                            )
+                            if wrong >= 0:
+                                wrong += lo
+                        if wrong >= 0 and bad[].limit < 0:
+                            bad[] = _BadIndex(
+                                index_element(index_dt, index, wrong),
+                                ld.limit,
+                            )
+                        if not ld.row:
+                            regs[i] = dst
+                            continue
                     if lo == 0 and hi == n:
                         if vs == 1:
                             regs[i] = ins[unsafe_offset=l].unsafe_offset(

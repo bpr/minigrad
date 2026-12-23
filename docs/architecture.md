@@ -181,6 +181,16 @@ become instructions. Movement nodes are pushed on a chain; at a buffer
 innermost first, to the buffer's identity view. The result is an SSA
 program whose leaves are `(buffer, view)` loads and constants.
 
+A `GATHER` is a load too. Its index is computed by the same program, and
+the load reads `view(position) + index * scale`: the view is that of the
+buffer with the gathered dimension cut to its first element, and `scale`
+is the stride that dimension had. A pad above it masks the load, and the
+index is not looked at where the mask hides it. An index out of range
+reads as zero and is noted by the thread that met it; `run_plan` raises
+when all are done. When the index is constant along the vector dimension
+(rows of an embedding) the load then costs what any other does. The
+reasons for this form are in [gather.md](gather.md).
+
 Pushing a pad down to the loads is right only if every operation in
 between keeps zeros zero: the masked loads read 0, so the kernel
 computes `f(0)` where the pad should give 0. `exp`, `log`, reciprocals,

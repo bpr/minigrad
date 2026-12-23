@@ -83,6 +83,9 @@ differentiates it as a convolution instead of differentiating `s0`."""
 
 comptime OP_COPY = 64
 """The input, on the device whose code is `arg[0]`."""
+comptime OP_GATHER = 65
+"""Elements of `s0` at the indices `s1` along dimension `arg[0]`; the
+result has the shape of the indices."""
 
 comptime REDUCE_SUM = 0
 comptime REDUCE_MAX = 1
@@ -160,6 +163,8 @@ def op_name(op: Int) -> String:
         return "CONV"
     if op == OP_COPY:
         return "COPY"
+    if op == OP_GATHER:
+        return "GATHER"
     return "?"
 
 

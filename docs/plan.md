@@ -15,8 +15,8 @@ executor with flattened dimensions, `gemm` (tiled, matrix-vector, and
 batched) on a persistent thread pool, MNIST training end to end, and
 GPT-2 inference (97.9% test accuracy in 70 steps,
 as tinygrad's `beautiful_mnist`), and Python bindings with tinygrad's
-API (`docs/python.md`). CPU only. Numbers are in
-`benchmarks/README.md`.
+API (`docs/python.md`). Tensors can also live, and train, on an NVIDIA
+GPU (item 4). Numbers are in `benchmarks/README.md`.
 
 ## Next
 
@@ -54,8 +54,10 @@ API (`docs/python.md`). CPU only. Numbers are in
      materialized (`T x L` per head).
    - **A larger model** (Llama-style: RoPE, RMSNorm, SwiGLU, grouped
      keys and values) to reach the brief's 1-8B sizes.
-   - `gather` as a lazy, differentiable primitive (an index load in the
-     executor); `take_rows` is eager and host-side today.
+   - `gather` as a lazy, differentiable primitive, designed in
+     [gather.md](gather.md). `Tensor.gather` works, on an indexed load in
+     the executor (on the CPU: the GPU stages it). Next is its gradient,
+     then `take_rows`, eager and host-side today, on top of it.
    - Slicing with steps and `__getitem__` with ranges; `cumsum`;
      `multinomial`.
 2. **Host work per step** is mostly gone where it matters: schedules
@@ -129,7 +131,7 @@ API (`docs/python.md`). CPU only. Numbers are in
 - Windows over a padded view copy the padded input. A mask that knows
   about windows, or a `gemm` packer that pads as it packs, would avoid
   the copy.
-- `float16`/`bfloat16`; `prod` reduction; `scatter`; `einsum`.
+- `prod` reduction; `scatter` that overwrites; `einsum`.
 - `mojo format` the tree and wire a doc-string check into `pixi run`.
 
 ## Rejected, or tried and dropped
