@@ -39,6 +39,7 @@ from minigrad.graph import (
     OP_RECIP,
     OP_REDUCE,
     OP_RESHAPE,
+    OP_SCATTER_ADD,
     OP_SHRINK,
     OP_SIN,
     OP_SQRT,
@@ -386,7 +387,19 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
             var count = mask.reduce(REDUCE_SUM, axes).expand(shape)
             out.append(_mul(mask.alu2(OP_DIV, count), ctx.expand(shape)))
     elif op == OP_GATHER:
-        raise Error("gather() has no gradient yet")
+        # Each element read passes its gradient back to where it was.
+        var dim = ret.arg()[0]
+        var size = ret.src(0).shape()[dim]
+        out.append(ctx.scatter_add(dim, ret.src(1), size))
+    elif op == OP_SCATTER_ADD:
+        var index = ret.src(1)
+        var c = ctx.const_value()
+        if c:
+            out.append(
+                UOp.const(ctx.dtype(), c.value(), index.shape(), ctx.device())
+            )
+        else:
+            out.append(ctx.gather(ret.arg()[0], index))
     elif op == OP_CONTIGUOUS:
         out.append(ctx)
     elif op == OP_COPY:

@@ -24,7 +24,8 @@ roots and scheduling starts again.
 
 A `GATHER` fuses like an elementwise operation: its index is part of the
 kernel's program, and what it reads is a buffer (a root, if it was not
-one) seen through one view, moved by the index.
+one) seen through one view, moved by the index. A `SCATTER_ADD` is a root,
+like a reduction; its values and its index are computed in its kernel.
 """
 
 from std.time import perf_counter_ns
@@ -59,6 +60,7 @@ from minigrad.graph import (
     OP_RECIP,
     OP_REDUCE,
     OP_RESHAPE,
+    OP_SCATTER_ADD,
     OP_SHRINK,
     OP_WHERE,
     OP_WINDOW,
@@ -72,6 +74,7 @@ from minigrad.runtime.kernel import (
     K_CONST,
     K_GATHER,
     K_LOAD,
+    K_SCATTER,
     Kernel,
     CachedKernel,
     JitStep,
@@ -161,7 +164,12 @@ struct _Scheduler(Movable):
             self.is_root[g[].pos[f]] = True
         for i in range(n):
             var op = g[].nodes[self.order[i]].op
-            if op == OP_REDUCE or op == OP_CONTIGUOUS or op == OP_COPY:
+            if (
+                op == OP_REDUCE
+                or op == OP_SCATTER_ADD
+                or op == OP_CONTIGUOUS
+                or op == OP_COPY
+            ):
                 self.is_root[i] = True
         # A sum of products whose operands each skip an output dimension
         # is a contraction: give both operands buffers, so the kernel is
@@ -473,6 +481,20 @@ struct _Scheduler(Movable):
             idx = self._emit(k, g[].nodes[node].s0, chain, False)
         elif op == OP_GATHER:
             idx = self._emit_gather(k, node, chain)
+        elif op == OP_SCATTER_ADD:
+            # Always a root, so there is no chain. The instruction that
+            # adds to the output comes last.
+            var index = g[].nodes[node].s1
+            var a = self._emit(k, g[].nodes[node].s0, chain, False)
+            if a < 0:
+                return -1
+            var b = self._emit(k, index, chain, False)
+            if b < 0:
+                return -1
+            k.instrs.append(
+                Instr(K_SCATTER, dt, graph()[].nodes[index].dtype, a, b, -1)
+            )
+            idx = len(k.instrs) - 1
         else:
             if self.chain_padded[chain] and _breaks_zeros(op):
                 # A pad moved onto the loads leaves zeros where it pads;
@@ -514,9 +536,13 @@ struct _Scheduler(Movable):
             var op = g[].nodes[node].op
             var dt = g[].nodes[node].dtype
             var shape = g[].nodes[node].shape.copy()
-            if op == OP_REDUCE:
+            if op == OP_REDUCE or op == OP_SCATTER_ADD:
                 shape = g[].nodes[g[].nodes[node].s0].shape.copy()
             var k = Kernel(node, shape^, dt)
+            if op == OP_SCATTER_ADD:
+                k.reduce_op = REDUCE_SUM
+                k.reduce_axes.append(g[].nodes[node].arg[0])
+                k.scatter_size = g[].nodes[node].arg[1]
             if op == OP_REDUCE:
                 k.reduce_op = g[].nodes[node].arg[0]
                 for j in range(1, len(g[].nodes[node].arg)):

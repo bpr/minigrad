@@ -43,7 +43,8 @@ in `docs/python.md`.
 - **`gather` raises on an index out of range**, as PyTorch does, when the
   result is computed; tinygrad's reads zero. Negative indices are out of
   range too. It reads the elements directly, where tinygrad sums over a
-  one-hot mask, and has no gradient yet.
+  one-hot mask. `scatter_reduce` does the same, and has only `"sum"`;
+  there is no `scatter`.
 - **GPT-2 decode attends to the cache rounded up to 64 rows**, masked;
   tinygrad's example masks the whole `MAX_CONTEXT` cache and uses
   symbolic shapes. Both keep shapes fixed across steps for replay.
@@ -127,7 +128,8 @@ in `docs/python.md`.
 - **No code generation on the CPU.** Kernels run on a block interpreter
   and a tuned matrix-multiply kernel, both compiled ahead of time;
   tinygrad renders and compiles a kernel per fused expression, as
-  minigrad does for the GPU, in PTX.
+  minigrad does for the GPU, in PTX. tinygrad's CPU backend generates C;
+  if minigrad ever generates source code for the CPU, it will be Mojo.
 - **One view per load**; tinygrad's original ShapeTracker stacked views.
   minigrad copies instead when views do not compose.
 - **Reductions always get a buffer**; tinygrad can fuse elementwise work

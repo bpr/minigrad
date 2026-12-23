@@ -191,6 +191,12 @@ when all are done. When the index is constant along the vector dimension
 (rows of an embedding) the load then costs what any other does. The
 reasons for this form are in [gather.md](gather.md).
 
+`SCATTER_ADD`, the gradient of a gather, is a sum whose *output* position
+includes an index: its program ends in an instruction that adds a block
+to the output there. Threads split the dimensions other than the indexed
+one, each walking all the indices, so no two add to the same element and
+the order of a sum's terms is fixed.
+
 Pushing a pad down to the loads is right only if every operation in
 between keeps zeros zero: the masked loads read 0, so the kernel
 computes `f(0)` where the pad should give 0. `exp`, `log`, reciprocals,

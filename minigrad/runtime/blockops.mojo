@@ -571,6 +571,71 @@ def gather_indexed_block(
 # ---- output
 
 
+def _scatter[
+    dt: DType, index_dt: DType
+](
+    a: BytePtr,
+    index: BytePtr,
+    scale: Int,
+    limit: Int,
+    o: BytePtr,
+    stride: Int,
+    n: Int,
+) -> Int:
+    var pa = a.unsafe_bitcast[Scalar[dt]]()
+    var pi = index.unsafe_bitcast[Scalar[index_dt]]()
+    var po = o.unsafe_bitcast[Scalar[dt]]()
+    var bad = -1
+    for i in range(n):
+        var at = Int(pi[unsafe_offset=i])
+        if at >= 0 and at < limit:
+            po[unsafe_offset=i * stride + at * scale] += pa[unsafe_offset=i]
+        elif bad < 0:
+            bad = i
+    return bad
+
+
+def scatter_block(
+    dt: DT,
+    index_dt: DT,
+    a: BytePtr,
+    index: BytePtr,
+    scale: Int,
+    limit: Int,
+    o: BytePtr,
+    stride: Int,
+    n: Int,
+) -> Int:
+    """Adds a block to the output at computed positions, in order:
+    `o[i * stride + index[i] * scale] += a[i]`, skipping an `index[i]`
+    that is not in `[0, limit)`.
+
+    Args:
+        dt: The type of the elements.
+        index_dt: The type of the indices: `int32` or `int64`.
+        a: The block to add.
+        index: The block of indices.
+        scale: Output elements per step of the index.
+        limit: The number of indices there are.
+        o: The output element for position 0 with index 0.
+        stride: Output elements per step of the position.
+        n: The number of elements.
+
+    Returns:
+        The first position whose index is out of range, or -1.
+    """
+    comptime for c in range(DT.COUNT):
+        if dt.code == c:
+            if index_dt == DT.int32:
+                return _scatter[mojo_dtype(c), DType.int32](
+                    a, index, scale, limit, o, stride, n
+                )
+            return _scatter[mojo_dtype(c), DType.int64](
+                a, index, scale, limit, o, stride, n
+            )
+    return -1
+
+
 def _accumulate[dt: DType](rop: Int, a: BytePtr, o: BytePtr, n: Int):
     comptime W = simd_width_of[dt]()
     var pa = a.unsafe_bitcast[Scalar[dt]]()

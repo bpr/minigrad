@@ -1,12 +1,14 @@
-"""`gather`: reading a tensor at computed indices. Expected values come
-from plain loops over `tolist()` data, on sizes that cross the executor's
-blocks of 256 and its threads."""
+"""`gather` and `scatter_reduce`: reading a tensor at computed indices,
+and adding at them. Expected values come from plain loops over `tolist()`
+data, on sizes that cross the executor's blocks of 256 and its threads.
+Gradients are in `test_gradient.mojo` too."""
 
 from std.testing import TestSuite, assert_equal, assert_true
 
 from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.jit import MiniJit
+from minigrad.nn import SGD
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
 from minigrad.view import prod, strides_for_shape
@@ -471,18 +473,291 @@ def test_reuses_schedules() raises:
     assert_equal(len(graph()[].nodes), nodes)
 
 
-def test_no_gradient_yet() raises:
-    """`backward` through a gather raises rather than leave a tensor
-    without its gradient."""
-    var t = _seq([4]).realize().requires_grad_()
-    var loss = t.gather(0, Tensor.from_list([1], [1], DT.int32)).sum()
-    var raised = False
+def _scatter_reference(
+    src: List[Float64], index: Tensor, dim: Int, size: Int
+) raises -> List[Float64]:
+    """The sums `scatter_add` should give for the elements `src`, which
+    are of the shape of `index`."""
+    var at = index.tolist()
+    var shape = index.shape()
+    var out_shape = shape.copy()
+    out_shape[dim] = size
+    var strides = strides_for_shape(out_shape)
+    var out = List[Float64](length=prod(out_shape), fill=0)
+    var pos = List[Int](length=len(shape), fill=0)
+    for i in range(len(at)):
+        var f = i
+        for r in range(len(shape)):
+            var d = len(shape) - 1 - r
+            pos[d] = f % shape[d]
+            f //= shape[d]
+        pos[dim] = Int(at[i])
+        var o = 0
+        for d in range(len(shape)):
+            o += pos[d] * strides[d]
+        out[o] += src[i]
+    return out^
+
+
+def _scatter_add(
+    src: Tensor, dim: Int, index: Tensor, size: Int
+) raises -> Tensor:
+    return Tensor(src.uop().scatter_add(dim, index.uop(), size))
+
+
+def test_scatter_example() raises:
+    """The examples in tinygrad's documentation."""
+    var src = Tensor.arange(1, 11).float().reshape(2, 5)
+    var index = Tensor.zeros(2, 5).cast(DT.int32)
+    var ones = Tensor.ones(1, 5)
+    assert_close(ones.scatter_reduce(0, index, src, "sum"), [8, 10, 12, 14, 16])
+    assert_close(
+        ones.scatter_reduce(0, index, src, "sum", include_self=False),
+        [7, 9, 11, 13, 15],
+    )
+
+
+def test_scatter_random() raises:
+    """Random shapes and dimensions, of values that are views, with
+    indices that repeat, and dimensions of size 1 on every side."""
+    var rng = Rng(21)
+    for trial in range(350):
+        var n = 1 + rng.next(4)
+        var shape = List[Int]()
+        for _ in range(n):
+            shape.append(1 + rng.next(6))
+        var dim = rng.next(n)
+        if rng.next(3) == 0:
+            shape[dim] = 1
+        var size = 1 + rng.next(7)
+        var dtype = DT.int64 if trial % 2 == 0 else DT.int32
+        var index = _indices(rng, shape, size, dtype)
+        var kind = trial % 7
+        var got = _scatter_add(_table(kind, shape), dim, index, size)
+        var want_shape = shape.copy()
+        want_shape[dim] = size
+        assert_shape(got, want_shape)
+        assert_close(
+            got,
+            _scatter_reference(_table(kind, shape).tolist(), index, dim, size),
+        )
+
+
+def test_scatter_reduce_into_larger() raises:
+    """Indices that cover part of the target, and part of the source."""
+    var index = Tensor.from_list([3, 0, 3, 1], [2, 2], DT.int32)
+    var src = _seq([3, 4])
+    var target = _seq([4, 3]) + 1.0
+    var part = src.slice(0, 0, 2).slice(1, 0, 2).tolist()
+    var sums = _scatter_reference(part, index, 0, 4)
+    var base = target.tolist()
+    var added = List[Float64]()
+    var alone = List[Float64]()
+    for i in range(12):
+        var hit = i in [1, 4, 9]  # (0, 1), (1, 1), and (3, 0)
+        var s = sums[i // 3 * 2 + i % 3] if i % 3 < 2 else 0.0
+        added.append(base[i] + s)
+        alone.append(s if hit else base[i])
+    assert_close(target.scatter_reduce(0, index, src, "sum"), added)
+    assert_close(target.scatter_reduce(-2, index, src, "sum"), added)
+    assert_close(
+        target.scatter_reduce(0, index, src, "sum", include_self=False), alone
+    )
+
+
+def _large_scatter(k: Int, scale: Float64) raises -> Tensor:
+    """Scatters past the size where kernels are split over threads, of
+    values whose sums depend on the order of their terms."""
+    var rng = Rng(k)
+    if k == 0:  # rows: split along them
+        var rows = _indices(rng, [211, 1], 50).expand([211, 1000])
+        return _scatter_add(_seq([211, 1000]) * (scale / 7), 0, rows, 50)
+    if k == 1:  # dimensions before the scattered one
+        var index = _indices(rng, [70, 513], 90)
+        return _scatter_add(_seq([70, 513]) * (scale / 7), 1, index, 90)
+    if k == 2:  # a different index for each column
+        var index = _indices(rng, [60, 777], 90)
+        return _scatter_add(_seq([60, 777]) * (scale / 7), 0, index, 90)
+    if k == 3:  # one index for each of many rows
+        var index = _indices(rng, [40000, 1], 5)
+        return _scatter_add(_seq([40000, 1]) * (scale / 7), 1, index, 5)
+    # One dimension: every element can go anywhere, so on one thread.
+    var index = _indices(rng, [40000], 1000)
+    return _scatter_add(_seq([40000]) * (scale / 7), 0, index, 1000)
+
+
+def test_scatter_blocks_and_threads() raises:
+    """Sizes past a block, and the same bits on one thread as on many."""
+    var rng = Rng(17)
+    for n in [1, 255, 256, 257, 511, 513]:
+        var one = _indices(rng, [n], 77)
+        assert_close(
+            _scatter_add(_seq([n]), 0, one, 77),
+            _scatter_reference(_seq([n]).tolist(), one, 0, 77),
+        )
+        var rows = _indices(rng, [5, 1], 3).expand([5, n])
+        assert_close(
+            _scatter_add(_seq([5, n]), 0, rows, 3),
+            _scatter_reference(_seq([5, n]).tolist(), rows, 0, 3),
+        )
+    var rt = runtime()
+    var threads = rt[].threads
+    for k in range(5):
+        rt[].threads = 1
+        var one = _large_scatter(k, 2.0).tolist()
+        rt[].threads = max(threads, 4)
+        var split = rt[].kernels_split
+        var many = _large_scatter(k, 4.0).tolist()
+        rt[].threads = threads
+        assert_equal(rt[].kernels_split > split, k != 4, String(t"case {k}"))
+        assert_equal(len(one), len(many))
+        var same = True
+        for i in range(len(one)):
+            same = same and one[i] * 2.0 == many[i]
+        assert_true(same, String(t"case {k} depends on the threads"))
+    var rng0 = Rng(0)
+    var rows = _indices(rng0, [211, 1], 50).expand([211, 1000])
+    assert_close(
+        _large_scatter(0, 7.0),
+        _scatter_reference(_seq([211, 1000]).tolist(), rows, 0, 50),
+        1e-1,
+    )
+
+
+def test_scatter_fuses() raises:
+    """What is added and where are both computed in the scatter's kernel."""
+    var rng = Rng(23)
+    var a = _seq([12, 40]).realize()
+    var i = _indices(rng, [12, 1], 9).realize()
+    var before = graph()[].stats.kernels_run
+    var got = _scatter_add(
+        a * 2.0 + 1.0, 0, (i + 1).expand([12, 40]), 10
+    ).realize()
+    assert_equal(graph()[].stats.kernels_run, before + 1)
+    assert_close(
+        got,
+        _scatter_reference(
+            (a * 2.0 + 1.0).tolist(), (i + 1).expand([12, 40]), 0, 10
+        ),
+    )
+    # The values are the index itself.
+    var j = _indices(rng, [30], 6)
+    assert_close(
+        _scatter_add(j, 0, j, 6), _scatter_reference(j.tolist(), j, 0, 6)
+    )
+
+
+def test_scatter_types() raises:
+    var index = Tensor.from_list([2, 0, 2], [3], DT.int32)
+    for dtype in [
+        DT.int8,
+        DT.uint8,
+        DT.int32,
+        DT.int64,
+        DT.float16,
+        DT.bfloat16,
+        DT.float32,
+        DT.float64,
+    ]:
+        var got = _scatter_add(
+            Tensor.from_list([5, 6, 7], [3], dtype), 0, index, 4
+        )
+        assert_true(got.dtype() == dtype)
+        assert_close(got, [6, 0, 12, 0])
+    # A bfloat16 has 8 bits: adding ones in it would stop at 256.
+    var many = _scatter_add(
+        Tensor.ones(1000).cast(DT.bfloat16),
+        0,
+        Tensor.zeros(1000).cast(DT.int32).contiguous(),
+        1,
+    )
+    assert_close(many, [1000])
+
+
+def test_scatter_edges() raises:
+    # Nothing to add.
+    var none = Tensor.zeros(0, 3)
+    assert_close(
+        _scatter_add(none, 0, none.cast(DT.int32), 2), [0, 0, 0, 0, 0, 0]
+    )
+    var bad: List[Float64] = [3, -1]
+    for v in bad:
+        var index = Tensor.from_list([0, v], [2, 1], DT.int32)
+        var text = String(t"index {Int(v)} out of range for a dimension of")
+        _raises_about(text, _scatter_add(_seq([2, 1]), 0, index, 3))
+        _raises_about(
+            text, _scatter_add(_seq([2, 300]), 0, index.expand([2, 300]), 3)
+        )
+    var t = _seq([2, 2])
+    var index = Tensor.zeros(2, 2).cast(DT.int32)
+    var raised = 0
     try:
-        loss.backward()
+        _ = t.scatter_reduce(0, index, t, "prod")
     except:
-        raised = True
-    _ = t  # a tensor that is gone needs no gradient
-    assert_true(raised)
+        raised += 1
+    try:
+        _ = t.scatter_reduce(0, index, t.cast(DT.float64), "sum")
+    except:
+        raised += 1
+    try:
+        _ = t.scatter_reduce(0, index, _seq([1, 2]), "sum")
+    except:
+        raised += 1
+    assert_equal(raised, 3)
+
+
+def test_gradient_matches_one_hot() raises:
+    """The gradient of a lookup table is what the product by one-hot rows
+    gives, also for a table seen through views and one in half
+    precision."""
+    var rng = Rng(31)
+    var ids = _indices(rng, [40], 12)
+    var c = _seq([40, 300]) * 0.01
+    var rows = ids.reshape([40, 1]).expand([40, 300])
+    var w = _seq([12, 300]).realize().requires_grad_()
+    (w.gather(0, rows) * c).sum().backward()
+    var got = w.grad().tolist()
+    var v = _seq([12, 300]).realize().requires_grad_()
+    (ids.one_hot(12).float().dot(v) * c).sum().backward()
+    assert_close(v.grad(), got, 1e-3)
+    # Stored transposed and upside down.
+    var u = _seq([12, 300]).flip(0).T().contiguous().realize()
+    u = u.requires_grad_()
+    (u.T().flip(0).gather(0, rows) * c).sum().backward()
+    assert_close(u.grad().T().flip(0), got, 1e-3)
+    var h = _seq([12, 300], DT.bfloat16).realize().requires_grad_()
+    (h.gather(0, rows).float() * c).sum().backward()
+    assert_true(h.grad().dtype() == DT.bfloat16)
+    assert_close(
+        h.grad().float(), Tensor(got).cast(DT.bfloat16).float().tolist(), 1e-1
+    )
+
+
+def test_training_reuses_everything() raises:
+    """Training a table grows neither the graph nor the plans, and
+    learns the rows that are looked up and no others."""
+    var w = Tensor.zeros(6, 3).contiguous().realize().requires_grad_()
+    var opt = SGD([w], lr=0.5)
+    var compiled = 0
+    var nodes = 0
+    var buffers = 0
+    for step in range(40):
+        opt.zero_grad()
+        # Rows 0 to 3; row 1 twice.
+        var ids = Tensor(List[Int]([step % 4, 1]))
+        var x = w.gather(0, ids.reshape([2, 1]).expand([2, 3]))
+        var loss = (x - 2.0).square().sum() * 0.5
+        loss.backward()
+        opt.step([loss])
+        if step == 10:
+            compiled = graph()[].stats.kernels_compiled
+            nodes = len(graph()[].nodes)
+            buffers = len(graph()[].buffers)
+    assert_equal(graph()[].stats.kernels_compiled, compiled)
+    assert_equal(len(graph()[].nodes), nodes)
+    assert_equal(len(graph()[].buffers), buffers)
+    assert_close(w.slice(0, 0, 4), List[Float64](length=12, fill=2.0), 1e-2)
+    assert_close(w.slice(0, 4, 6), List[Float64](length=6, fill=0.0))
 
 
 def main() raises:

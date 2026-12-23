@@ -86,6 +86,9 @@ comptime OP_COPY = 64
 comptime OP_GATHER = 65
 """Elements of `s0` at the indices `s1` along dimension `arg[0]`; the
 result has the shape of the indices."""
+comptime OP_SCATTER_ADD = 66
+"""Zeros of size `arg[1]` along dimension `arg[0]`, to which each element
+of `s0` is added at its index in `s1` along that dimension."""
 
 comptime REDUCE_SUM = 0
 comptime REDUCE_MAX = 1
@@ -165,6 +168,8 @@ def op_name(op: Int) -> String:
         return "COPY"
     if op == OP_GATHER:
         return "GATHER"
+    if op == OP_SCATTER_ADD:
+        return "SCATTER_ADD"
     return "?"
 
 

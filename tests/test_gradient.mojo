@@ -298,5 +298,63 @@ def test_second_derivative() raises:
     assert_close(gg[0], [6, 12, 18])
 
 
+def test_gather_grads() raises:
+    """Indices that repeat, and one that is never read."""
+    var rows = Tensor.from_list([2, 0, 2, 2], [4, 1], DT.int32)
+    var each = Tensor.from_list([1, 0, 0, 0, 1, 1], [3, 2], DT.int32)
+    var c = Tensor.from_list([1, -2, 3, 0.5, 2, -1, 4, 3], [4, 2], DT.float64)
+
+    def by_row(x: Tensor) raises {imm} -> Tensor:
+        return (x.gather(0, rows.expand([4, 2])).square() * c).sum()
+
+    def by_element(x: Tensor) raises {imm} -> Tensor:
+        return (x.gather(1, each) * x.gather(1, each).exp()).sum()
+
+    def through_views(x: Tensor) raises {imm} -> Tensor:
+        var t = x.reshape(2, 3).pad([1, 0, 0, 1]).flip(1).T()
+        var y = t.gather(1, Tensor.from_list([1, 2, 1, 1], [4, 1], DT.int32))
+        return (y.pad([1, 0, 2, 0]) + 1.0).square().sum()
+
+    check_grad(by_row, _data(), [3, 2])
+    check_grad(by_element, _data(), [3, 2])
+    check_grad(through_views, _data(), [3, 2])
+
+
+def test_scatter_grads() raises:
+    """With respect to what is added and what it is added to."""
+    var index = Tensor.from_list([1, 0, 1, 3, 1, 0], [3, 2], DT.int32)
+    var base = Tensor.from_list(
+        [1, 2, -1, 0.5, 3, 1, -2, 0.1], [4, 2], DT.float64
+    )
+
+    def added(x: Tensor) raises {imm} -> Tensor:
+        return base.scatter_reduce(0, index, x, "sum").square().sum()
+
+    def target(x: Tensor) raises {imm} -> Tensor:
+        var at = Tensor.from_list([1, 0, 1, 2], [2, 2], DT.int32)
+        return x.scatter_reduce(0, at, base, "sum").square().sum()
+
+    def replaced(x: Tensor) raises {imm} -> Tensor:
+        var y = base.scatter_reduce(0, index, x, "sum", include_self=False)
+        return (y * y * base).sum()
+
+    check_grad(added, _data(), [3, 2])
+    check_grad(target, _data(), [3, 2])
+    check_grad(replaced, _data(), [3, 2])
+
+
+def test_gather_second_derivative() raises:
+    """Through a gather, the scatter of its gradient, and a gather."""
+    var x = Tensor.from_list([1, 2, 3], [3], DT.float64)
+    var index = Tensor.from_list([2, 0, 2], [3], DT.int32)
+    var y = x.gather(0, index)
+    var g = (y * y * y).sum().gradient([x])
+    # Before `g` is realized, which ends its history.
+    var gg = (g[0] * g[0]).sum().gradient([x])
+    assert_close(g[0], [3, 0, 54])
+    # d/dx of (3 x^2)^2 = 36 x^3, and of (6 x^2)^2 = 144 x^3.
+    assert_close(gg[0], [36, 0, 3888])
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

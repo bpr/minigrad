@@ -1629,6 +1629,79 @@ struct Tensor(ImplicitlyCopyable, Writable):
             keep.append(shape[i] if i == d else index_shape[i])
         return Tensor(self.uop().shrink(keep).gather(d, index.uop()))
 
+    def scatter_reduce(
+        self,
+        dim: Int,
+        index: Tensor,
+        src: Tensor,
+        reduce: String,
+        include_self: Bool = True,
+    ) raises -> Tensor:
+        """Adds elements of `src` to this tensor's at `index` along
+        dimension `dim`: `out[index[i][j]][j] += src[i][j]` for a matrix
+        and `dim` 0. An index can occur more than once.
+
+        Args:
+            dim: The dimension the indices are for; negative counts from
+                the end.
+            index: The indices, of an integer type, with as many
+                dimensions as this tensor, and no larger than it in the
+                dimensions other than `dim`.
+            src: What to add, of this tensor's type, and at least as large
+                as `index` in every dimension; the rest is not used.
+            reduce: How to combine elements: `"sum"`, the only one there
+                is.
+            include_self: Whether elements that something is added to
+                start from this tensor's value, rather than from zero.
+
+        Returns:
+            A tensor of this one's shape. Realizing it raises an error if
+            an index is negative or past the end.
+
+        Raises:
+            If the shapes do not fit, the types differ, the indices are
+            not integers, or `reduce` is not `"sum"`.
+        """
+        if reduce != "sum":
+            raise Error(t"scatter_reduce(): '{reduce}' is not supported")
+        if src.dtype() != self.dtype():
+            raise Error(
+                t"scatter_reduce() of {src.dtype()} into {self.dtype()}"
+            )
+        var d = self._axis(dim)
+        var shape = self.shape()
+        var index_shape = index.shape()
+        var src_shape = src.shape()
+        var n = len(shape)
+        var fits = len(index_shape) == n and len(src_shape) == n
+        if fits:
+            for i in range(n):
+                if index_shape[i] > src_shape[i] or (
+                    i != d and index_shape[i] > shape[i]
+                ):
+                    fits = False
+        if not fits:
+            raise Error(
+                t"scatter_reduce() of {src_shape} into {shape} by indices of"
+                t" shape {index_shape}"
+            )
+        var keep = List[Int]()
+        var pad = List[Int]()
+        for i in range(n):
+            keep.append(0)
+            keep.append(index_shape[i])
+            pad.append(0)
+            pad.append(0 if i == d else shape[i] - index_shape[i])
+        var values = src.uop().shrink(keep)
+        var added = Tensor(
+            values.scatter_add(d, index.uop(), shape[d]).pad(pad)
+        )
+        if include_self:
+            return self + added
+        var ones = UOp.const(DT.int32, 1.0, index_shape, values.device())
+        var count = Tensor(ones.scatter_add(d, index.uop(), shape[d]).pad(pad))
+        return count.gt(0).where(added, self)
+
     def __getitem__(self, *index: Int) raises -> Tensor:
         """Indexes the leading dimensions, dropping them."""
         var out = self

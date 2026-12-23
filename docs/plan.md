@@ -55,9 +55,10 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
    - **A larger model** (Llama-style: RoPE, RMSNorm, SwiGLU, grouped
      keys and values) to reach the brief's 1-8B sizes.
    - `gather` as a lazy, differentiable primitive, designed in
-     [gather.md](gather.md). `Tensor.gather` works, on an indexed load in
-     the executor (on the CPU: the GPU stages it). Next is its gradient,
-     then `take_rows`, eager and host-side today, on top of it.
+     [gather.md](gather.md). `Tensor.gather` and `scatter_reduce` work
+     and have gradients, on the CPU (the GPU stages them). Next is
+     `take_rows`, eager and host-side today, on top of `gather`, with
+     `nn.Embedding`.
    - Slicing with steps and `__getitem__` with ranges; `cumsum`;
      `multinomial`.
 2. **Host work per step** is mostly gone where it matters: schedules
@@ -186,10 +187,12 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
   being one strided view keeps the executor and `gemm` simple; the cost
   is a copy where views do not compose.
 - **Generating C and compiling it at run time** (tinygrad's CPU
-  backend): needs a compiler on the user's machine and pays compile
-  latency per kernel shape. The block interpreter plus tuned kernels
-  has no cold start. Worth revisiting only if a workload appears that
-  neither path serves.
+  backend): no. minigrad does not generate C, whatever the workload. If
+  one appears that neither the block interpreter nor the tuned kernels
+  serve, the source to generate is Mojo. That would still need a
+  compiler (Mojo's) on the user's machine and pay compile latency per
+  kernel shape, where the interpreter has no cold start, so it waits
+  for such a workload.
 - **Building sliding windows from reshape and expand** (tinygrad's
   `_pool`): the result is not one strided view, so it would copy the
   input enlarged by the kernel size.

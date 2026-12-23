@@ -1,7 +1,6 @@
 # Design: `gather` and its gradient
 
-Status: agreed 2026-12-22. Step 1 of the order of work is done; `gather`
-raises in `backward` until step 2.
+Status: agreed 2026-12-22. Steps 1 and 2 of the order of work are done.
 
 ## The problem
 
@@ -66,6 +65,7 @@ In `_input_grads`:
 
 - `GATHER`: `SCATTER_ADD(ctx, index)` for `x`, nothing for `index`.
 - `SCATTER_ADD`: `GATHER(ctx, index)` for `src`, nothing for `index`.
+  If `ctx` is a constant, so is this.
 
 An index used twice gets both contributions, and second derivatives work.
 The gradient of a table is dense, as it is now, and so is what the
@@ -105,15 +105,18 @@ into the kernel.
 - A new instruction, `K_GATHER`: load `b` at the position instruction `a`
   computes. Slot assignment and PTX levels treat every operand as an
   instruction, so they need a case for `b` (`Instr.operand`).
-- `Kernel` gains `scatter` (the instruction that is the output's index, or
-  -1), `scatter_scale`, and `scatter_limit`. That instruction's block must
-  live to the end of the program.
-- `Kernel.key` includes all of these. `out_size` and the output's strides
-  come from the output's shape, which no longer follows from the
-  iteration's.
+- Another, `K_SCATTER`, ends the program of a `SCATTER_ADD`: it adds the
+  value of `a` to the output, moved by the index `b` computes. Being an
+  instruction, it keeps both blocks alive until then.
+- `Kernel` gains `scatter_size`, the output's size along `d`. `out_size`
+  and the output's strides use it, as the output's shape no longer follows
+  from the iteration's.
+- `Kernel.key` includes all of these.
 
-Merging dimensions needs no change. The index is itself a load, so two
-dimensions merge only if it too walks them contiguously.
+The index is itself a load, so two dimensions merge only if it too walks
+them contiguously. For a scatter they must be neighbors in the output as
+well: with one index along `d`, the dimensions around `d` are neighbors in
+the iteration and not there.
 
 ## On the CPU
 

@@ -19,8 +19,9 @@ for each position the instructions run block by block along the vector
 dimension (see `minigrad.runtime.blockops`).
 
 A `K_GATHER` instruction is a load whose position includes an index the
-kernel computed. An index out of range reads as zero, and `run_plan`
-raises when its threads are done.
+kernel computed, and a `K_SCATTER`, which ends a sum, adds to a position
+of the output that does. An index out of range reads as zero or adds
+nothing, and `run_plan` raises when its threads are done.
 """
 
 from std.ffi import _Global
@@ -58,6 +59,7 @@ from minigrad.runtime.blockops import (
     gather_table_block,
     index_element,
     reduce_into_block,
+    scatter_block,
     segment_reduce_block,
     splat_block,
     unary_block,
@@ -74,6 +76,9 @@ comptime K_CONST = 101
 comptime K_GATHER = 102
 """Instruction: read load `b` of the kernel, moved by the index that
 instruction `a` computes."""
+comptime K_SCATTER = 103
+"""Instruction, the last of its kernel: add the value of `a` to the
+output, moved by the index that instruction `b` computes."""
 
 comptime SLOT_BYTES = 2176
 """Bytes per block temporary: `BLOCK` 8-byte elements plus padding,
@@ -85,7 +90,7 @@ struct Instr(Copyable):
     of earlier instructions."""
 
     var op: Int
-    """An elementwise `OP_*` code, `K_LOAD`, `K_CONST`, or `K_GATHER`."""
+    """An elementwise `OP_*` code or a `K_*` one."""
     var dtype: DT
     """The element type of the result."""
     var src_dtype: DT
@@ -166,6 +171,10 @@ struct Kernel(Movable):
     """`REDUCE_SUM`, `REDUCE_MAX`, or -1 for no reduction."""
     var reduce_axes: List[Int]
     """The dimensions of `shape` that are reduced."""
+    var scatter_size: Int
+    """For a kernel that ends in a `K_SCATTER`, the output's size in the
+    dimension its index is for, which is the one in `reduce_axes`; else
+    -1."""
     var dtype: DT
     """The element type of the output."""
     var loads: List[Load]
@@ -177,6 +186,7 @@ struct Kernel(Movable):
         self.shape = shape^
         self.reduce_op = -1
         self.reduce_axes = List[Int]()
+        self.scatter_size = -1
         self.dtype = dtype
         self.loads = List[Load]()
         self.instrs = List[Instr]()
@@ -186,7 +196,7 @@ struct Kernel(Movable):
         var n = prod(self.shape)
         for a in self.reduce_axes:
             n //= self.shape[a]
-        return n
+        return n if self.scatter_size < 0 else n * self.scatter_size
 
     def key(self) -> NodeKey:
         """The kernel's structure, without the identity of the buffers it
@@ -201,6 +211,7 @@ struct Kernel(Movable):
         d.append(len(self.reduce_axes))
         for a in self.reduce_axes:
             d.append(a)
+        d.append(self.scatter_size)
         d.append(self.dtype.code)
         d.append(len(self.loads))
         for l in self.loads:
@@ -318,6 +329,14 @@ struct Plan(Movable):
     """The block temporary each instruction writes."""
     var nslots: Int
     var dims: Dims
+    var scatter_size: Int
+    """As in `Kernel`."""
+    var scatter_scale: Int
+    """For a kernel that scatters, output elements per step of the
+    index."""
+    var scatter_row: Bool
+    """For a kernel that scatters, whether the index is constant along
+    the vector dimension, whose elements are then added to one row."""
     var copies: Bool
     """Whether the kernel only copies the first `out_size` elements of
     its one load, in order."""
@@ -356,6 +375,9 @@ struct Plan(Movable):
         self.slots = List[Int]()
         self.nslots = 0
         self.dims = Dims()
+        self.scatter_size = -1
+        self.scatter_scale = 0
+        self.scatter_row = False
         self.copies = False
         self.gemm = False
         self.gemm_a = 0
@@ -440,9 +462,10 @@ def _index_varies(
     lmask: List[List[Int]],
 ) -> List[List[Bool]]:
     """For each load that a `K_GATHER` reads, and each merged dimension,
-    whether the index changes along it. Empty for the other loads."""
+    whether the index changes along it. Empty for the other loads. One
+    more entry at the end is for a `K_SCATTER`."""
     var out = List[List[Bool]]()
-    for _ in range(len(k.loads)):
+    for _ in range(len(k.loads) + 1):
         out.append(List[Bool]())
     var ng = len(gsize)
     # Per instruction, the dimensions its value changes along.
@@ -456,6 +479,8 @@ def _index_varies(
                     v[g] = v[g] or varies[o][g]
         if ins.op == K_GATHER:
             out[ins.b] = v.copy()
+        elif ins.op == K_SCATTER:
+            out[len(k.loads)] = varies[ins.b].copy()
         if ins.op == K_LOAD or ins.op == K_GATHER:
             var l = ins.a if ins.op == K_LOAD else ins.b
             for g in range(ng):
@@ -498,6 +523,10 @@ def make_plan(k: Kernel) -> Plan:
         if not reduced[d]:
             ostride[d] = acc
             acc *= k.shape[d]
+        elif k.scatter_size >= 0:
+            plan.scatter_size = k.scatter_size
+            plan.scatter_scale = acc
+            acc *= k.scatter_size
 
     # Groups of merged dimensions, in order. Per group: size, whether
     # reduced, output stride; per (load, group): stride and mask.
@@ -515,6 +544,10 @@ def make_plan(k: Kernel) -> Plan:
             continue
         var ng = len(gsize)
         var merge = ng > 0 and gred[ng - 1] == reduced[d]
+        # Dimensions around the one a scatter's index is for are apart in
+        # the output, though not here if there is one index.
+        if merge and not reduced[d] and gostride[ng - 1] != ostride[d] * size:
+            merge = False
         if merge:
             for l in range(nl):
                 ref v = k.loads[l].view
@@ -625,9 +658,10 @@ def make_plan(k: Kernel) -> Plan:
     # nanoseconds: a fixed price per run of the vector loop, and a price
     # per element that grows with loads that are not contiguous.
     var varies = _index_varies(k, gsize, lstride, lmask)
-    var gathering = False
+    var scattering = plan.scatter_size >= 0
+    var computed = scattering
     for l in range(nl):
-        gathering = gathering or len(varies[l]) > 0
+        computed = computed or len(varies[l]) > 0
     var total = 1
     for g in range(ng):
         total *= gsize[g]
@@ -636,9 +670,11 @@ def make_plan(k: Kernel) -> Plan:
     var best = -1
     var best_cost = -1
     for g in range(ng):
-        if not gred[g] and gostride[g] != 1:
+        if not gred[g] and gostride[g] != 1 and not scattering:
             continue
         var gathers = 0
+        if scattering and (gostride[g] != 1 or varies[nl][g]):
+            gathers += 1
         for l in range(nl):
             if (
                 (lstride[l][g] != 0 and lstride[l][g] != 1)
@@ -670,8 +706,8 @@ def make_plan(k: Kernel) -> Plan:
     # Per load, its offset table over the flattened dimensions.
     var tables = List[List[Int]]()
     # An offset table holds no computed positions, so a kernel that
-    # gathers is not flattened.
-    if ng - first >= 2 and not gathering:
+    # gathers or scatters is not flattened.
+    if ng - first >= 2 and not computed:
         for g in range(first, ng):
             if gred[g]:
                 group *= gsize[g]
@@ -760,6 +796,7 @@ def make_plan(k: Kernel) -> Plan:
         plan.sizes.append(gsize[best])
         plan.out_strides.append(gostride[best])
         plan.vec_reduced = gred[best]
+        plan.scatter_row = scattering and not varies[nl][best]
 
         for l in range(nl):
             ref v = k.loads[l].view
@@ -1208,8 +1245,9 @@ def run_plan(
             from a kernel with other values).
 
     Raises:
-        If the kernel gathers by an index that is out of range. The
-        output then holds zeros in the places that read there.
+        If the kernel gathers or scatters by an index that is out of
+        range. What it reads there is zero, and what it adds there is
+        dropped.
     """
     var rt = runtime()
     if plan.gemm:
@@ -1331,8 +1369,8 @@ def _check_indices(bad: List[_BadIndex]) raises:
     for b in bad:
         if b.limit >= 0:
             raise Error(
-                t"gather(): index {b.index} out of range for a dimension of"
-                t" size {b.limit}"
+                t"index {b.index} out of range for a dimension of size"
+                t" {b.limit}"
             )
 
 
@@ -1603,6 +1641,44 @@ def _run_blocks(
                             )
                         regs[i] = dst
                     continue
+                if op == K_SCATTER:
+                    var value = regs[ins_i.a]
+                    var index = regs[ins_i.b]
+                    var index_dt = ins_i.src_dtype
+                    var stride = plan.out_strides[nouter]
+                    var o = out_off + j0 * stride
+                    var wrong = -1
+                    if plan.scatter_row and stride == 1:
+                        var at = index_element(index_dt, index, 0)
+                        if at >= 0 and at < plan.scatter_size:
+                            o += at * plan.scatter_scale
+                            accumulate_block(
+                                plan.dtype,
+                                rop,
+                                value,
+                                out_ptr.unsafe_offset(o * osz),
+                                n,
+                            )
+                        else:
+                            wrong = 0
+                    else:
+                        wrong = scatter_block(
+                            plan.dtype,
+                            index_dt,
+                            value,
+                            index,
+                            plan.scatter_scale,
+                            plan.scatter_size,
+                            out_ptr.unsafe_offset(o * osz),
+                            stride,
+                            n,
+                        )
+                    if wrong >= 0 and bad[].limit < 0:
+                        bad[] = _BadIndex(
+                            index_element(index_dt, index, wrong),
+                            plan.scatter_size,
+                        )
+                    continue
                 # The last instruction of an unreduced kernel writes the
                 # output directly when whole vectors fit exactly.
                 if i == ni - 1 and rop < 0 and (n & 63) == 0:
@@ -1638,7 +1714,9 @@ def _run_blocks(
                 regs[i] = dst
 
             var result = regs[ni - 1]
-            if rop < 0:
+            if plan.scatter_size >= 0:
+                pass  # the last instruction has written the output
+            elif rop < 0:
                 var o = out_ptr.unsafe_offset((out_off + j0) * osz)
                 if result != o:
                     copy_block(plan.dtype, result, o, n)

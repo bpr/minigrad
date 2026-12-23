@@ -46,6 +46,7 @@ from minigrad.graph import (
     OP_RECIP,
     OP_REDUCE,
     OP_RESHAPE,
+    OP_SCATTER_ADD,
     OP_SHRINK,
     OP_SIN,
     OP_SQRT,
@@ -711,13 +712,63 @@ struct UOp(Equatable, ImplicitlyCopyable):
         var stored = self._before_cast()
         if stored.dtype() != self.dtype():
             return stored.gather(dim, index).cast(self.dtype())
-        # The executor reads two index types.
-        if dt == DT.uint32 or dt == DT.uint64:
-            dt = DT.int64
-        elif dt != DT.int64:
-            dt = DT.int32
         return UOp._make2(
-            OP_GATHER, self.dtype(), index_shape^, [dim], self, index.cast(dt)
+            OP_GATHER,
+            self.dtype(),
+            index_shape^,
+            [dim],
+            self,
+            index._as_index(),
+        )
+
+    def _as_index(self) -> UOp:
+        """These integers in a type the executor reads indices in."""
+        var dt = self.dtype()
+        if dt == DT.int32 or dt == DT.int64:
+            return self
+        if dt == DT.uint32 or dt == DT.uint64:
+            return self.cast(DT.int64)
+        return self.cast(DT.int32)
+
+    def scatter_add(self, dim: Int, index: UOp, size: Int) raises -> UOp:
+        """Adds this array's elements into zeros at computed indices along
+        one dimension: `out[.., index[.., i, ..], ..] += self[.., i, ..]`.
+        It is what `gradient` needs for `gather`, whose gradient it has.
+
+        Args:
+            dim: The dimension the indices are for.
+            index: The indices, of an integer type and this array's shape.
+            size: The size of the result in dimension `dim`.
+
+        Returns:
+            An array of this one's type and, but for `dim`, its shape.
+            16-bit floats are added up in `float32`. Realizing it raises
+            an error if an index is out of range.
+
+        Raises:
+            If the shapes differ, the indices are not integers, this array
+            is boolean, or the two are on different devices.
+        """
+        var shape = self.shape()
+        if shape != index.shape() or dim >= len(shape):
+            raise Error(
+                t"scatter along dimension {dim} of {shape} by indices of"
+                t" shape {index.shape()}"
+            )
+        var dt = self.dtype()
+        if not index.dtype().is_int():
+            raise Error(t"scatter needs integer indices, got {index.dtype()}")
+        if dt.is_bool():
+            raise Error("scatter_add of a bool array")
+        var device = _common_device(self, index)
+        var empty = self.size() == 0
+        shape[dim] = size
+        if empty:
+            return UOp.const(dt, 0.0, shape, device)
+        if dt.is_half():
+            return self.cast(DT.float32).scatter_add(dim, index, size).cast(dt)
+        return UOp._make2(
+            OP_SCATTER_ADD, dt, shape^, [dim, size], self, index._as_index()
         )
 
     # ---- reduce
