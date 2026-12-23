@@ -32,6 +32,7 @@ from minigrad.graph import (
 from minigrad.runtime.cuda import cuda
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
+from helpers import deep_step
 
 
 def _has_gpu() -> Bool:
@@ -672,6 +673,70 @@ def _convolutions() raises:
             results += [y, x.grad(), w.grad()]
         for i in range(3):
             _check(results[3 + i], results[i], String(t"convolution {c}, {i}"))
+    assert_equal(_staged(), staged)
+
+
+def test_overlapping_max_pool() raises:
+    """The maximum over overlapping windows, and its gradient, with ties."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    for c in [[2, 3, 9, 2, 1], [4, 8, 33, 3, 2], [1, 2, 20, 5, 2]]:
+        var shape: List[Int] = [c[0], c[1], c[2], c[2]]
+        for ties in [False, True]:
+            var image = _fractions(shape, DT.float32, 1)
+            if ties:
+                image = (image * 4.0).trunc().realize()
+            var results = List[Tensor]()
+            for device in ["CPU", "CUDA"]:
+                var x = image.to(String(device)).realize().requires_grad_()
+                var y = x.max_pool2d(c[3], c[4])
+                var up = _fractions(y.shape(), DT.float32, 3).to(String(device))
+                (y * up).sum().backward()
+                results += [y, x.grad()]
+            for i in range(2):
+                _check(
+                    results[2 + i],
+                    results[i],
+                    String(t"max pool {c}, ties {ties}, {i}"),
+                    8,
+                )
+    assert_equal(_staged(), staged)
+
+
+def test_values_dropped_and_computed_again() raises:
+    """Dropping values to save GPU memory changes no bit of the results."""
+    if not _has_gpu():
+        return
+    var rt = runtime()
+    var g = graph()
+    var above = rt[].recompute_above
+    var staged = _staged()
+    var x = _fractions([2, 4, 40, 40], DT.float32, 1).to("CUDA").realize()
+    var w = List[Tensor]()
+    for i in range(12):
+        w.append(_fractions([4, 4, 3, 3], DT.float32, i).to("CUDA").realize())
+        _ = w[i].requires_grad_()
+    var results = List[List[Float64]]()
+    var peaks = List[Int]()
+    try:
+        for limit in [above, 1 << 16]:
+            rt[].recompute_above = limit
+            rt[].schedules.clear()
+            rt[].schedule_index.clear()
+            var start = g[].live_bytes
+            g[].stats.bytes_peak = start
+            var values = List[Float64]()
+            for t in deep_step(x, w):
+                values.extend(t.tolist())
+            results.append(values^)
+            peaks.append(g[].stats.bytes_peak - start)
+    finally:
+        rt[].recompute_above = above
+        rt[].schedules.clear()
+        rt[].schedule_index.clear()
+    assert_equal(results[1], results[0])
+    assert_true(peaks[1] * 10 < peaks[0] * 9, String(t"{peaks}"))
     assert_equal(_staged(), staged)
 
 

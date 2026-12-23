@@ -24,3 +24,18 @@ def assert_close(t: Tensor, expect: List[Float64], atol: Float64 = 1e-5) raises:
 def assert_shape(t: Tensor, expect: List[Int]) raises:
     """Checks a tensor's shape."""
     assert_equal(t.shape(), expect)
+
+
+def deep_step(x: Tensor, w: List[Tensor]) raises -> List[Tensor]:
+    """The loss and gradients of layers of a kind that keep, for the
+    backward pass, what follows cheaply from other values kept."""
+    var h = x
+    for i in range(len(w)):
+        h = h.conv2d(w[i], None, 1, 1, 1, 1)
+        var mean = h.mean([0, 2, 3], keepdim=True)
+        h = ((h - mean) * 0.5 + 0.1).relu() + h * 0.25
+    var loss = h.square().mean()
+    var out = loss.gradient(w)
+    out.append(loss)
+    Tensor.realize_all(out)
+    return out^

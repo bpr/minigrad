@@ -23,6 +23,10 @@ comptime CUDA_RESERVE_BYTES = 512 * MIB
 """GPU memory always left to other programs: the card may be driving the
 display."""
 
+comptime CUDA_SHARE_PERCENT = 75
+"""How much of the GPU memory that is free when it is opened a program may
+hold, unless `MINIGRAD_CUDA_MEMORY` says otherwise."""
+
 comptime _OUT_OF_MEMORY = Int32(2)
 
 
@@ -35,9 +39,12 @@ struct Cuda(Movable):
     var pool_bytes: Int
     var allocated: Int
     """Bytes held from the driver, those in `pool` included."""
+    var allocated_peak: Int
+    """The most `allocated` has been."""
     var limit: Int
     """The most bytes to hold: the environment variable
-    `MINIGRAD_CUDA_MEMORY`, in MiB, or no limit."""
+    `MINIGRAD_CUDA_MEMORY`, in MiB, or `CUDA_SHARE_PERCENT` of what was free
+    at first."""
     var processors: Int
     """The number of processors, each of which runs a few blocks."""
 
@@ -54,11 +61,9 @@ struct Cuda(Movable):
         self.pool = Dict[Int, List[UInt64]]()
         self.pool_bytes = 0
         self.allocated = 0
-        self.limit = 1 << 62
+        self.allocated_peak = 0
+        self.limit = 0
         self.processors = 1
-        var mib = getenv("MINIGRAD_CUDA_MEMORY")
-        if mib:
-            self.limit = atol(mib) * MIB
         self._check(self.lib.call["cuInit", Int32](UInt32(0)), "cuInit")
         var device = List[Int32](length=1, fill=0)
         self._check(
@@ -84,6 +89,11 @@ struct Cuda(Movable):
             "cuDeviceGetAttribute",
         )
         self.processors = Int(count[0])
+        var mib = getenv("MINIGRAD_CUDA_MEMORY")
+        if mib:
+            self.limit = atol(mib) * MIB
+        else:
+            self.limit = self.free_memory() // 100 * CUDA_SHARE_PERCENT
 
     def _check(self, code: Int32, what: String) raises:
         if code == 0:
@@ -129,6 +139,9 @@ struct Cuda(Movable):
                 )
                 if code == 0:
                     self.allocated += size
+                    self.allocated_peak = max(
+                        self.allocated_peak, self.allocated
+                    )
                     return address[0]
                 if code != _OUT_OF_MEMORY:
                     self._check(code, "cuMemAlloc")
@@ -136,7 +149,8 @@ struct Cuda(Movable):
                 self.empty_pool()
         raise Error(
             t"out of GPU memory: {size // MIB} MiB asked for,"
-            t" {self.allocated // MIB} MiB in use by this program,"
+            t" {self.allocated // MIB} MiB in use by this program, which may"
+            t" hold {self.limit // MIB} (set by MINIGRAD_CUDA_MEMORY),"
             t" {self.free_memory() // MIB} MiB free, of which"
             t" {CUDA_RESERVE_BYTES // MIB} are kept for other programs"
         )

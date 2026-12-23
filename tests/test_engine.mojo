@@ -17,7 +17,7 @@ from minigrad.graph import BytePtr
 from minigrad.runtime.gemm import gemm
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
-from helpers import assert_close, assert_shape
+from helpers import assert_close, assert_shape, deep_step
 
 
 def _seq(shape: List[Int], dtype: DT = DT.float32) -> Tensor:
@@ -748,21 +748,6 @@ def test_schedules_with_padded_constants_are_cached() raises:
         assert_equal(grads[i], -(3.0 - a) / 2.0)
 
 
-def _deep_step(x: Tensor, w: List[Tensor]) raises -> List[Tensor]:
-    """The loss and gradients of layers of a kind that keep, for the
-    backward pass, what follows cheaply from other values kept."""
-    var h = x
-    for i in range(len(w)):
-        h = h.conv2d(w[i], None, 1, 1, 1, 1)
-        var mean = h.mean([0, 2, 3], keepdim=True)
-        h = ((h - mean) * 0.5 + 0.1).relu() + h * 0.25
-    var loss = h.square().mean()
-    var out = loss.gradient(w)
-    out.append(loss)
-    Tensor.realize_all(out)
-    return out^
-
-
 def test_values_dropped_and_computed_again() raises:
     """A schedule that needs much memory drops values and computes them
     again: the results are the same bits, and the peak is lower, the first
@@ -788,7 +773,7 @@ def test_values_dropped_and_computed_again() raises:
             var start = g[].live_bytes
             var before = g[].stats.kernels_repeated
             var flat = List[Float64]()
-            for t in _deep_step(x, w):
+            for t in deep_step(x, w):
                 flat.extend(t.tolist())
             results.append(flat^)
             peaks.append(g[].stats.bytes_peak - start)

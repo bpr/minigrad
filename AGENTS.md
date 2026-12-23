@@ -45,6 +45,7 @@ pixi run mojo build -I . -o build/mlp benchmarks/mlp_step.mojo
 MINIGRAD_DEBUG=2 build/mlp   # print every kernel run (and MiniJit replay step), with its time
 MINIGRAD_THREADS=1 build/mlp # cap the threads of every kernel
 MINIGRAD_CUDA_MEMORY=1024 build/mlp # cap the GPU memory held, in MiB
+                                    # (default: 75% of what is free)
 ```
 
 Tests import `tests/helpers.mojo`, so they need `-I tests` as well

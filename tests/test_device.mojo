@@ -368,6 +368,20 @@ def test_memory_is_returned() raises:
     assert_equal(gpu[].pool_bytes, 0)
 
 
+def test_memory_limit() raises:
+    """A program may not hold all that is free, whether or not
+    `MINIGRAD_CUDA_MEMORY` is set."""
+    if not _has_gpu():
+        return
+    var gpu = cuda()
+    assert_true(gpu[].limit > 0)
+    assert_true(gpu[].limit <= gpu[].allocated + gpu[].free_memory())
+    var x = Tensor.full([MIB], 1.0).to("CUDA").realize()
+    assert_equal(x.sum().item(), Float64(MIB))
+    assert_true(gpu[].allocated_peak >= gpu[].allocated)
+    assert_true(gpu[].allocated_peak >= 4 * MIB)
+
+
 def test_out_of_memory() raises:
     if not _has_gpu():
         return
