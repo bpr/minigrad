@@ -130,8 +130,24 @@ result in a `CONV` node that names the input and the weight. The
 scheduler looks through it; `gradient` stops at it and builds the
 transposed convolution for the input and the direct contraction for the
 weight, both of which are again convolutions made of the same
-operations. This is the only place a gradient is not derived from the
-primitive operations.
+operations.
+
+### `gelu` keeps only its input
+
+An elementwise node that two kernels read gets a buffer, so every
+intermediate value a gradient rule refers to is kept from the forward
+pass to the backward pass. For `relu` that is the input; for `gelu`, built
+from a cubic, an exponential, and a reciprocal, it was several more
+tensors of the same size. `gelu` therefore wraps its result in a `GELU`
+node that names the input. The scheduler looks through it, as through
+`CONV`, and `gradient` builds the slope from the input alone, at the cost
+of computing the exponential again. The slope is made of ordinary
+operations, so second derivatives work. The forward pass computes from the
+detached input: otherwise the slope's first nodes would be the forward
+pass's own (nodes are hash-consed), read by two kernels, and kept.
+
+These are the only two gradients that are not derived from the primitive
+operations.
 
 ## Movement operations are views
 

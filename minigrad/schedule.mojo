@@ -37,13 +37,13 @@ from minigrad.graph import (
     NodeKey,
     graph,
     is_binary,
+    is_marker,
     is_movement,
     OP_BUFFER,
     OP_CAST,
     OP_CMPEQ,
     OP_CONST,
     OP_CONTIGUOUS,
-    OP_CONV,
     OP_COPY,
     OP_DETACH,
     OP_DIV,
@@ -110,7 +110,7 @@ def _breaks_zeros(op: Int) -> Bool:
 def _looks_through(op: Int) -> Bool:
     """Whether `op` computes nothing: it moves its first input or marks
     it for `gradient`."""
-    return is_movement(op) or op == OP_DETACH or op == OP_CONV
+    return is_movement(op) or op == OP_DETACH or is_marker(op)
 
 
 struct _Scheduler(Movable):
@@ -228,17 +228,17 @@ struct _Scheduler(Movable):
             if op == OP_BUFFER or op == OP_CONST:
                 continue
             if not self.is_root[i]:
-                # Movement and CONV nodes pass the mark on to what they
-                # are made from.
+                # Movements and markers pass the mark on to what they are
+                # made from.
                 if (
                     self.owner[i] == _MULTI
                     and not is_movement(op)
-                    and op != OP_CONV
+                    and not is_marker(op)
                 ):
                     self.is_root[i] = True
             var c = i if self.is_root[i] else self.owner[i]
-            # A CONV node's other inputs are for the gradient only.
-            for j in range(1 if op == OP_CONV else 3):
+            # A marker's other inputs are for the gradient only.
+            for j in range(1 if is_marker(op) else 3):
                 var s = g[].nodes[node].s0
                 if j == 1:
                     s = g[].nodes[node].s1
@@ -476,7 +476,7 @@ struct _Scheduler(Movable):
             or op == OP_COPY
             or op == OP_DETACH
             or op == OP_REDUCE
-            or op == OP_CONV
+            or is_marker(op)
         ):
             idx = self._emit(k, g[].nodes[node].s0, chain, False)
         elif op == OP_GATHER:

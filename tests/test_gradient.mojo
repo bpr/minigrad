@@ -3,6 +3,7 @@
 from std.testing import TestSuite, assert_equal, assert_true, assert_false
 
 from minigrad.dtype import DT
+from minigrad.graph import graph
 from minigrad.tensor import Tensor
 from helpers import assert_close
 
@@ -296,6 +297,79 @@ def test_second_derivative() raises:
     var g = (x * x * x).sum().gradient([x])
     var gg = g[0].sum().gradient([x])
     assert_close(gg[0], [6, 12, 18])
+
+
+def f_gelu(x: Tensor) raises -> Tensor:
+    return (x.gelu() * _w([2, 3])).sum()
+
+
+def f_gelu_slope(x: Tensor) raises -> Tensor:
+    return (x.gelu().sum().gradient([x])[0] * _w([2, 3])).sum()
+
+
+def test_gelu() raises:
+    """Values and two derivatives, against PyTorch 2.6's
+    `gelu(approximate="tanh")` and finite differences."""
+    var x = Tensor.from_list([-3.0, -0.5, 0.0, 1.0, 4.0], [5], DT.float64)
+    var y = x.gelu()
+    var g = y.sum().gradient([x])[0]
+    var gg = g.sum().gradient([x])[0]
+    assert_close(
+        y,
+        [-0.00363739208177, -0.154285990175, 0, 0.841191990608, 3.99992975405],
+        1e-10,
+    )
+    assert_close(
+        g,
+        [-0.011584166631, 0.132630096465, 0.5, 1.08296408385, 1.0003351232],
+        1e-10,
+    )
+    assert_close(
+        gg,
+        [
+            -0.0317676588861,
+            0.615506895116,
+            0.797884560803,
+            0.242148197984,
+            -0.00147405966377,
+        ],
+        1e-10,
+    )
+    check_grad(f_gelu, _data(), [2, 3])
+    check_grad(f_gelu_slope, _data(), [2, 3])
+
+
+def test_gelu_extremes() raises:
+    """Inputs whose square overflows float16, and large float32 ones."""
+    for dtype in [DT.float16, DT.float32]:
+        var big = 6e4 if dtype == DT.float16 else 1e10
+        var x = Tensor.from_list([-big, big, -300.0, 300.0], [4], DT.float64)
+        x = x.cast(dtype).realize()
+        assert_close(x.gelu().sum().gradient([x])[0], [0, 1, 0, 1])
+        assert_close(x.gelu() / x, [0, 1, 0, 1])
+
+
+def test_gelu_of_integers() raises:
+    var x = Tensor.from_list([0, 1, 4], [3], DT.int32)
+    assert_close(x.gelu(), [0, 0.841191990608, 3.99992975405])
+
+
+def _mlp_kernels(gelu: Bool) raises -> Int:
+    """How many kernels the gradients of a two-layer network take."""
+    var x = Tensor.randn(8, 16).realize()
+    var w1 = Tensor.randn(16, 32).realize()
+    var w2 = Tensor.randn(32, 4).realize()
+    var before = graph()[].stats.kernels_run
+    var h = x @ w1
+    h = h.gelu() if gelu else h.relu()
+    Tensor.realize_all((h @ w2).square().sum().gradient([w1, w2]))
+    return graph()[].stats.kernels_run - before
+
+
+def test_gelu_keeps_only_its_input() raises:
+    """An intermediate value kept for the backward pass would need a
+    kernel to compute it; `relu` keeps none."""
+    assert_equal(_mlp_kernels(gelu=True), _mlp_kernels(gelu=False))
 
 
 def test_gather_grads() raises:

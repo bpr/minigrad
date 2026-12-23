@@ -116,6 +116,9 @@ in `docs/python.md`.
   expand, and shrink. See `docs/architecture.md`.
 - **Convolution has its own gradient rule** (a `CONV` marker node);
   tinygrad differentiates the operations it is built from.
+- **So does `gelu`** (a `GELU` marker node): the backward pass computes
+  the slope from the input instead of keeping intermediate values. The
+  values are those of tinygrad's formula, up to rounding.
 - **Element types**: `bool`, signed and unsigned integers of 8 to 64
   bits, `float16`, `bfloat16`, `float32`, `float64`. Arithmetic on
   16-bit floats is done in their own type, element by element, as in

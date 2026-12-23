@@ -34,6 +34,7 @@ from minigrad.graph import (
     OP_EXPAND,
     OP_FLIP,
     OP_GATHER,
+    OP_GELU,
     OP_LOG,
     OP_MAX,
     OP_MOD,
@@ -864,6 +865,22 @@ struct UOp(Equatable, ImplicitlyCopyable):
         """
         return UOp._make3(
             OP_CONV, self.dtype(), self.shape(), arg.copy(), self, x, w
+        )
+
+    def as_gelu(self, x: UOp) -> UOp:
+        """Records that this node is `gelu` of `x`.
+
+        Args:
+            x: The input. This node must be computed from it.
+
+        Returns:
+            A node with this node's value that `gradient` differentiates
+            by `gelu`'s own rule.
+        """
+        if self.op() == OP_CONST:
+            return self
+        return UOp._make2(
+            OP_GELU, self.dtype(), self.shape(), List[Int](), self, x
         )
 
     def detach(self) -> UOp:

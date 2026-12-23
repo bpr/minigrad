@@ -29,6 +29,7 @@ from minigrad.graph import (
     OP_EXPAND,
     OP_FLIP,
     OP_GATHER,
+    OP_GELU,
     OP_LOG,
     OP_MAX,
     OP_MUL,
@@ -411,6 +412,11 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
         out.append(None)
         out.append(_conv_input_grad(ctx, ret))
         out.append(_conv_weight_grad(ctx, ret))
+    elif op == OP_GELU:
+        # Nor here: each value those operations pass on to the backward
+        # pass would be kept for it. The slope needs only the input.
+        out.append(None)
+        out.append(_mul(ctx, Tensor(ret.src(1))._gelu_slope().uop()))
     return out^
 
 

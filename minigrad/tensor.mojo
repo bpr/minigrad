@@ -109,6 +109,10 @@ def _init_jit_state() -> JitState:
     return JitState()
 
 
+comptime _GELU_SCALE = 2.0 * sqrt(2.0 / pi)
+comptime _GELU_CUBIC = 0.044715
+"""The constants of `gelu`'s tanh approximation."""
+
 comptime _JIT_STATE = _Global["minigrad_jit_state", _init_jit_state]
 
 
@@ -1340,8 +1344,28 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def gelu(self) raises -> Tensor:
         """The Gaussian error linear unit (tanh approximation)."""
-        var inner = sqrt(2.0 / pi) * (self + 0.044715 * self * self * self)
-        return 0.5 * self * (1.0 + inner.tanh())
+        # The gradient builds the gate again from `x` (`_gelu_slope`), so
+        # that `x` is all the backward pass needs kept. `detach` makes this
+        # gate's nodes different from those: a node that both passes read
+        # would get a buffer.
+        var x = self if self.dtype().is_float() else self.float()
+        var fixed = x.detach()
+        return Tensor((fixed * fixed._gelu_gate()).uop().as_gelu(x.uop()))
+
+    def _gelu_gate(self) raises -> Tensor:
+        """What `gelu` multiplies `x` by: `(1 + tanh(u)) / 2`, which is
+        `sigmoid(2 * u)`, for `u = sqrt(2 / pi) * (x + 0.044715 * x**3)`."""
+        return (
+            _GELU_SCALE * (self + _GELU_CUBIC * self * self * self)
+        ).sigmoid()
+
+    def _gelu_slope(self) raises -> Tensor:
+        """The derivative of `gelu`, for `gradient`."""
+        var gate = self._gelu_gate()
+        # Multiplied in this order, a large `x` is made small by the gate
+        # before it is squared: `x * x` overflows float16 at 256.
+        var t = self * gate * (1.0 - gate) * _GELU_SCALE
+        return gate + t + t * self * self * (3.0 * _GELU_CUBIC)
 
     def silu(self) raises -> Tensor:
         """The sigmoid linear unit `x * sigmoid(x)` (swish)."""

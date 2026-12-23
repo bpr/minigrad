@@ -89,6 +89,9 @@ result has the shape of the indices."""
 comptime OP_SCATTER_ADD = 66
 """Zeros of size `arg[1]` along dimension `arg[0]`, to which each element
 of `s0` is added at its index in `s1` along that dimension."""
+comptime OP_GELU = 67
+"""The value of `s0`, which other operations compute as `gelu` of `s1`. A
+marker for `gradient`, like `OP_CONV`."""
 
 comptime REDUCE_SUM = 0
 comptime REDUCE_MAX = 1
@@ -113,6 +116,19 @@ def is_elementwise(op: Int) -> Bool:
     """Whether `op` computes each output element from the same element of
     its inputs."""
     return (op >= OP_NEG and op <= OP_WHERE) or op == OP_DETACH
+
+
+def is_marker(op: Int) -> Bool:
+    """Tells whether `op` only marks its first input for `gradient`.
+
+    Args:
+        op: The operation code.
+
+    Returns:
+        Whether a node of this operation has the value of its first input,
+        and its other inputs are there only for `gradient`.
+    """
+    return op == OP_CONV or op == OP_GELU
 
 
 def op_name(op: Int) -> String:
@@ -170,6 +186,8 @@ def op_name(op: Int) -> String:
         return "GATHER"
     if op == OP_SCATTER_ADD:
         return "SCATTER_ADD"
+    if op == OP_GELU:
+        return "GELU"
     return "?"
 
 
