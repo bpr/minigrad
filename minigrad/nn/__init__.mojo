@@ -76,6 +76,47 @@ struct Linear(Copyable, Module):
         return out^
 
 
+struct Embedding(Copyable, Module):
+    """A table of vectors looked up by index, such as one for each token
+    of a vocabulary."""
+
+    var weight: Tensor
+    """Shape (vocab_size, embed_size)."""
+
+    def __init__(out self, vocab_size: Int, embed_size: Int):
+        """Initializes the table with `Tensor.glorot_uniform`, as tinygrad
+        does.
+
+        Args:
+            vocab_size: The number of vectors.
+            embed_size: The size of each.
+        """
+        self.weight = Tensor.glorot_uniform([vocab_size, embed_size])
+
+    def __call__(self, index: Tensor) raises -> Tensor:
+        """Looks up vectors.
+
+        Args:
+            index: Which ones: integers, of any shape.
+
+        Returns:
+            The vectors, in a new last dimension. Realizing them raises an
+            error if an index is negative or past the end.
+
+        Raises:
+            If the indices are not integers.
+        """
+        return self.weight.take_rows(index)
+
+    def parameters(self) -> List[Tensor]:
+        """The table.
+
+        Returns:
+            A list of `weight` alone.
+        """
+        return [self.weight]
+
+
 struct Conv2d(Copyable, Module):
     """A 2-dimensional convolution."""
 

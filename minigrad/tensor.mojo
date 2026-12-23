@@ -53,10 +53,8 @@ from minigrad.runtime.kernel import (
     Instr,
     JitStep,
     STEP_COPY,
-    STEP_GATHER,
     STEP_SCATTER,
     run_copy,
-    run_gather,
     run_scatter,
     runtime,
 )
@@ -584,78 +582,6 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return graph()[].buffer_ptr(u.id)
 
     # ---- eager operations (outside the lazy graph)
-
-    def take_rows(self, rows: List[Int]) raises -> Tensor:
-        """The given indices of dimension 0, gathered now: an embedding
-        lookup. See the overload taking a tensor of indices, which a
-        `MiniJit` can replay with new indices; this one cannot be
-        captured.
-
-        Raises:
-            If an index is out of range, or a `MiniJit` is capturing.
-        """
-        if runtime()[].recording:
-            raise Error(
-                "take_rows() with host indices inside a MiniJit: pass the"
-                " indices as a tensor"
-            )
-        var idx = List[Float64](capacity=len(rows))
-        for r in rows:
-            idx.append(Float64(r))
-        return self.take_rows(Tensor.from_list(idx, [len(rows)], DT.int32))
-
-    def take_rows(self, rows: Tensor) raises -> Tensor:
-        """The given indices of dimension 0, gathered now: an embedding
-        lookup.
-
-        This tensor and `rows` are realized first. The result is a new
-        realized tensor; it is not differentiable with respect to this
-        one.
-
-        Args:
-            rows: A 1-dimensional `int32` or `int64` tensor of indices
-                into dimension 0.
-
-        Returns:
-            A tensor of shape `(len(rows), shape[1:]...)`.
-
-        Raises:
-            If an index is out of range.
-        """
-        var u = self._contiguous_uop()
-        var shape = u.shape()
-        if len(shape) == 0:
-            raise Error("take_rows() of a scalar")
-        var idx = rows._contiguous_uop()
-        if idx.ndim() != 1:
-            raise Error(t"take_rows(): indices of shape {idx.shape()}")
-        var out_shape = shape.copy()
-        out_shape[0] = idx.size()
-        _require_cpu(u, "take_rows()")
-        _require_cpu(idx, "take_rows()")
-        var res = UOp.new_buffer(u.dtype(), out_shape)
-        var g = graph()
-        var s = JitStep(
-            STEP_GATHER,
-            -1,
-            List[Instr](),
-            [g[].nodes[u.id].arg[0], g[].nodes[idx.id].arg[0]],
-            g[].nodes[res.id].arg[0],
-        )
-        s.index_dt = idx.dtype()
-        s.n = idx.size()
-        s.row = u.size() // max(shape[0], 1) * u.dtype().itemsize()
-        s.limit = shape[0]
-        run_gather(
-            g[].buffer_ptr(u.id),
-            g[].buffer_ptr(idx.id),
-            g[].buffer_ptr(res.id),
-            s,
-        )
-        _record(s^)
-        _ = u^  # keep the source handles alive past the gather
-        _ = idx^
-        return Tensor(res)
 
     def write_(self, dim: Int, start: Int, value: Tensor) raises:
         """Overwrites indices `[start, start + n)` of dimension `dim` with
@@ -1629,6 +1555,62 @@ struct Tensor(ImplicitlyCopyable, Writable):
             keep.append(shape[i] if i == d else index_shape[i])
         return Tensor(self.uop().shrink(keep).gather(d, index.uop()))
 
+    def take_rows(self, rows: Tensor) raises -> Tensor:
+        """The given indices of dimension 0: an embedding lookup. The
+        gradient reaches this tensor, and adds up over an index that
+        occurs more than once.
+
+        `t[rows]` does the same and lets negative indices count from the
+        end.
+
+        Args:
+            rows: Indices into dimension 0, of an integer type and any
+                shape.
+
+        Returns:
+            A tensor of shape `(rows.shape()..., shape()[1:]...)`.
+            Realizing it raises an error if an index is negative or past
+            the end.
+
+        Raises:
+            If this tensor is a scalar, or the indices are not integers.
+        """
+        var shape = self.shape()
+        if len(shape) == 0:
+            raise Error("take_rows() of a scalar")
+        # One index for each row, seen at every element of it.
+        var column = List[Int](length=len(shape), fill=1)
+        column[0] = rows.numel()
+        var index_shape = shape.copy()
+        index_shape[0] = rows.numel()
+        var out_shape = rows.shape()
+        for d in range(1, len(shape)):
+            out_shape.append(shape[d])
+        return self.gather(0, rows.reshape(column).expand(index_shape)).reshape(
+            out_shape
+        )
+
+    def take_rows(self, rows: List[Int]) raises -> Tensor:
+        """The given indices of dimension 0; see the overload taking a
+        tensor of indices, which a `MiniJit` can replay with new indices.
+        This one cannot be captured.
+
+        Args:
+            rows: Indices into dimension 0.
+
+        Returns:
+            A tensor of shape `(len(rows), shape()[1:]...)`.
+
+        Raises:
+            If this tensor is a scalar, or a `MiniJit` is capturing.
+        """
+        if runtime()[].recording:
+            raise Error(
+                "take_rows() with host indices inside a MiniJit: pass the"
+                " indices as a tensor"
+            )
+        return self.take_rows(self._beside(Tensor(rows)))
+
     def scatter_reduce(
         self,
         dim: Int,
@@ -1708,6 +1690,35 @@ struct Tensor(ImplicitlyCopyable, Writable):
         for i in index:
             out = out.select(0, i)
         return out
+
+    def __getitem__(self, index: Tensor) raises -> Tensor:
+        """The given indices of dimension 0, negative ones counting from
+        the end: `take_rows` for indices of either sign.
+
+        Args:
+            index: Indices into dimension 0, of an integer type and any
+                shape.
+
+        Returns:
+            A tensor of shape `(index.shape()..., shape()[1:]...)`.
+            Realizing it raises an error if an index is out of range.
+
+        Raises:
+            If this tensor is a scalar, or the indices are not integers.
+        """
+        var dt = index.dtype()
+        if self.ndim() == 0 or not dt.is_int() or dt.is_unsigned():
+            return self.take_rows(index)
+        var i = index.uop()._as_index()
+        var n = Float64(self.shape()[0])
+        # An index before the first row stays as it is, so that the error
+        # names it.
+        var from_end = i.alu2(OP_CMPLT, i.const_like(0.0)).alu2(
+            OP_AND, i.const_like(-n - 1.0).alu2(OP_CMPLT, i)
+        )
+        return self.take_rows(
+            Tensor(from_end.where(i.alu2(OP_ADD, i.const_like(n)), i))
+        )
 
     def flip(self, *axes: Int) raises -> Tensor:
         """Reverses the given dimensions."""

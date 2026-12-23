@@ -232,7 +232,7 @@ tensor that owns its buffer can be written in place). `generate_batch`
 processes each prompt into its own slot with the single-sequence path,
 then `decode_batch` advances every sequence by one token per step, each
 at its own position: the new keys and values go to scattered rows by
-`put_rows_` (the in-place inverse of `take_rows`, replayable by
+`put_rows_` (`take_rows` the other way, in place, and replayable by
 `MiniJit`), and each sequence attends to the first `n` rows of its slot
 (`n` from the longest sequence, in blocks of 64) with its own row of the
 mask hiding the rest.
@@ -274,8 +274,8 @@ does: it
 runs a step function once, runs it again while the runtime records a
 tape of everything that touches memory, and from then on replays the
 tape without running the function. The tape has three kinds of step: a
-kernel (plan, program, input and output buffers), a gather
-(`take_rows`), and a copy (`write_`). The function's input tensors are
+kernel (plan, program, input and output buffers), a copy (`write_`), and
+a scatter of rows (`put_rows_`). The function's input tensors are
 substituted by buffer; everything else it read is read from the same
 buffers again, which the capture holds (`Buffer.held`) so they are not
 recycled.
@@ -287,8 +287,8 @@ reading the old one. So `assign` records, during a capture, each
 tensor's buffer before the step, and every replay copies the new value
 back into it at the end (tinygrad's `assign` writes in place, so it
 needs no copy). And values that change every call must be tensors: the
-eager operations take their indices from tensors (`take_rows(rows:
-Tensor)`, `write_(dim, start: Tensor, ...)`), and their host-integer
+lookup `take_rows(rows: Tensor)` and the eager `write_(dim, start:
+Tensor, ...)` take their indices from tensors, and their host-integer
 forms raise during a capture rather than baking a stale value into the
 tape. GPT-2's `decode` keeps one `MiniJit` per block of 64 positions,
 since attention's shapes change at each block.
@@ -379,9 +379,10 @@ consecutive.
 GPT-2 (`minigrad/llm/gpt2.mojo`) uses the same engine; three things
 were added for it.
 
-**Two eager operations.** `take_rows` looks up embeddings on the host:
-token ids are host integers anyway, and a lookup as one-hot times the
-table would be a 50,257-wide matrix product. `write_` copies new keys
+**Lookups and in-place writes.** `take_rows` looks up embeddings with a
+`GATHER`, since a lookup as one-hot times the table would be a
+50,257-wide matrix product. The two tables' rows are read, converted, and
+added in one kernel. `write_`, which is eager, copies new keys
 and values into each layer's cache, a `(max_context, 768)` tensor the
 layer owns. It is the only in-place write in the system, and it sits
 outside the lazy graph on purpose: the immutable-buffer argument above

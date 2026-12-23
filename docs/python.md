@@ -103,9 +103,9 @@ are these.
   capture, so draw them outside and pass them in. tinygrad's are graph
   operations that a replay draws again.
 - **Indexing by a tensor** supports one integer tensor gathering along
-  dimension 0. It runs eagerly and has no gradient to the indexed
-  tensor (minigrad's `take_rows`). `nn.Embedding` uses a one-hot
-  product instead, so its table is trained.
+  dimension 0 (minigrad's `take_rows`): lazily, with a gradient to the
+  indexed tensor. A negative index raises. `nn.Embedding` still uses a
+  one-hot product, which costs far more for a large table.
 - **`numpy()` arrays are read-only views.** A `TinyJit` output's array
   sees the next replay's values, as the output tensor does.
 - **No `__setitem__`**: tensors are immutable here; use `assign`.

@@ -82,7 +82,8 @@ def test_take_rows() raises:
     assert_close(t.take_rows([2, 0, 2]), [6, 7, 8, 0, 1, 2, 6, 7, 8])
     var raised = False
     try:
-        _ = t.take_rows([4])
+        # The indices are checked when the rows are computed.
+        _ = t.take_rows([4]).realize()
     except:
         raised = True
     assert_true(raised)

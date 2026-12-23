@@ -10,8 +10,8 @@ Done: the tensor API (creation, arithmetic with broadcasting and type
 promotion, comparison, reductions, movement, matmul, convolution,
 pooling, normalization, attention, cross-entropy), reverse-mode
 gradients of all of it, `SGD`/`Adam`/`AdamW`,
-`Linear`/`Conv2d`/`BatchNorm`/`LayerNorm`, the scheduler, the block
-executor with flattened dimensions, `gemm` (tiled, matrix-vector, and
+`Linear`/`Embedding`/`Conv2d`/`BatchNorm`/`LayerNorm`, the scheduler, the
+block executor with flattened dimensions, `gemm` (tiled, matrix-vector, and
 batched) on a persistent thread pool, MNIST training end to end, and
 GPT-2 inference (97.9% test accuracy in 70 steps,
 as tinygrad's `beautiful_mnist`), and Python bindings with tinygrad's
@@ -56,9 +56,10 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
      keys and values) to reach the brief's 1-8B sizes.
    - `gather` as a lazy, differentiable primitive, designed in
      [gather.md](gather.md). `Tensor.gather` and `scatter_reduce` work
-     and have gradients, on the CPU (the GPU stages them). Next is
-     `take_rows`, eager and host-side today, on top of `gather`, with
-     `nn.Embedding`.
+     and have gradients, on the CPU (the GPU stages them), and
+     `take_rows`, `t[index]`, and `nn.Embedding` are built on them. Next
+     are the Python package, whose `nn.Embedding` is still a one-hot
+     product, and kernels for the GPU.
    - Slicing with steps and `__getitem__` with ranges; `cumsum`;
      `multinomial`.
 2. **Host work per step** is mostly gone where it matters: schedules

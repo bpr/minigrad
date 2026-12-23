@@ -8,7 +8,7 @@ from std.testing import TestSuite, assert_equal, assert_true
 from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.jit import MiniJit
-from minigrad.nn import SGD
+from minigrad.nn import SGD, Embedding, Linear, collect
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
 from minigrad.view import prod, strides_for_shape
@@ -758,6 +758,202 @@ def test_training_reuses_everything() raises:
     assert_equal(len(graph()[].buffers), buffers)
     assert_close(w.slice(0, 0, 4), List[Float64](length=12, fill=2.0), 1e-2)
     assert_close(w.slice(0, 4, 6), List[Float64](length=6, fill=0.0))
+
+
+def _rows(x: Tensor, rows: List[Int]) raises -> List[Float64]:
+    """Rows of `x`, one after the other."""
+    var data = x.tolist()
+    var width = len(data) // x.shape()[0]
+    var out = List[Float64]()
+    for r in rows:
+        for j in range(width):
+            out.append(data[r * width + j])
+    return out^
+
+
+def test_take_rows() raises:
+    """Indices of any shape and integer type, into tables of 1 to 3
+    dimensions."""
+    var ids: List[Int] = [3, 0, 3, 1, 2, 0]
+    var shapes: List[List[Int]] = [[4], [4, 3], [4, 300], [4, 3, 5], [4, 1, 2]]
+    for shape in shapes:
+        var sh = shape.copy()
+        var t = _seq(sh)
+        var want = _rows(t, ids)
+        for dtype in [DT.int32, DT.int64, DT.uint8, DT.uint64]:
+            var index = Tensor(ids).cast(dtype)
+            var got = t.take_rows(index)
+            sh[0] = 6
+            assert_shape(got, sh)
+            assert_close(got, want)
+            var grid = t.take_rows(index.reshape(2, 1, 3))
+            assert_equal(grid.ndim(), 2 + len(sh))
+            assert_equal(grid.shape()[2], 3)
+            assert_close(grid, want)
+        assert_close(t.take_rows(ids), want)
+        assert_close(t[Tensor(ids)], want)
+    # One index without dimensions takes one row; no indices, no rows.
+    var t = _seq([4, 3])
+    var one = Tensor(2.0).cast(DT.int32)
+    assert_shape(t.take_rows(one), [3])
+    assert_close(t.take_rows(one), _rows(t, [2]))
+    assert_close(t[one], _rows(t, [2]))
+    var none = Tensor.zeros(2, 0).cast(DT.int32)
+    assert_shape(t.take_rows(none), [2, 0, 3])
+    assert_equal(len(t.take_rows(none).tolist()), 0)
+
+
+def test_take_rows_is_lazy() raises:
+    """Nothing runs until the rows are read, and then what is done to
+    them runs in the same kernel."""
+    var t = _seq([9, 40]).realize()
+    var u = _seq([9, 40]).flip(0).contiguous().realize()
+    var ids: List[Int] = [8, 2, 2]
+    var before = graph()[].stats.kernels_run
+    var x = t.take_rows(ids) * 2.0 + u.take_rows(ids)
+    assert_equal(graph()[].stats.kernels_run, before)
+    _ = x.realize()
+    assert_equal(graph()[].stats.kernels_run, before + 1)
+    var a = _rows(t, ids)
+    var b = _rows(u, ids)
+    var want = List[Float64]()
+    for i in range(len(a)):
+        want.append(2.0 * a[i] + b[i])
+    assert_close(x, want)
+
+
+def test_index_from_the_end() raises:
+    var t = _seq([5, 3])
+    for dtype in [DT.int8, DT.int32, DT.int64]:
+        var index = Tensor.from_list([-1, 0, -5, 4], [2, 2], dtype)
+        assert_shape(t[index], [2, 2, 3])
+        assert_close(t[index], _rows(t, [4, 0, 0, 4]))
+    # Counting from the end is done in a type that holds the row numbers.
+    var tall = _seq([300, 2])
+    assert_close(
+        tall[Tensor.from_list([-1, -128, 127], [3], DT.int8)],
+        _rows(tall, [299, 172, 127]),
+    )
+    # An error names the index that was given.
+    var bad: List[Float64] = [-6, 5, -7, -1000]
+    for v in bad:
+        _raises_about(
+            String(t"index {Int(v)} out of range for a dimension of size 5"),
+            t[Tensor.from_list([1, v], [2], DT.int32)],
+        )
+    # Large unsigned numbers are not negative ones.
+    _raises_about(
+        "index 4294967295 out of range",
+        t[Tensor.from_list([4294967295], [1], DT.uint32)],
+    )
+    # Only `t[index]` counts from the end.
+    _raises_about("index -1 out of range", t.take_rows([-1]))
+    # Integers still drop dimensions.
+    assert_close(t[1], _rows(t, [1]))
+    assert_close(t[1, 2], [t.tolist()[5]])
+    # The gradient goes where the rows came from.
+    var w = Tensor.zeros(3, 2).contiguous().realize().requires_grad_()
+    w[Tensor(List[Int]([-1, 2, 0]))].sum().backward()
+    assert_close(w.grad(), [1, 1, 0, 0, 2, 2])
+
+
+def test_take_rows_arguments() raises:
+    var t = _seq([3, 4])
+    var raised = 0
+    for index in [Tensor.zeros(2), Tensor.zeros(2).cast(DT.bool)]:
+        try:
+            _ = t.take_rows(index)
+        except:
+            raised += 1
+        try:
+            _ = t[index]
+        except:
+            raised += 1
+    try:
+        _ = Tensor(1.0).take_rows([0])
+    except:
+        raised += 1
+    try:
+        _ = Tensor(1.0)[Tensor(List[Int]([0]))]
+    except:
+        raised += 1
+    assert_equal(raised, 6)
+
+
+def test_embedding_matches_one_hot() raises:
+    """The values and the gradient of the product by one-hot rows, for a
+    batch of sequences."""
+    Tensor.manual_seed(3)
+    var emb = Embedding(11, 6)
+    assert_shape(emb.weight, [11, 6])
+    assert_equal(len(emb.parameters()), 1)
+    var w = emb.weight.contiguous().realize()
+    # Uniform in +-sqrt(6 / (11 + 6)).
+    var largest = w.abs().max().item()
+    assert_true(largest < 0.5941 and largest > 0.4)
+    var ids = Tensor(List[Int]([3, 0, 10, 3, 3, 7])).reshape(2, 3)
+    var c = _seq([2, 3, 6]) * 0.1
+    var p = Tensor.from_list(w.tolist(), [11, 6]).requires_grad_()
+    var product = ids.one_hot(11).float().dot(p)
+    (product * c).sum().backward()
+    _ = emb.weight.requires_grad_()
+    var got = emb(ids)
+    assert_shape(got, [2, 3, 6])
+    (got * c).sum().backward()
+    assert_close(emb.weight.grad(), p.grad().tolist(), 1e-5)
+    assert_close(got, product.tolist())
+    _raises_about("index 11 out of range", emb(Tensor(List[Int]([11]))))
+    _raises_about("index -1 out of range", emb(Tensor(List[Int]([-1]))))
+
+
+def _next_token(use_jit: Bool) raises -> List[Float64]:
+    """Trains an embedding and a layer to map each of 7 tokens to the
+    next. Returns every loss, then how much the graph, the buffers, and
+    the plans grew after step 10."""
+    Tensor.manual_seed(5)
+    var emb = Embedding(7, 8)
+    var layer = Linear(8, 7)
+    var opt = SGD(collect(emb, layer), lr=1.0)
+
+    def step(
+        xs: List[Tensor],
+    ) raises {imm emb, imm layer, mut opt} -> List[Tensor]:
+        opt.zero_grad()
+        var loss = layer(emb(xs[0])).sparse_categorical_crossentropy(xs[1])
+        loss.backward()
+        opt.step([loss])
+        return [loss]
+
+    var jit = MiniJit()
+    var out = List[Float64]()
+    var sizes = List[Int]()
+    for i in range(60):
+        var x = List[Int]()
+        var y = List[Int]()
+        for j in range(5):
+            x.append((3 * i + j * j) % 7)
+            y.append((x[j] + 1) % 7)
+        var xs: List[Tensor] = [Tensor(x), Tensor(y)]
+        var loss = jit(step, xs)[0] if use_jit else step(xs)[0]
+        out.append(loss.item())
+        if i == 10 or i == 59:
+            sizes.append(graph()[].live_nodes())
+            sizes.append(graph()[].live_buffers())
+            sizes.append(graph()[].stats.kernels_compiled)
+    for k in range(3):
+        out.append(Float64(sizes[k + 3] - sizes[k]))
+    return out^
+
+
+def test_embedding_trains() raises:
+    """It learns, step for step the same through a `MiniJit`, and neither
+    the graph nor the plans grow."""
+    var plain = _next_token(False)
+    assert_true(plain[0] > 1.5, String(plain[0]))
+    assert_true(plain[59] < 0.1, String(plain[59]))
+    for k in range(3):
+        assert_equal(plain[60 + k], 0)
+    assert_close(Tensor(_next_token(True)), plain, 1e-5)
 
 
 def main() raises:

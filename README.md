@@ -52,8 +52,8 @@ Early. What works, on CPU:
   normalization, attention; thirteen element types, `float16` and
   `bfloat16` among them.
 - **Gradients** of all of the above, including second derivatives.
-- **`minigrad.nn`**: `Linear`, `Conv2d`, `BatchNorm`, `LayerNorm`; `SGD`,
-  `Adam`, `AdamW`.
+- **`minigrad.nn`**: `Linear`, `Embedding`, `Conv2d`, `BatchNorm`,
+  `LayerNorm`; `SGD`, `Adam`, `AdamW`.
 - **`minigrad.linalg`**: `solve`, `det`, `inv`, `cholesky`, `eigh` on small
   dense matrices (eager, in float64, not differentiable), from
   [molina](https://github.com/bpr/molina), the linear algebra of

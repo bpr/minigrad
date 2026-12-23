@@ -38,11 +38,15 @@ in `docs/python.md`.
   in its own cache slot with its own mask; tinygrad's example repeats one
   prompt `batch_size` times. `Batcher` adds continuous batching, which
   tinygrad's GPT-2 example does not have.
-- **`take_rows(ids)` is an eager, host-side embedding lookup** with a
-  list of ints; tinygrad's `Embedding` is lazy and differentiable.
+- **`take_rows(rows)`**, which tinygrad does not have, is
+  `t[rows]` for indices that are not negative. `nn.Embedding` uses it, so
+  a bad token raises; tinygrad's gives a row of zeros.
+- **`t[index]` takes one integer tensor**, of any shape, for dimension 0,
+  or integers. Negative indices in the tensor count from the end, as in
+  tinygrad; one out of range raises, where tinygrad reads zero.
 - **`gather` raises on an index out of range**, as PyTorch does, when the
   result is computed; tinygrad's reads zero. Negative indices are out of
-  range too. It reads the elements directly, where tinygrad sums over a
+  range too (only `t[index]` counts them from the end). It reads the elements directly, where tinygrad sums over a
   one-hot mask. `scatter_reduce` does the same, and has only `"sum"`;
   there is no `scatter`.
 - **GPT-2 decode attends to the cache rounded up to 64 rows**, masked;

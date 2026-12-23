@@ -46,11 +46,9 @@ from minigrad.graph import OP_BUFFER, graph
 from minigrad.runtime.kernel import (
     JitStep,
     STEP_COPY,
-    STEP_GATHER,
     STEP_KERNEL,
     STEP_SCATTER,
     run_copy,
-    run_gather,
     run_scatter,
     runtime,
 )
@@ -287,9 +285,7 @@ struct MiniJit(Movable):
                 var a = g[].buffers[bufs[0]].ptr
                 var index = g[].buffers[bufs[1]].ptr
                 var dst = g[].buffers[out_buf].ptr
-                if s.kind == STEP_GATHER:
-                    run_gather(a, index, dst, s)
-                elif s.kind == STEP_SCATTER:
+                if s.kind == STEP_SCATTER:
                     run_scatter(a, index, dst, s)
                 else:
                     run_copy(a, index, dst, s)

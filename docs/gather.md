@@ -1,18 +1,18 @@
 # Design: `gather` and its gradient
 
-Status: agreed 2026-12-22. Steps 1 and 2 of the order of work are done.
+Status: agreed 2026-12-22. Steps 1 to 3 of the order of work are done.
 
 ## The problem
 
-`take_rows` looks rows up by index, but it runs at once, on the CPU only,
-and passes no gradient to the table. So:
+Before this, `take_rows` looked rows up by index, but at once, on the CPU
+only, and with no gradient to the table. So:
 
-- **An embedding is trained through a one-hot product** (the Python
+- **An embedding was trained through a one-hot product** (the Python
   package's `nn.Embedding`). For 1,024 tokens, 50,257 words, and width
   768 that builds a 206 MB matrix and does 40 billion multiply-adds, to
   copy 3 MB. The gradient costs as much again.
-- **On the GPU it raises.** The table has to be on the CPU.
-- **Nothing fuses with it**, and `x[index]` works along dimension 0 only.
+- **On the GPU it raised.** The table had to be on the CPU.
+- **Nothing fused with it**, and `x[index]` worked along dimension 0 only.
 
 ## Proposal in brief
 
@@ -139,8 +139,14 @@ depend on the thread count. The limit: columns are split in whole blocks of
 256, so the gradient of a table narrower than 512 runs on one thread.
 
 **Small rows.** Flattening short trailing dimensions through offset tables
-is left out at first for these kernels, so a table of width 4 pays about
-100 ns a row. It can follow if something needs it.
+is left out at first for these kernels, so a table of width 16 pays about
+20 ns a row, where copying the row takes one or two. It can follow if
+something needs it.
+
+**Indices that are computed** are computed for every element of a block,
+also when a whole row has the same one. So `t[index]`, which adds the
+size to negative indices, takes about twice as long as `take_rows`
+(59 µs instead of 26 for 1,024 rows of 768).
 
 ## On the GPU
 
@@ -180,7 +186,7 @@ This part can be written now but not tested without a GPU.
 | `t.gather(dim, index)` | tinygrad's and PyTorch's |
 | `t.scatter_reduce(dim, index, src, "sum")` | tinygrad's; other reductions raise |
 | `t[index]`, an integer tensor of any shape | rows of dimension 0; negative indices count from the end |
-| `t.take_rows(rows)` | kept, and lazy |
+| `t.take_rows(rows)` | kept, and lazy; indices of any shape, none negative |
 | `nn.Embedding(vocab, width)` | new in Mojo; `weight` drawn as tinygrad draws it |
 
 In Python, `Tensor.__getitem__` and `nn.Embedding` use these, and

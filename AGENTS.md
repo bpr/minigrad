@@ -102,7 +102,7 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | `minigrad/runtime/cuda.mojo` | The GPU through `libcuda`: memory and its pool, copies, compiling and launching PTX |
 | `minigrad/runtime/pool.mojo` | The persistent thread pool: `run_parallel[task](ctx, n)` |
 | `minigrad/tensor.mojo` | `Tensor`: the user API |
-| `minigrad/nn/` | Layers (`Linear`, `Conv2d`, `BatchNorm`, `LayerNorm`) and optimizers (`SGD`, `Adam`, `AdamW`) |
+| `minigrad/nn/` | Layers (`Linear`, `Embedding`, `Conv2d`, `BatchNorm`, `LayerNorm`) and optimizers (`SGD`, `Adam`, `AdamW`) |
 | `minigrad/datasets.mojo` | MNIST loader |
 | `minigrad/nn/__init__.mojo` (end) | `quantize_int8`: symmetric int8 with a scale per output |
 | `minigrad/jit.mojo` | `MiniJit`: capture a step function's kernels and eager operations, then replay them |
@@ -183,12 +183,12 @@ Design points that span several files:
   view.
 - **Reference counts**: a node's `rc` counts `UOp` handles and parent
   nodes. Gradient slots hold a raw id with a manual `incref`/`decref`.
-- **Eager operations sit outside the graph**: `take_rows` (an embedding
-  lookup, done on the host), `write_` (an in-place range write, for
-  key-value caches) and `put_rows_` (in-place scattered rows, for a
-  batch's caches). The targets of the writes must own their buffers.
-  Views of a written tensor see the writes. All three take indices as
-  tensors so `MiniJit` replays them.
+- **In-place writes sit outside the graph**: `write_` (a range, for
+  key-value caches) and `put_rows_` (scattered rows, for a batch's
+  caches) run at once. Their targets must own their buffers. Views of a
+  written tensor see the writes, and so does a lazy lookup in it that
+  has not run yet. Both take indices as tensors so `MiniJit` replays
+  them, as does the lazy `take_rows`.
 - **GPT-2 batches by slots**: caches are `(batch * max_context,
   n_embd)`, slot `s` at row `s * max_context`; `forward(..., slot=s)`
   prefills one sequence, `decode_batch` steps slots `0 .. B-1`.
@@ -212,7 +212,7 @@ Design points that span several files:
   copy of MojoDEC's `dense.mojo` (same bits); fixes go to molina, in
   `../molina`, with its tests; then move `rev`.
 - **`MiniJit` replays a tape** recorded in `runtime().tape` while
-  `recording` is set: kernels (from `schedule._run`), gathers, and copies
+  `recording` is set: kernels (from `schedule._run`) and in-place writes
   (`_record` in `tensor.mojo`), by buffer id. Captured buffers are held
   (`Graph.hold`; `write_`'s ownership check subtracts holds). `assign`
   records state during a capture (`jit_state()`), copied back after each

@@ -966,35 +966,34 @@ struct CachedKernel(Copyable):
 
 
 comptime STEP_KERNEL = 0
-comptime STEP_GATHER = 1
-comptime STEP_COPY = 2
-comptime STEP_SCATTER = 3
+comptime STEP_COPY = 1
+comptime STEP_SCATTER = 2
 
 
 struct JitStep(Copyable):
     """One thing a `MiniJit` capture does, by buffer id: run a kernel,
-    gather rows (`take_rows`), copy a range in place (`write_`), or
-    scatter rows in place (`put_rows_`)."""
+    copy a range in place (`write_`), or scatter rows in place
+    (`put_rows_`)."""
 
     var kind: Int
     var plan: Int
     """`STEP_KERNEL`: the plan, or -1 for a kernel with no elements."""
     var instrs: List[Instr]
     var ins: List[Int]
-    """Buffers read: a kernel's loads; `[table, index]` for a gather;
-    `[source, start]` for a copy; `[source, index]` for a scatter."""
+    """Buffers read: a kernel's loads; `[source, start]` for a copy;
+    `[source, index]` for a scatter."""
     var out: Int
     """The buffer written."""
     var index_dt: DT
-    """The type of the index (gather) or start (copy) buffer."""
+    """The type of the start (copy) or index (scatter) buffer."""
     var n: Int
-    """Rows gathered, or indices copied."""
+    """Indices copied, or rows scattered."""
     var row: Int
-    """Bytes per row (gather), or per index of the copied dimension
-    (copy)."""
+    """Bytes per index of the copied dimension (copy), or per row
+    (scatter)."""
     var limit: Int
-    """Rows in the table (gather), or the size of the copied dimension
-    (copy)."""
+    """The size of the copied dimension (copy), or the rows of the
+    target (scatter)."""
     var outer: Int
     """For a copy, the product of the dimensions before it."""
 
@@ -1025,21 +1024,6 @@ def read_index(p: BytePtr, dt: DT, i: Int) raises -> Int:
     if dt == DT.int64:
         return Int(p.unsafe_bitcast[Int64]()[unsafe_offset=i])
     raise Error(t"index of type {dt}: use int32 or int64")
-
-
-def run_gather(table: BytePtr, index: BytePtr, dst: BytePtr, s: JitStep) raises:
-    """Copies rows `index[0..n]` of `table` to `dst`."""
-    for i in range(s.n):
-        var r = read_index(index, s.index_dt, i)
-        if r < 0 or r >= s.limit:
-            raise Error(
-                t"take_rows(): index {r} out of range for {s.limit} rows"
-            )
-        unsafe_memcpy(
-            dest=dst.unsafe_offset(i * s.row),
-            src=table.unsafe_offset(r * s.row),
-            count=s.row,
-        )
 
 
 def run_copy(src: BytePtr, start: BytePtr, dst: BytePtr, s: JitStep) raises:

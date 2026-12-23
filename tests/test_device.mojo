@@ -175,11 +175,6 @@ def test_host_only() raises:
 
     _raises_about("data_ptr() works on the CPU only", pointer)
 
-    def gather() raises {imm}:
-        _ = y.take_rows(row)
-
-    _raises_about("take_rows() works on the CPU only", gather)
-
     def write() raises {imm}:
         y.write_(0, row, Tensor.ones(1, 4))
 
@@ -189,6 +184,31 @@ def test_host_only() raises:
         y.put_rows_(row, Tensor.ones(1, 4))
 
     _raises_about("put_rows_() works on the CPU only", put)
+
+
+def test_gathers_are_staged() raises:
+    """Lookups and their gradients run on the CPU, on copies, for a
+    tensor on the GPU."""
+    if not _has_gpu():
+        return
+    var x = _seq([4, 3]).contiguous().realize().requires_grad_()
+    var y = _seq([4, 3]).to("CUDA").contiguous().realize().requires_grad_()
+    var rows: List[Int] = [2, 0, 2]
+    var a = x.take_rows(rows) * 2.0
+    var b = y.take_rows(rows) * 2.0
+    a.square().sum().backward()
+    b.square().sum().backward()
+    assert_true(b.device() == Device.CUDA)
+    assert_true(y.grad().device() == Device.CUDA)
+    assert_equal(y.grad().tolist(), x.grad().tolist())
+    assert_equal(b.tolist(), a.tolist())
+    # The indices have to be there too.
+    var there = Tensor(rows)
+
+    def mix() raises {imm}:
+        _ = y.take_rows(there)
+
+    _raises_about("different devices", mix)
 
 
 def test_helpers_follow() raises:

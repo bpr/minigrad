@@ -766,8 +766,8 @@ class Tensor(metaclass=_TensorMeta):
 
     def __getitem__(self, index) -> Tensor:
         """Indexing by integers, slices (any step), None and `...`; or by
-        one integer tensor, which gathers rows of dimension 0 (eagerly,
-        and without a gradient to this tensor)."""
+        one integer tensor, which gathers rows of dimension 0 (its
+        indices cannot be negative)."""
         if isinstance(index, Tensor):
             if not index.dtype.is_int:
                 raise TypeError("a tensor index must have an integer type")
