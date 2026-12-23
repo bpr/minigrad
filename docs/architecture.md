@@ -359,6 +359,14 @@ order as on one thread, so results do not depend on the thread count,
 and the reordering does not change them either. Only a kernel that
 reduces every outer dimension and its vector one stays on one thread.
 
+A sum of floats with more than `COMPENSATED_TERMS` (256) terms per output
+is compensated: each block's contribution is added by Kahan's method, with
+what rounding added kept beside the output (`add_compensated_block`).
+Terms that are equal, such as an image's background, round the same way
+every time, and without this the mean of 2.6 million of them was off by up
+to 3%. It cost 2% of the time of a training step of a convolutional
+network. The GPU's kernels do not do it.
+
 This is an interpreter with a block as its unit of work, in the manner
 of numexpr, rather than a code generator. It has no compile step (the
 first step of a training loop costs what the hundredth does, plus plan

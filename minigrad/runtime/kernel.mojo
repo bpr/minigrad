@@ -48,6 +48,7 @@ from minigrad.runtime.blockops import (
     MASKED,
     PAD_BYTES,
     accumulate_block,
+    add_compensated_block,
     binary_block,
     cast_block,
     compare_block,
@@ -1290,6 +1291,15 @@ def run_plan(
     if chunks > 1:
         rt[].kernels_split += 1
     rt[].reserve(chunks * plan.nslots)
+    var carries = List[UInt8]()
+    if (
+        rop == REDUCE_SUM
+        and plan.dtype.is_float()
+        and plan.scatter_size < 0
+        and positions * length > COMPENSATED_TERMS * plan.out_size
+    ):
+        carries.resize(plan.out_size * plan.dtype.itemsize(), 0)
+    var carry = Int(carries.unsafe_ptr()) if len(carries) > 0 else 0
     # Tasks cannot raise: each notes the first bad index it meets.
     var bad = List[_BadIndex](length=chunks, fill=_BadIndex(0, -1))
     if chunks == 1:
@@ -1306,6 +1316,7 @@ def run_plan(
             ),
             rt[].scratch,
             rt[].zeros,
+            carry,
             0,
             positions,
             0,
@@ -1314,6 +1325,7 @@ def run_plan(
                 unsafe_from_address=Int(bad.unsafe_ptr())
             ),
         )
+        _ = carries^
         _check_indices(bad)
         return
     var blocks = List[_Blocks]()
@@ -1325,6 +1337,7 @@ def run_plan(
             Int(instrs.unsafe_ptr()),
             Int(rt[].scratch),
             Int(rt[].zeros),
+            carry,
             by_outer,
             chunks,
             kept,
@@ -1334,8 +1347,10 @@ def run_plan(
         )
     )
     run_parallel[_blocks_task](Int(blocks.unsafe_ptr()), chunks)
-    # The tasks read `blocks` through an address: keep it alive.
+    # The tasks read `blocks` and `carries` through addresses: keep them
+    # alive.
     _ = blocks^
+    _ = carries^
     _check_indices(bad)
 
 
@@ -1362,6 +1377,11 @@ comptime BLOCK_PARALLEL_WORK = 1 << 15
 """Loop elements (outer positions times the vector length) from which a
 kernel's blocks are split over threads."""
 
+comptime COMPENSATED_TERMS = 256
+"""Terms per output above which a sum of floats is compensated. Terms that
+are equal, such as the background of an image, round the same way every
+time, and the error grows with their number: to 3% for 2.6 million."""
+
 comptime CHUNKS_PER_THREAD = 4
 """Chunks of a kernel per thread, claimed as threads come free, so a
 thread the system preempts holds up only a small share."""
@@ -1378,6 +1398,9 @@ struct _Blocks(Copyable):
     var instrs: Int
     var scratch: Int
     var zeros: Int
+    var carry: Int
+    """What rounding added to each output (see `add_compensated_block`),
+    or 0 if the kernel is not a long sum."""
     var by_outer: Bool
     """Chunks of outer positions, or else of the vector dimension."""
     var chunks: Int
@@ -1420,6 +1443,7 @@ def _blocks_task(ctx: Int, i: Int):
             unsafe_from_address=job[].scratch + i * plan[].nslots * SLOT_BYTES
         ),
         BytePtr(unsafe_from_address=job[].zeros),
+        job[].carry,
         p_lo,
         p_hi,
         j_lo,
@@ -1437,6 +1461,7 @@ def _run_blocks(
     instrs: Pointer[Instr, MutUntrackedOrigin],
     scratch: BytePtr,
     zeros: BytePtr,
+    carry: Int,
     p_lo: Int,
     p_hi: Int,
     j_lo: Int,
@@ -1445,7 +1470,7 @@ def _run_blocks(
 ):
     """Runs outer positions `p_lo .. p_hi` (in odometer order) of a
     block plan, over elements `j_lo .. j_hi` of the vector dimension.
-    Sets `bad` if an index is out of range."""
+    `carry` is as in `_Blocks`. Sets `bad` if an index is out of range."""
     if p_lo >= p_hi or j_lo >= j_hi:
         return
     ref plan = pp[]
@@ -1474,6 +1499,9 @@ def _run_blocks(
     for d in range(nouter):
         out_off += idx[d] * plan.out_strides[d]
     var regs = List[BytePtr](length=ni, fill=zeros)
+    # The sums of the runs within a block, before a compensated addition.
+    var runs = List[UInt64](length=BLOCK if carry != 0 else 0, fill=0)
+    var runs_ptr = BytePtr(unsafe_from_address=Int(runs.unsafe_ptr()))
 
     # Constants fill their block once.
     for i in range(ni):
@@ -1704,6 +1732,29 @@ def _run_blocks(
                 var o = out_ptr.unsafe_offset((out_off + j0) * osz)
                 if result != o:
                     copy_block(plan.dtype, result, o, n)
+            elif carry != 0:
+                var o = out_off + j0
+                var terms = result
+                var count = n
+                if group > 1 or plan.vec_reduced:
+                    var run = min(group, n) if group > 1 else n
+                    o = out_off + (j0 // group if group > 1 else 0)
+                    count = n // run
+                    fill_identity(plan.dtype, rop, runs_ptr, count)
+                    if count > 1:
+                        segment_reduce_block(
+                            plan.dtype, rop, result, run, runs_ptr, count
+                        )
+                    else:
+                        reduce_into_block(plan.dtype, rop, result, runs_ptr, n)
+                    terms = runs_ptr
+                add_compensated_block(
+                    plan.dtype,
+                    terms,
+                    out_ptr.unsafe_offset(o * osz),
+                    BytePtr(unsafe_from_address=carry + o * osz),
+                    count,
+                )
             elif group > 1:
                 var o = out_ptr.unsafe_offset((out_off + j0 // group) * osz)
                 if group <= BLOCK:
@@ -1750,3 +1801,5 @@ def _run_blocks(
             d -= 1
         if d < 0:
             break
+    # Read through an address: keep it alive.
+    _ = runs^

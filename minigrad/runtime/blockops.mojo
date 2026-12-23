@@ -676,6 +676,54 @@ def accumulate_block(dt: DT, rop: Int, a: BytePtr, o: BytePtr, n: Int):
             return
 
 
+def _add_compensated[dt: DType](a: BytePtr, o: BytePtr, carry: BytePtr, n: Int):
+    comptime W = simd_width_of[dt]()
+    var pa = a.unsafe_bitcast[Scalar[dt]]()
+    var po = o.unsafe_bitcast[Scalar[dt]]()
+    var pc = carry.unsafe_bitcast[Scalar[dt]]()
+    var i = 0
+    while i + W <= n:
+        var sum = po.unsafe_load[width=W, alignment=1](i)
+        var term = pa.unsafe_load[width=W, alignment=1](i) - pc.unsafe_load[
+            width=W, alignment=1
+        ](i)
+        var next = sum + term
+        var lost = (next - sum) - term
+        # It is NaN once the sum is infinite, which the sum should stay.
+        pc.unsafe_store(i, lost.eq(lost).select(lost, SIMD[dt, W](0)))
+        po.unsafe_store(i, next)
+        i += W
+    while i < n:
+        var term = pa[unsafe_offset=i] - pc[unsafe_offset=i]
+        var next = po[unsafe_offset=i] + term
+        var lost = (next - po[unsafe_offset=i]) - term
+        pc[unsafe_offset=i] = lost if lost == lost else Scalar[dt](0)
+        po[unsafe_offset=i] = next
+        i += 1
+
+
+def add_compensated_block(
+    dt: DT, a: BytePtr, o: BytePtr, carry: BytePtr, n: Int
+):
+    """Adds a block to the output, `o[i] += a[i]` for exactly `n` elements
+    of the float type `dt`, by Kahan's method: `carry[i]`, at first 0,
+    keeps what rounding added to `o[i]`, and the next term makes up for
+    it.
+
+    Args:
+        dt: The element type, a float.
+        a: The terms.
+        o: The sums so far.
+        carry: What rounding has added to each sum.
+        n: The number of elements.
+    """
+    comptime for c in range(DT.COUNT):
+        comptime if mojo_dtype(c).is_floating_point():
+            if dt.code == c:
+                _add_compensated[mojo_dtype(c)](a, o, carry, n)
+                return
+
+
 def _reduce_into[dt: DType](rop: Int, a: BytePtr, o: BytePtr, n: Int):
     comptime W = simd_width_of[dt]()
     var pa = a.unsafe_bitcast[Scalar[dt]]()

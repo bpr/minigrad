@@ -210,6 +210,42 @@ def check_matmul(n: Int, k: Int, m: Int) raises:
     assert_close(a @ bt, _matmul_ref(a.tolist(), bt.tolist(), n, k, m), 1e-2)
 
 
+def test_long_sums_of_equal_terms() raises:
+    """Equal terms round the same way each time, so plain sums drift: the
+    third shape's was off by 0.2%. Each shape is reduced by other code, on
+    one thread and on several."""
+    var each = (Tensor.arange(20) * 0.0317 + 0.0213).float().realize()
+    var want = each.tolist()
+    for n in [600, 163840]:
+        var rows = each.reshape(1, 20).expand([n, 20]).contiguous()
+        var columns = each.reshape(20, 1).expand([20, n]).contiguous()
+        var groups = each.reshape(1, 20, 1).expand([n // 8, 20, 8])
+        var wide = each.reshape(1, 20, 1).expand([n // 300, 20, 300])
+        assert_close(rows.realize().mean(0), want, 1e-8)
+        assert_close(columns.realize().mean(1), want, 1e-8)
+        assert_close(groups.contiguous().realize().mean(0, 2), want, 1e-8)
+        assert_close(wide.contiguous().realize().mean(0, 2), want, 1e-8)
+        # Vectors that are not whole.
+        assert_close(
+            rows.slice(1, 0, 3).contiguous().realize().mean(0),
+            [want[0], want[1], want[2]],
+            1e-8,
+        )
+
+
+def test_long_sums_that_overflow() raises:
+    """An infinite sum stays infinite, and does not become NaN."""
+    var x = Tensor.ones(1000, 3).contiguous().realize()
+    var inf = 1.0 / Tensor.zeros(1, 3).contiguous().realize()
+    var y = Tensor.cat([x, inf, x], 0).realize()
+    for v in y.sum(0).tolist():
+        assert_equal(v, inf.max().item())
+    assert_equal(y.sum().item(), inf.max().item())
+    assert_equal((y * -1.0).sum().item(), -inf.max().item())
+    for v in Tensor.cat([y, inf * -1.0, x], 0).realize().sum(0).tolist():
+        assert_true(v != v)
+
+
 def test_matmul_sizes() raises:
     var before = graph()[].stats.gemm_kernels
     check_matmul(1, 5, 1)

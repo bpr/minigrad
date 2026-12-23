@@ -72,6 +72,9 @@ in `docs/python.md`.
   window is dropped (tinygrad's default `ceil_mode=False`).
 - **`conv2d`** takes one stride, dilation, and padding for all spatial
   dimensions.
+- **Long sums of floats are compensated** on the CPU (Kahan's method, above
+  256 terms per output), so their error does not grow with their length;
+  tinygrad adds in order. Matrix products and the GPU's sums are not.
 - **Integer division and modulo** truncate toward zero, as in C and
   tinygrad; `x / 0` and `x % 0` are 0 for integers rather than
   undefined.
