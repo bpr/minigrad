@@ -75,7 +75,8 @@ that structure. `minigrad/jit.mojo` lists what a step may do.
   - the movement ops, including `pad` with a value and in PyTorch's
     flat order;
   - indexing by integers, slices with any step, `None`, and `...`, and
-    by one integer tensor;
+    by integer tensors and lists, in any dimensions; `gather`, and
+    `scatter_reduce` with `"sum"`;
   - `cat`/`stack`/`split`/`chunk`, `matmul`, `linear`, `conv2d`,
     pooling, `batchnorm`, `layernorm`, attention,
     `sparse_categorical_crossentropy`, `dropout`, `one_hot`;
@@ -102,10 +103,12 @@ are these.
   as they are called. Inside a `TinyJit` step they are fixed at the
   capture, so draw them outside and pass them in. tinygrad's are graph
   operations that a replay draws again.
-- **Indexing by a tensor** supports one integer tensor gathering along
-  dimension 0 (minigrad's `take_rows`): lazily, with a gradient to the
-  indexed tensor. A negative index raises. `nn.Embedding` still uses a
-  one-hot product, which costs far more for a large table.
+- **An index out of range raises**: one in a list at once, one in a
+  tensor when the result is computed. tinygrad reads zero for those in
+  tensors. `nn.Embedding` and `gather` refuse negative indices too;
+  `t[index]` counts them from the end.
+- **Two tensor indices with a dimension between them** (`t[i, :, j]`)
+  copy `t` into another order first.
 - **`numpy()` arrays are read-only views.** A `TinyJit` output's array
   sees the next replay's values, as the output tensor does.
 - **No `__setitem__`**: tensors are immutable here; use `assign`.
@@ -115,8 +118,8 @@ are these.
   for every spatial dimension (a pair of equal values is accepted).
 - **Missing**: tinygrad's `function` decorator, `Context` and
   `getenv` helpers, `GlobalCounters`, `torch_load`, `LSTMCell`,
-  `GroupNorm`, `ConvTranspose2d`, `cumsum`, `multinomial`, gather and
-  scatter beyond dimension 0.
+  `GroupNorm`, `ConvTranspose2d`, `cumsum`, `multinomial`, `scatter`,
+  and the other reductions of `scatter_reduce`.
 
 ## Cost
 

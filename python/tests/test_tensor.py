@@ -192,6 +192,71 @@ class TestMovement(unittest.TestCase):
         idx = np.array([3, 0, 9, 3], dtype=np.int32)
         close(self, Tensor(a)[Tensor(idx)], a[idx])
         close(self, Tensor(a)[Tensor(idx.reshape(2, 2))], a[idx.reshape(2, 2)])
+        close(self, Tensor(a)[Tensor(-idx)], a[-idx])
+        close(self, Tensor(a)[Tensor(4)], a[4])
+
+    def test_tensor_index_anywhere(self):
+        """Tensors and lists among other indices, as NumPy has it."""
+        a = seq(4, 5, 6, 3)
+        i = np.array([[3, -1], [0, 2]], np.int32)
+        j = np.array([1, -4], np.int32)
+        everything = slice(None)
+        for index in [
+            (everything, i), (..., j % 3), (slice(1, 3), i, 2 * j[:1]),
+            (everything, everything, i), (0, i), (i, slice(None, None, 2)),
+            (None, j), (j, None), (everything, i, None), (everything, None, j),
+            (i, j), (i, j, i), (everything, i, j), (slice(3, 0, -1), i, j),
+            (i, everything, j), (everything, j, everything, i % 3),
+            (j, everything, j, everything), (i, i, i, i % 3), (i, j, ...),
+            (j[:, None], j), (everything, j[:0]), (i, j[0]),
+            ([0, 2],), ([0, -1], [1, 2]), (everything, [[0, 1], [2, -2]]),
+            (i, [1, -1]), ([],),
+        ]:
+            mine = tuple(Tensor(k) if isinstance(k, (np.ndarray, np.generic)) else k for k in index)
+            with self.subTest(index=index):
+                close(self, Tensor(a)[mine], a[index])
+        close(self, Tensor(a)[[2, 0]], a[[2, 0]])
+        # A number drops its dimension first, as in tinygrad and PyTorch.
+        close(self, Tensor(a)[:, Tensor(i), :, 1], a[..., 1][:, i])
+        close(self, Tensor(a)[0, :, Tensor(j)], a[0][:, j])
+        # A list of lists is one index for each dimension, as in tinygrad.
+        close(self, Tensor(a)[[[2, 0], [1, 1]]], a[[2, 0], [1, 1]])
+
+    def test_tensor_index_errors(self):
+        x = Tensor(seq(4, 5))
+        for index in [[4], [0, -5], ([0], [5]), ([1.5],), (Tensor([1.0]),), (Tensor([True]),),
+                      ([True, False],), (..., 0, ...), (0, 0, Tensor([0]))]:
+            with self.subTest(index=index), self.assertRaises(IndexError):
+                x[index]
+        # One in a tensor is noticed when the result is computed, and named;
+        # (0, 5) would be inside the tensor if only the total were checked.
+        for index, text in [(Tensor([4]), "index 4 .* size 4"),
+                            (Tensor([-5]), "index -5 .* size 4"),
+                            ((slice(None), Tensor([5])), "index 5 .* size 5"),
+                            ((Tensor([0]), Tensor([5])), "index 5 .* size 5"),
+                            ((Tensor([1]), Tensor([-6])), "index -6 .* size 5")]:
+            with self.subTest(text=text), self.assertRaisesRegex(Exception, text):
+                x[index].realize()
+        with self.assertRaises(Exception):
+            x[Tensor([0, 1]), Tensor([0, 1, 2])]
+
+    def test_gather_scatter(self):
+        a = seq(4, 5)
+        i = np.array([[3, 0, 1], [2, 2, 3]], np.int32)
+        close(self, Tensor(a).gather(0, Tensor(i)), np.take_along_axis(a[:, :3], i, 0))
+        close(self, Tensor(a).gather(-1, Tensor(i)), np.take_along_axis(a[:2], i, 1))
+        src = seq(2, 3) + 1
+        want = a.copy()
+        np.add.at(want, (i, np.arange(3)[None]), src)
+        close(self, Tensor(a).scatter_reduce(0, Tensor(i), Tensor(src), "sum"), want)
+        hit = np.zeros(a.shape, bool)
+        hit[i, np.arange(3)[None]] = True
+        want = np.where(hit, want - a, a)
+        close(self, Tensor(a).scatter_reduce(0, Tensor(i), Tensor(src), "sum", include_self=False), want)
+        with self.assertRaises(Exception):
+            Tensor(a).scatter_reduce(0, Tensor(i), Tensor(src), "prod")
+        with self.assertRaises(Exception):
+            Tensor(a).gather(0, Tensor([[-1] * 5])).realize()
 
 
 class TestLayers(unittest.TestCase):
@@ -227,6 +292,12 @@ class TestLayers(unittest.TestCase):
         close(self, ln(Tensor(a)), want, 1e-4)
         emb = nn.Embedding(5, 2)
         close(self, emb(Tensor([4, 0])), emb.weight.numpy()[[4, 0]])
+        close(self, emb(Tensor([[4, 0, 4]])), emb.weight.numpy()[[[4, 0, 4]]])
+        for bad in (5, -1):
+            with self.assertRaisesRegex(Exception, f"index {bad} out of range"):
+                emb(Tensor([bad])).realize()
+        with self.assertRaises(TypeError):
+            emb(Tensor([1.0]))
         bn = nn.BatchNorm(3)
         x = seq(4, 3, 2, 2) + 1
         with Tensor.train():
@@ -277,6 +348,25 @@ class TestGradients(unittest.TestCase):
         close(self, gx, 2 * a)
         x.grad = None
         self.assertIsNone(x.grad)
+
+    def test_index_gradients(self):
+        a = seq(4, 5)
+        i, j = np.array([3, 0, 3], np.int32), np.array([1, -1, 1], np.int32)
+        c = np.array([1.0, 2.0, 4.0], np.float32)
+        x = Tensor(a, requires_grad=True)
+        (x[Tensor(i), Tensor(j)] * Tensor(c)).sum().backward()
+        want = np.zeros_like(a)
+        np.add.at(want, (i, j), c)
+        close(self, x.grad, want)
+        # An embedding's gradient is that of the product by one-hot rows.
+        emb = nn.Embedding(6, 3)
+        w = Tensor(emb.weight.numpy().copy(), requires_grad=True)
+        ids = Tensor([[1, 5, 1], [0, 1, 2]])
+        c = Tensor(seq(2, 3, 3))
+        (ids.one_hot(6).float() @ w * c).sum().backward()
+        emb.weight.requires_grad_()
+        (emb(ids) * c).sum().backward()
+        close(self, emb.weight.grad, w.grad)
 
     def test_cross_entropy(self):
         logits = seq(4, 5)
@@ -348,6 +438,37 @@ class TestTraining(unittest.TestCase):
             for a, b in zip(pj, pe):
                 np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
             self.assertLess(eager[-1], eager[0])
+
+    def test_jit_indices(self):
+        """A replay reads the new indices, and trains an embedding as the
+        plain steps do."""
+        a = seq(6, 5)
+        table = Tensor(a).realize()
+        pick = TinyJit(lambda i, j: (table[:, j] * 2, table[i, j]))
+        for k in range(5):
+            i = np.array([k, -k - 1, 0], np.int32)
+            j = np.array([k, 1, -1 - k], np.int32)
+            columns, points = pick(Tensor(i).realize(), Tensor(j).realize())
+            close(self, columns, a[:, j] * 2)
+            close(self, points, a[i, j])
+
+        def train(use_jit):
+            Tensor.manual_seed(2)
+            model = [nn.Embedding(7, 8), nn.Linear(8, 7)]
+            opt = nn.optim.Adam(get_parameters(model), lr=0.05)
+
+            def step(x, y):
+                opt.zero_grad()
+                loss = x.sequential(model).sparse_categorical_crossentropy(y).backward()
+                return loss.realize(*opt.schedule_step())
+
+            f = TinyJit(step) if use_jit else step
+            ids = [np.arange(3 * k, 3 * k + 5) % 7 for k in range(40)]
+            return [f(Tensor(x.astype(np.int32)), Tensor(((x + 1) % 7).astype(np.int32))).item() for x in ids]
+
+        plain = train(False)
+        np.testing.assert_allclose(train(True), plain, rtol=1e-4)
+        self.assertLess(plain[-1], 0.2)
 
     def test_jit_structure_and_errors(self):
         @TinyJit

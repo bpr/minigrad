@@ -581,11 +581,46 @@ def same(a: PythonObject, b: PythonObject) raises -> PythonObject:
     return PythonObject(_t(a).cell is _t(b).cell)
 
 
+# ---- indexing by tensors
+
+
+def rows(h: PythonObject, index: PythonObject) raises -> PythonObject:
+    """`t[index]`: rows of dimension 0; negative indices count from the
+    end."""
+    return _wrap(_t(h)[_t(index)])
+
+
+def take_rows(h: PythonObject, index: PythonObject) raises -> PythonObject:
+    """Rows of dimension 0; a negative index is an error."""
+    return _wrap(_t(h).take_rows(_t(index)))
+
+
+def gather(
+    h: PythonObject, dim: PythonObject, index: PythonObject
+) raises -> PythonObject:
+    return _wrap(_t(h).gather(Int(py=dim), _t(index)))
+
+
+def scatter_reduce(
+    h: PythonObject,
+    dim: PythonObject,
+    index: PythonObject,
+    src: PythonObject,
+    reduce: PythonObject,
+    include_self: PythonObject,
+) raises -> PythonObject:
+    return _wrap(
+        _t(h).scatter_reduce(
+            Int(py=dim),
+            _t(index),
+            _t(src),
+            String(py=reduce),
+            Bool(py=include_self),
+        )
+    )
+
+
 # ---- eager operations
-
-
-def take_rows(h: PythonObject, rows: PythonObject) raises -> PythonObject:
-    return _wrap(_t(h).take_rows(_t(rows)))
 
 
 def write_(
@@ -667,7 +702,10 @@ def PyInit__ext() abi("C") -> PythonObject:
         m.def_function[gradient]("gradient")
         m.def_function[assign]("assign")
         m.def_function[same]("same")
+        m.def_function[rows]("rows")
         m.def_function[take_rows]("take_rows")
+        m.def_function[gather]("gather")
+        m.def_function[scatter_reduce]("scatter_reduce")
         m.def_function[write_]("write_")
         m.def_function[put_rows_]("put_rows_")
         m.def_function[jit_new]("jit_new")

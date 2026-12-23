@@ -110,8 +110,8 @@ class RMSNorm:
 
 
 class Embedding:
-    """A lookup table of `vocab_size` rows, as a one-hot product (so its
-    gradient reaches the table)."""
+    """A lookup table of `vocab_size` rows. A negative index, or one past
+    the end, raises when the result is computed."""
 
     def __init__(self, vocab_size: int, embed_size: int):
         self.vocab_sz = vocab_size
@@ -120,7 +120,7 @@ class Embedding:
     def __call__(self, idx: Tensor) -> Tensor:
         if not dtypes.is_int(idx.dtype):
             raise TypeError(f"Expected integer dtype for index in embedding, got {idx.dtype}")
-        return idx.one_hot(self.vocab_sz).float() @ self.weight
+        return self.weight.take_rows(idx)
 
 
 __all__ = ["Linear", "Conv2d", "BatchNorm", "BatchNorm2d", "BatchNorm3d",

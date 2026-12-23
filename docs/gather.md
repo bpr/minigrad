@@ -1,6 +1,6 @@
 # Design: `gather` and its gradient
 
-Status: agreed 2026-12-22. Steps 1 to 3 of the order of work are done.
+Status: agreed 2026-12-22. Steps 1 to 4 of the order of work are done.
 
 ## The problem
 
@@ -189,8 +189,12 @@ This part can be written now but not tested without a GPU.
 | `t.take_rows(rows)` | kept, and lazy; indices of any shape, none negative |
 | `nn.Embedding(vocab, width)` | new in Mojo; `weight` drawn as tinygrad draws it |
 
-In Python, `Tensor.__getitem__` and `nn.Embedding` use these, and
-`docs/python.md` loses its note on tensor indices.
+In Python, `Tensor.__getitem__` and `nn.Embedding` use these. There,
+several tensors can index at once: they become one index into their
+dimensions taken together. Each is first looked up in `arange` of its
+dimension's size, in the same kernel, which counts it from the end and
+checks it against its own dimension. Without that, `t[0, 5]` on a tensor
+4 by 5 would read `t[1, 0]`.
 
 `put_rows_` and `write_` stay as they are: they change memory in place,
 which the graph never does. `sparse_categorical_crossentropy` keeps its

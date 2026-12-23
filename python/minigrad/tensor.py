@@ -50,6 +50,24 @@ def _flatten(data, shape: list, depth: int, out: list):
         out.append(data.item() if isinstance(data, Tensor) else data)
 
 
+def _in_range(i: int, size: int) -> int:
+    """An index into a dimension of `size`, counted from its start."""
+    if not -size <= i < size:
+        raise IndexError(f"index {i} is out of bounds for size {size}")
+    return i + size if i < 0 else i
+
+
+def _index_from_list(data, size: int) -> Tensor:
+    """A tensor of the indices in a nested sequence."""
+    shape: list = []
+    values: list = []
+    _flatten(data, shape, 0, values)
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+        raise IndexError("a list index must hold integers")
+    values = [_in_range(v, size) for v in values]
+    return Tensor._new(_from_values(values, tuple(shape), dtypes.default_int))
+
+
 def _infer_dtype(values: list) -> DType:
     if all(isinstance(v, bool) for v in values):
         return dtypes.bool
@@ -765,45 +783,96 @@ class Tensor(metaclass=_TensorMeta):
         return out
 
     def __getitem__(self, index) -> Tensor:
-        """Indexing by integers, slices (any step), None and `...`; or by
-        one integer tensor, which gathers rows of dimension 0 (its
-        indices cannot be negative)."""
-        if isinstance(index, Tensor):
-            if not index.dtype.is_int:
-                raise TypeError("a tensor index must have an integer type")
-            rows = Tensor._new(_ext.take_rows(self._h, index.flatten()._h))
-            return rows.reshape(index.shape + self.shape[1:])
+        """Indexing by integers, slices (any step), None and `...`, and by
+        integer tensors or lists of any shape, in any dimension.
+
+        Several tensors or lists are broadcast together. Their dimensions
+        replace the ones they index, or come first if those are not
+        adjacent. An index out of range raises: a number at once, one in a
+        tensor when the result is computed."""
+        if isinstance(index, list) and not all(isinstance(i, int) for i in index):
+            index = tuple(index)
         if not isinstance(index, tuple):
             index = (index,)
-        if any(isinstance(i, Tensor) for i in index):
-            raise NotImplementedError("a tensor index with other indices")
         n_real = sum(1 for i in index if i is not None and i is not Ellipsis)
         if n_real > self.ndim:
             raise IndexError(f"too many indices for a {self.ndim}-d tensor")
-        if Ellipsis in index:
-            k = index.index(Ellipsis)
-            index = index[:k] + (slice(None),) * (self.ndim - n_real) + index[k + 1 :]
-        else:
-            index = index + (slice(None),) * (self.ndim - n_real)
-        x, d, final = self, 0, []
+        dots = [k for k, i in enumerate(index) if i is Ellipsis]
+        if len(dots) > 1:
+            raise IndexError("an index can have only one ellipsis")
+        k = dots[0] if dots else len(index)
+        index = index[:k] + (slice(None),) * (self.ndim - n_real) + index[k + 1 :]
+        x, d, final, picks = self, 0, [], []
         for i in index:
             if i is None:
                 final.append(1)
                 continue
             size = x.shape[d]
             if isinstance(i, int):
-                j = i + size if i < 0 else i
-                if not 0 <= j < size:
-                    raise IndexError(f"index {i} is out of bounds for size {size}")
+                j = _in_range(i, size)
                 x = x.shrink([(j, j + 1) if e == d else None for e in range(x.ndim)])
             elif isinstance(i, slice):
                 start, stop, step = i.indices(size)
                 x = x._slice(d, start, stop, step)
                 final.append(x.shape[d])
+            elif isinstance(i, (Tensor, list, tuple)):
+                if not isinstance(i, Tensor):
+                    i = _index_from_list(i, size)
+                elif not i.dtype.is_int:
+                    raise IndexError(f"a tensor index must hold integers, not {i.dtype}")
+                picks.append((len(final), i))
+                final.append(size)
             else:
                 raise TypeError(f"cannot index with {type(i).__name__}")
             d += 1
-        return x.reshape(tuple(final))
+        x = x.reshape(tuple(final))
+        return x._pick(picks) if picks else x
+
+    def _pick(self, picks: list) -> Tensor:
+        """Indexes dimensions by tensors; `picks` holds pairs of a
+        dimension and its integer tensor."""
+        dims = [d for d, _ in picks]
+        others = [d for d in range(self.ndim) if d not in dims]
+        x = self.permute(dims + others)
+        if len(picks) == 1:
+            index = picks[0][1]
+            x = Tensor._new(_ext.rows(x._h, index._h))
+        else:
+            # One index into the picked dimensions as if they were one.
+            # Each index is looked up in the numbers it can stand for:
+            # that counts from the end, and checks it against its own
+            # dimension.
+            sizes = x.shape[: len(dims)]
+            count = math.prod(sizes)
+            index, stride = None, count
+            for (_, i), size in zip(picks, sizes):
+                stride //= max(size, 1)
+                at = Tensor._new(_ext.rows(Tensor.arange(size)._h, i._h))
+                if count > 2**31:
+                    at = at.cast(dtypes.int64)
+                index = at * stride if index is None else index + at * stride
+            x = x.reshape((count,) + x.shape[len(dims) :]).take_rows(index)
+        # The index's dimensions are in front.
+        if dims[-1] - dims[0] != len(dims) - 1:
+            return x
+        n, before = index.ndim, dims[0]
+        order = list(range(n, n + before)) + list(range(n)) + list(range(n + before, x.ndim))
+        return x.permute(order)
+
+    def take_rows(self, rows: Tensor) -> Tensor:
+        """`self[rows]`, where a negative index is an error (minigrad's; not
+        in tinygrad)."""
+        return Tensor._new(_ext.take_rows(self._h, rows._h))
+
+    def gather(self, dim: int, index: Tensor) -> Tensor:
+        """The elements at `index` along `dim`: `self[index[i][j]][j]` for a
+        matrix and `dim` 0. Negative indices are errors."""
+        return Tensor._new(_ext.gather(self._h, dim, index._h))
+
+    def scatter_reduce(self, dim: int, index: Tensor, src: Tensor, reduce: str, include_self: bool = True) -> Tensor:
+        """Adds elements of `src` to this tensor's at `index` along `dim`.
+        `reduce` must be `"sum"`."""
+        return Tensor._new(_ext.scatter_reduce(self._h, dim, index._h, src._h, reduce, include_self))
 
     def _slice(self, d: int, start: int, stop: int, step: int) -> Tensor:
         """`[start:stop:step]` of dimension `d`, by shrink, flip and

@@ -42,13 +42,15 @@ in `docs/python.md`.
   `t[rows]` for indices that are not negative. `nn.Embedding` uses it, so
   a bad token raises; tinygrad's gives a row of zeros.
 - **`t[index]` takes one integer tensor**, of any shape, for dimension 0,
-  or integers. Negative indices in the tensor count from the end, as in
+  or integers; Python's takes tensors in any dimensions, as tinygrad's
+  does. Negative indices in the tensor count from the end, as in
   tinygrad; one out of range raises, where tinygrad reads zero.
 - **`gather` raises on an index out of range**, as PyTorch does, when the
   result is computed; tinygrad's reads zero. Negative indices are out of
-  range too (only `t[index]` counts them from the end). It reads the elements directly, where tinygrad sums over a
-  one-hot mask. `scatter_reduce` does the same, and has only `"sum"`;
-  there is no `scatter`.
+  range too (only `t[index]` counts them from the end). It reads the
+  elements directly, where tinygrad sums over a one-hot mask.
+  `scatter_reduce` does the same, and has only `"sum"`; there is no
+  `scatter`.
 - **GPT-2 decode attends to the cache rounded up to 64 rows**, masked;
   tinygrad's example masks the whole `MAX_CONTEXT` cache and uses
   symbolic shapes. Both keep shapes fixed across steps for replay.

@@ -57,9 +57,8 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
    - `gather` as a lazy, differentiable primitive, designed in
      [gather.md](gather.md). `Tensor.gather` and `scatter_reduce` work
      and have gradients, on the CPU (the GPU stages them), and
-     `take_rows`, `t[index]`, and `nn.Embedding` are built on them. Next
-     are the Python package, whose `nn.Embedding` is still a one-hot
-     product, and kernels for the GPU.
+     `take_rows`, `t[index]`, and `nn.Embedding` are built on them, in
+     Mojo and in Python. Next are kernels for the GPU.
    - Slicing with steps and `__getitem__` with ranges; `cumsum`;
      `multinomial`.
 2. **Host work per step** is mostly gone where it matters: schedules
