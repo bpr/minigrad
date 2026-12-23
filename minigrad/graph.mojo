@@ -308,6 +308,9 @@ struct Stats(Copyable):
     `kernels_staged` included."""
     var schedule_hits: Int
     """Calls to the scheduler answered from the schedule cache."""
+    var bytes_peak: Int
+    """The most memory all buffers together held at once, on any device,
+    not counting freed memory kept for reuse."""
     var ns_group: Int
     """Nanoseconds spent sorting the graph and choosing kernel roots."""
     var ns_build: Int
@@ -326,6 +329,7 @@ struct Stats(Copyable):
         self.kernels_staged = 0
         self.device_copies = 0
         self.schedule_hits = 0
+        self.bytes_peak = 0
         self.ns_group = 0
         self.ns_build = 0
         self.ns_execute = 0
@@ -352,6 +356,8 @@ struct Graph(Movable):
     var pool: Dict[Int, List[BytePtr]]
     """Freed allocations by size, reused by `alloc_buffer`."""
     var pool_bytes: Int
+    var live_bytes: Int
+    """The memory all buffers together hold (see `Stats.bytes_peak`)."""
     var stamp: List[Int]
     """Per-node visit marks for traversals; see `next_epoch`."""
     var epoch: Int
@@ -373,6 +379,7 @@ struct Graph(Movable):
         self.free_buffers = List[Int]()
         self.pool = Dict[Int, List[BytePtr]]()
         self.pool_bytes = 0
+        self.live_bytes = 0
         self.stamp = List[Int]()
         self.epoch = 0
         self.pos = List[Int]()
@@ -547,6 +554,24 @@ struct Graph(Movable):
             self.nodes[d].arg.clear()
             self.free_nodes.append(d)
 
+    def unmark(mut self, n: Int):
+        """Drops the inputs a marker (`is_marker`) has for `gradient`, which
+        can no longer be asked to differentiate through it, so that they
+        need not outlive the kernels that read them.
+
+        Args:
+            n: The id of the marker.
+        """
+        var node = self.nodes[n].s0
+        # Only what the marker refers to dies, not `s0`, which it keeps.
+        self.nodes[node].rc += 1
+        var dead = List[Int]()
+        self._unlink(n, dead)
+        self.nodes[n].s0 = node
+        for d in dead:
+            self.nodes[d].rc += 1
+            self.decref(d)
+
     def next_epoch(mut self) -> Int:
         """Starts a traversal: returns a mark no entry of `stamp` holds."""
         self.epoch += 1
@@ -633,6 +658,8 @@ struct Graph(Movable):
         )
 
     def _new_buffer(mut self, ptr: BytePtr, size: Int, device: Device) -> Int:
+        self.live_bytes += size
+        self.stats.bytes_peak = max(self.stats.bytes_peak, self.live_bytes)
         if len(self.free_buffers) > 0:
             var id = self.free_buffers.pop()
             self.buffers[id].ptr = ptr
@@ -652,6 +679,7 @@ struct Graph(Movable):
             return
         var size = self.buffers[id].nbytes
         var ptr = self.buffers[id].ptr
+        self.live_bytes -= size
         self.buffers[id].nbytes = 0
         self.free_buffers.append(id)
         if self.buffers[id].device == Device.CUDA:

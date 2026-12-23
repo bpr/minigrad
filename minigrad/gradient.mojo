@@ -16,6 +16,7 @@ from std.math import pi
 from minigrad.dtype import DT
 from minigrad.graph import (
     graph,
+    is_marker,
     is_movement,
     OP_ADD,
     OP_CAST,
@@ -277,6 +278,10 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
     gradient `ctx` with respect to `ret`; `None` where there is none."""
     var out = List[Optional[UOp]]()
     var op = ret.op()
+    if is_marker(op) and graph()[].nodes[ret.id].s1 < 0:
+        # `realize` drops a marker's inputs before it computes what depends
+        # on it, and an error then stopped it.
+        raise Error("computing this value failed: it has no gradient")
     if op == OP_RESHAPE:
         out.append(ctx.reshape(ret.src(0).shape()))
     elif op == OP_PERMUTE:

@@ -37,6 +37,7 @@ from minigrad.graph import (
     NodeKey,
     graph,
     is_binary,
+    is_elementwise,
     is_marker,
     is_movement,
     OP_BUFFER,
@@ -62,6 +63,8 @@ from minigrad.graph import (
     OP_RESHAPE,
     OP_SCATTER_ADD,
     OP_SHRINK,
+    OP_SIN,
+    OP_SQRT,
     OP_WHERE,
     OP_WINDOW,
     REDUCE_SUM,
@@ -92,6 +95,16 @@ from minigrad.view import View, prod
 comptime _MULTI = -2
 """Owner mark: read by more than one kernel."""
 
+comptime RECOMPUTE_ELEMENTS = 1 << 12
+"""Elements from which a value that several kernels read may be computed by
+each of them rather than stored. Below it there is little memory to save."""
+
+comptime _SMALL_FACTOR = 64
+"""How many times larger a value is than those that count as small."""
+
+comptime RECOMPUTE_OPS = 4
+"""The most operations per element that are repeated to save a buffer."""
+
 
 def _breaks_zeros(op: Int) -> Bool:
     """Whether elementwise `op` can be nonzero (or trap) when its inputs
@@ -104,6 +117,21 @@ def _breaks_zeros(op: Int) -> Bool:
         or op == OP_MOD
         or op == OP_POW
         or op == OP_CMPEQ
+    )
+
+
+def _is_cheap(op: Int) -> Bool:
+    """Whether elementwise `op` takes about as long as reading its inputs
+    from memory."""
+    return is_elementwise(op) and not (
+        op == OP_EXP
+        or op == OP_LOG
+        or op == OP_SIN
+        or op == OP_SQRT
+        or op == OP_RECIP
+        or op == OP_DIV
+        or op == OP_MOD
+        or op == OP_POW
     )
 
 
@@ -129,6 +157,8 @@ struct _Scheduler(Movable):
     var chain_index: Dict[Int, Int]
     var memo: Dict[Int, Int]
     var kernels: List[Kernel]
+    var sequence: List[Int]
+    """The indices of `kernels`, in the order to run them."""
     var keep: List[UOp]
     """Buffers created for padded constants, alive until execution."""
     var fail_node: Int
@@ -145,6 +175,7 @@ struct _Scheduler(Movable):
         self.chain_index = Dict[Int, Int]()
         self.memo = Dict[Int, Int]()
         self.kernels = List[Kernel]()
+        self.sequence = List[Int]()
         self.keep = List[UOp]()
         self.fail_node = -1
         self.chain_parent.append(-1)
@@ -228,12 +259,13 @@ struct _Scheduler(Movable):
             if op == OP_BUFFER or op == OP_CONST:
                 continue
             if not self.is_root[i]:
-                # Movements and markers pass the mark on to what they are
-                # made from.
+                # Movements, markers, and what is computed again pass the
+                # mark on to what they are made from.
                 if (
                     self.owner[i] == _MULTI
                     and not is_movement(op)
                     and not is_marker(op)
+                    and not self._recompute(node)
                 ):
                     self.is_root[i] = True
             var c = i if self.is_root[i] else self.owner[i]
@@ -256,6 +288,56 @@ struct _Scheduler(Movable):
                     self.owner[p] = c
                 elif self.owner[p] != c:
                     self.owner[p] = _MULTI
+
+    def _recompute(self, root: Int) -> Bool:
+        """Whether each kernel that reads elementwise node `root` should
+        compute it, rather than one kernel store it for all.
+
+        So it is when `root` is large and a few cheap operations away from
+        buffers that are together no larger. A training step then keeps
+        those for its backward pass, and nothing else: of a batch
+        normalization its input, but not the centered input or the
+        output."""
+        var g = graph()
+        var elements = prod(g[].nodes[root].shape)
+        if elements < RECOMPUTE_ELEMENTS:
+            return False
+        var nbytes = elements * g[].nodes[root].dtype.itemsize()
+        var ops = 0
+        var read = 0
+        var seen: List[Int] = [root]
+        var at = 0
+        while at < len(seen):
+            var node = seen[at]
+            at += 1
+            var op = g[].nodes[node].op
+            if op == OP_CONST:
+                continue
+            var size = prod(g[].nodes[node].shape)
+            # A small value (one per channel, say) is stored if several
+            # kernels read it, whatever computes it.
+            if (
+                op == OP_BUFFER
+                or self.is_root[g[].pos[node]]
+                or size * _SMALL_FACTOR <= elements
+            ):
+                read += size * g[].nodes[node].dtype.itemsize()
+                if read > nbytes + nbytes // 8:
+                    return False
+                continue
+            if not _looks_through(op):
+                ops += 1
+                if ops > RECOMPUTE_OPS or not _is_cheap(op):
+                    return False
+            for j in range(1 if is_marker(op) else 3):
+                var s = g[].nodes[node].s0
+                if j == 1:
+                    s = g[].nodes[node].s1
+                elif j == 2:
+                    s = g[].nodes[node].s2
+                if s >= 0 and s not in seen:
+                    seen.append(s)
+        return True
 
     def _broadcast_dims(self, node: Int) -> List[Bool]:
         """For each dimension of `node`, whether it is broadcast: every
@@ -553,8 +635,82 @@ struct _Scheduler(Movable):
             self.kernels.append(k^)
         return True
 
+    def order_kernels(mut self, roots: List[Int]):
+        """Decides in which order to run the kernels (`sequence`): that of
+        the graph, but one that frees memory, or needs next to none, comes
+        right after the last kernel it depends on.
+
+        The graph's own order computes the gradient of every layer before
+        that of any weight, so that all the activations and all their
+        gradients are in memory at once. Moved up, the gradient of a weight
+        releases those of its layer.
+
+        Args:
+            roots: The nodes `realize` was asked for, which stay.
+        """
+        var g = graph()
+        var n = len(self.kernels)
+        # Of each kernel: the kernels whose outputs it reads, those that
+        # read its output, how many of either have not run, and the bytes
+        # of its output.
+        var sources = List[List[Int]](capacity=n)
+        var readers = List[List[Int]](capacity=n)
+        var waiting = List[Int](length=n, fill=0)
+        var unread = List[Int](length=n, fill=0)
+        var nbytes = List[Int](length=n, fill=0)
+        var read = List[Int](length=n, fill=0)
+        var kernel_of = List[Int](length=len(self.order), fill=-1)
+        for i in range(n):
+            ref k = self.kernels[i]
+            sources.append(List[Int]())
+            readers.append(List[Int]())
+            nbytes[i] = k.out_size() * k.dtype.itemsize()
+            kernel_of[g[].pos[k.root]] = i
+            for l in k.loads:
+                if g[].stamp[l.node] != g[].epoch:
+                    continue  # a padded constant's buffer
+                var s = kernel_of[g[].pos[l.node]]
+                if s >= 0 and s not in sources[i]:
+                    sources[i].append(s)
+                    readers[s].append(i)
+                    waiting[i] += 1
+                    unread[s] += 1
+                    read[i] += nbytes[s]
+        for r in roots:
+            var i = kernel_of[g[].pos[r]]
+            if i >= 0:
+                unread[i] += 1  # never freed
+        var order = List[Int](capacity=n)
+        var done = List[Bool](length=n, fill=False)
+        for first in range(n):
+            var next: List[Int] = [first]
+            while len(next) > 0:
+                var i = next.pop()
+                if done[i] or waiting[i] > 0:
+                    continue
+                if i != first:
+                    var freed = 0
+                    for s in sources[i]:
+                        if unread[s] == 1:
+                            freed += nbytes[s]
+                    if nbytes[i] > max(freed, read[i] // _SMALL_FACTOR):
+                        continue
+                done[i] = True
+                order.append(i)
+                # What this may have made ready, or the last to read
+                # something.
+                for r in readers[i]:
+                    waiting[r] -= 1
+                    next.append(r)
+                for s in sources[i]:
+                    unread[s] -= 1
+                    if unread[s] == 1:
+                        for r in readers[s]:
+                            next.append(r)
+        self.sequence = order^
+
     def execute(mut self) raises -> Optional[List[CachedKernel]]:
-        """Runs the kernels, in topological order, and turns their roots
+        """Runs the kernels, in order, and turns their roots
         into buffers.
 
         Returns:
@@ -568,7 +724,7 @@ struct _Scheduler(Movable):
         var cached = List[CachedKernel]()
         var e = g[].epoch
         var ins = List[Int]()
-        for ki in range(len(self.kernels)):
+        for ki in self.sequence:
             ref k = self.kernels[ki]
             var plan_id = -1
             if prod(k.shape) > 0:
@@ -601,10 +757,11 @@ struct _Scheduler(Movable):
                 k.instrs.copy(),
                 label^,
             )
-            ins.clear()
-            for l in k.loads:
-                ins.append(g[].nodes[l.node].arg[0])
-            _run(ck, k.root, ins)
+            if g[].nodes[k.root].op >= 0:  # else `_drop_marks` freed it
+                ins.clear()
+                for l in k.loads:
+                    ins.append(g[].nodes[l.node].arg[0])
+                _run(ck, k.root, ins)
             cached.append(ck^)
         self.keep.clear()
         if cacheable:
@@ -780,6 +937,56 @@ def _signature(order: List[Int], roots: List[Int]) -> NodeKey:
     return NodeKey(d^)
 
 
+def _drop_marks(order: List[Int], is_root: List[Bool]):
+    """Unmarks the markers in `order` that `gradient` can no longer reach.
+
+    The inputs a marker has for `gradient` would otherwise stay in memory
+    until the last kernel that reads its value. It can be reached only from
+    a handle outside the schedule, through nodes that stay as they are:
+    those that become buffers cut the way.
+
+    Args:
+        order: The nodes about to be computed, each after its inputs, as
+            the last `toposort` returned them.
+        is_root: Which of them become buffers.
+    """
+    var g = graph()
+    var n = len(order)
+    var marked = False
+    for node in order:
+        marked = marked or is_marker(g[].nodes[node].op)
+    if not marked:
+        return
+    # Of each node: the references from within the schedule, and whether a
+    # handle outside it leads there.
+    var inner = List[Int](length=n, fill=0)
+    var reached = List[Bool](length=n, fill=False)
+    var drop = List[Int]()
+    for ii in range(n):
+        var i = n - 1 - ii
+        var node = order[i]
+        if is_root[i]:
+            reached[i] = False
+        elif g[].nodes[node].rc > inner[i]:
+            reached[i] = True
+        for j in range(3):
+            var s = g[].nodes[node].s0
+            if j == 1:
+                s = g[].nodes[node].s1
+            elif j == 2:
+                s = g[].nodes[node].s2
+            if s >= 0:
+                inner[g[].pos[s]] += 1
+                if reached[i]:
+                    reached[g[].pos[s]] = True
+        if is_marker(g[].nodes[node].op) and not reached[i] and not is_root[i]:
+            drop.append(node)
+    for node in drop:
+        # Unmarking one may have freed another.
+        if g[].nodes[node].op >= 0:
+            g[].unmark(node)
+
+
 def realize(roots: List[UOp]) raises:
     """Computes the values of `roots`: afterwards each is a buffer.
 
@@ -809,8 +1016,14 @@ def realize(roots: List[UOp]) raises:
             g[].stats.ns_group += Int(t1 - t0)
             g[].stats.schedule_hits += 1
             var ins = List[Int]()
+            var is_root = List[Bool](length=len(order), fill=False)
+            for i in range(len(rt[].schedules[found])):
+                is_root[rt[].schedules[found][i].root] = True
+            _drop_marks(order, is_root)
             for i in range(len(rt[].schedules[found])):
                 ref ck = rt[].schedules[found][i]
+                if g[].nodes[order[ck.root]].op < 0:
+                    continue  # `_drop_marks` freed it
                 ins.clear()
                 for p in ck.inputs:
                     ins.append(g[].nodes[order[p]].arg[0])
@@ -829,6 +1042,8 @@ def realize(roots: List[UOp]) raises:
         g[].stats.ns_group += Int(t2 - t0)
         g[].stats.ns_build += Int(t3 - t2)
         if built:
+            s.order_kernels(ids)
+            _drop_marks(s.order, s.is_root)
             var cached = s.execute()
             g[].stats.ns_execute += Int(perf_counter_ns() - t3)
             if cached and key:

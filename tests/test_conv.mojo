@@ -1,6 +1,12 @@
 """Sliding windows, convolution, and pooling against direct loops."""
 
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import (
+    TestSuite,
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+)
 
 from minigrad.dtype import DT
 from minigrad.graph import graph
@@ -306,6 +312,108 @@ def f_batchnorm_layer(x: Tensor) raises -> Tensor:
 
 def test_grad_batchnorm_layer() raises:
     check_grad(f_batchnorm_layer, [3, 2, 2, 2], 1e-5)
+
+
+def test_batchnorm_of_many() raises:
+    """A batch repeated 1024 times has the same statistics, so the same
+    outputs, and the same gradient for each element. It is large enough
+    that its kernels compute the centered input again
+    (`RECOMPUTE_ELEMENTS`); the original is not."""
+    comptime TIMES = 1024
+    Tensor.train(True)
+    var x = _seq([3, 2, 2, 2], DT.float64).realize()
+    var many = Tensor.cat(List[Tensor](length=TIMES, fill=x), 0).realize()
+    var goal = _seq([3, 2, 2, 2], DT.float64).realize()
+    var goals = Tensor.cat(List[Tensor](length=TIMES, fill=goal), 0).realize()
+
+    def run(x: Tensor, goal: Tensor) raises -> List[Tensor]:
+        var bn = BatchNorm(2)
+        bn.weight = _seq([2], DT.float64).realize()
+        bn.bias = (_seq([2], DT.float64) * 0.5).realize()
+        bn.running_mean = bn.running_mean.cast(DT.float64)
+        bn.running_var = bn.running_var.cast(DT.float64)
+        var y = bn(x)
+        var out = (y.relu() * goal).sum().gradient([x, bn.weight, bn.bias])
+        out.append(y)
+        out.append(bn.running_mean)
+        Tensor.realize_all(out)
+        return out^
+
+    var one = run(x, goal)
+    var all = run(many, goals)
+    Tensor.train(False)
+    for i in [0, 3]:
+        assert_close(all[i].slice(0, 0, 3), one[i].tolist(), 1e-9)
+        assert_close(
+            all[i].slice(0, 3 * (TIMES - 1), 3 * TIMES), one[i].tolist(), 1e-9
+        )
+    assert_close(all[1] / Float64(TIMES), one[1].tolist(), 1e-9)
+    assert_close(all[2] / Float64(TIMES), one[2].tolist(), 1e-9)
+    assert_close(all[4], one[4].tolist(), 1e-9)
+
+
+def test_memory_of_a_training_step() raises:
+    """Each layer keeps the output of its convolution and the (padded)
+    input for its backward pass, and neither the centered nor the
+    normalized values, nor a gradient after its last use."""
+    comptime LAYERS = 8
+    var each = 4 * 16 * 32 * 32 * 4  # the bytes of one layer's values
+    Tensor.train(True)
+    var convs = List[Conv2d]()
+    var norms = List[BatchNorm]()
+    var weights = List[Tensor]()
+    for _ in range(LAYERS):
+        convs.append(Conv2d(16, 16, 3, padding=1, bias=False))
+        norms.append(BatchNorm(16))
+        weights.append(convs[len(convs) - 1].weight)
+        weights.append(norms[len(norms) - 1].weight)
+        weights.append(norms[len(norms) - 1].bias)
+    Tensor.realize_all(weights)
+    var x = Tensor.randn(4, 16, 32, 32).realize()
+    for _ in range(2):  # the second time from the schedule cache
+        graph()[].stats.bytes_peak = 0
+        var h = x
+        for i in range(LAYERS):
+            h = norms[i](convs[i](h)).relu()
+        var out = h.square().sum().gradient(weights)
+        for norm in norms:
+            out.append(norm.running_mean)
+            out.append(norm.running_var)
+        _ = h^
+        Tensor.realize_all(out)
+        var layers = Float64(graph()[].stats.bytes_peak) / Float64(each)
+        # Two for each layer, the padding, and the few being computed.
+        assert_true(layers < 2.2 * LAYERS + 5, String(layers))
+    Tensor.train(False)
+
+
+def test_gradient_of_a_realized_neighbor() raises:
+    """Realizing what depends on a convolution leaves its history to
+    whoever still has the convolution itself."""
+    var x = Tensor.randn(2, 3, 8, 8).realize()
+    var w = Tensor.randn(4, 3, 3, 3).realize()
+    var want = x.conv2d(w).sum().gradient([w])[0].tolist()
+    var y = x.conv2d(w)
+    _ = y.square().sum().realize()
+    assert_close(y.sum().gradient([w])[0], want, 1e-4)
+    # And of gelu, whose input is not a buffer.
+    var z = (x * 2.0).gelu()
+    _ = z.square().sum().realize()
+    var grad = z.sum().gradient([x])[0].tolist()
+    assert_close((x * 2.0).gelu().sum().gradient([x])[0], grad, 1e-6)
+
+
+def test_gradient_after_an_error() raises:
+    """A step that an index out of range stopped has no gradient, or a
+    right one, but does not crash."""
+    var x = Tensor.randn(1, 1, 4, 4).realize()
+    var w = Tensor.randn(1, 1, 3, 3).realize()
+    var index = Tensor.from_list([99], [1, 1], DT.int32)
+    var loss = x.conv2d(w).reshape(1, 4).gather(1, index).sum()
+    with assert_raises():
+        _ = loss.item()
+    with assert_raises():
+        _ = loss.gradient([w])[0].tolist()
 
 
 def main() raises:

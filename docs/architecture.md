@@ -134,7 +134,8 @@ operations.
 
 ### `gelu` keeps only its input
 
-An elementwise node that two kernels read gets a buffer, so every
+An elementwise node that two kernels read gets a buffer, unless it is
+cheap (see "Cheap values are computed again"), so every costly
 intermediate value a gradient rule refers to is kept from the forward
 pass to the backward pass. For `relu` that is the input; for `gelu`, built
 from a cubic, an exponential, and a reciprocal, it was several more
@@ -178,7 +179,8 @@ tinygrad, and that sum is a contraction.
 fuses the rest.
 
 Roots are: the requested nodes; every reduction; `CONTIGUOUS` nodes; an
-elementwise node that more than one kernel reads (found by propagating
+elementwise node that more than one kernel reads, unless it is cheap to
+compute again (see below; the readers are found by propagating
 "which kernel reads me" from parents to inputs; movement nodes pass the
 mark through); and both operands of a contraction, so that the kernel is
 exactly two loads and a multiply. An operand that is a cast of a buffer
@@ -220,6 +222,37 @@ division, modulo, `pow` and equality do not; when the walk meets one
 under a pad, that node is made a root and scheduling restarts, as for a
 reshape that does not fuse (tinygrad has the same rule, its "unsafe pad
 ops"). Constants under a pad are padded too, so `pad(x + 1)` fuses.
+
+### Cheap values are computed again, not kept
+
+Storing every value that several kernels read keeps too much for the
+backward pass. Of a batch normalization that was the centered input
+(twice: once for the variance, where the mean is a constant to
+`gradient`) and the output, which `relu`'s gradient compares with 0. All
+three are a few cheap operations on the input, which is a buffer already.
+So a value is left to each kernel that reads it (`_recompute`) if it has
+at least `RECOMPUTE_ELEMENTS` elements, is at most `RECOMPUTE_OPS` cheap
+operations away from buffers, and those buffers are together at most an
+eighth larger than it is, so that keeping them instead costs next to
+nothing even where nothing else needs them.
+
+### The order of kernels
+
+Any topological order gives the same values, but not the same memory. The
+graph's own order computes the gradient of every layer before that of the
+weights, so all activations and all gradients are in memory together.
+`order_kernels` keeps that order except that a kernel which frees at least
+as much as it writes, or writes next to nothing, runs right after the last
+kernel it depends on.
+
+A marker (`CONV`, `GELU`) refers to inputs that only `gradient` uses, and
+would keep them until the last kernel that reads the marker's value.
+Before the kernels run, `_drop_marks` removes those references from the
+markers that no handle outside the schedule leads to.
+
+A training step of mojepa's `video_jepa`, at a batch of 4, went from 6.7
+to 4.3 GB with these three, and its time did not grow.
+`Stats.bytes_peak` is the most memory buffers have held.
 
 ### Schedules are cached by structure
 
