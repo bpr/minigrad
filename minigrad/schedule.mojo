@@ -709,18 +709,15 @@ struct _Scheduler(Movable):
                             next.append(r)
         self.sequence = order^
 
-    def execute(mut self) raises -> Optional[List[CachedKernel]]:
+    def execute(mut self) raises -> List[CachedKernel]:
         """Runs the kernels, in order, and turns their roots
         into buffers.
 
         Returns:
-            The schedule to cache, or `None` if it cannot be replayed
-            (it made buffers for padded constants, which are not in the
-            graph).
+            The schedule to cache.
         """
         var g = graph()
         var rt = runtime()
-        var cacheable = len(self.keep) == 0
         var cached = List[CachedKernel]()
         var e = g[].epoch
         var ins = List[Int]()
@@ -737,9 +734,10 @@ struct _Scheduler(Movable):
                     g[].stats.kernels_compiled += 1
             var inputs = List[Int]()
             for l in k.loads:
-                inputs.append(g[].pos[l.node] if g[].stamp[l.node] == e else -1)
-                if g[].stamp[l.node] != e:
-                    cacheable = False
+                if g[].stamp[l.node] == e:
+                    inputs.append(g[].pos[l.node])
+                else:  # a padded constant's buffer, not in the graph
+                    inputs.append(-1 - g[].nodes[l.node].arg[0])
             var label = String("")
             if rt[].debug >= 2:
                 var red = String("")
@@ -763,10 +761,7 @@ struct _Scheduler(Movable):
                     ins.append(g[].nodes[l.node].arg[0])
                 _run(ck, k.root, ins)
             cached.append(ck^)
-        self.keep.clear()
-        if cacheable:
-            return cached^
-        return None
+        return cached^
 
 
 def run_kernel(
@@ -1026,7 +1021,7 @@ def realize(roots: List[UOp]) raises:
                     continue  # `_drop_marks` freed it
                 ins.clear()
                 for p in ck.inputs:
-                    ins.append(g[].nodes[order[p]].arg[0])
+                    ins.append(g[].nodes[order[p]].arg[0] if p >= 0 else -1 - p)
                 _run(ck, order[ck.root], ins)
             g[].stats.ns_execute += Int(perf_counter_ns() - t1)
             return
@@ -1046,11 +1041,18 @@ def realize(roots: List[UOp]) raises:
             _drop_marks(s.order, s.is_root)
             var cached = s.execute()
             g[].stats.ns_execute += Int(perf_counter_ns() - t3)
-            if cached and key:
+            if key:
                 if len(rt[].schedules) >= SCHEDULE_CACHE_LIMIT:
+                    for buf in rt[].schedule_constants:
+                        g[].unhold(buf)
+                    rt[].schedule_constants.clear()
                     rt[].schedules.clear()
                     rt[].schedule_index.clear()
-                rt[].schedules.append(cached.value().copy())
+                for u in s.keep:
+                    var buf = g[].nodes[u.id].arg[0]
+                    g[].hold(buf)
+                    rt[].schedule_constants.append(buf)
+                rt[].schedules.append(cached^)
                 rt[].schedule_index[key.value().copy()] = (
                     len(rt[].schedules) - 1
                 )

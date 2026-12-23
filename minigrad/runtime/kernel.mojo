@@ -941,7 +941,8 @@ struct CachedKernel(Copyable):
     var root: Int
     """The position of the node the kernel realizes."""
     var inputs: List[Int]
-    """The position of the node each load reads."""
+    """The position of the node each load reads, or `-1 - b` for buffer
+    `b`, which holds a padded constant."""
     var nbytes: Int
     """The size of the output."""
     var instrs: List[Instr]
@@ -1073,6 +1074,8 @@ struct Runtime(Movable):
     """Schedules by the structure of the graph they were made for; see
     `minigrad.schedule`."""
     var schedule_index: Dict[NodeKey, Int]
+    var schedule_constants: List[Int]
+    """The buffers of padded constants that `schedules` read, each held."""
     var cache_schedules: Bool
     """False when the environment variable `MINIGRAD_SCHEDULE_CACHE` is
     0, to compare against scheduling every time."""
@@ -1101,6 +1104,7 @@ struct Runtime(Movable):
         self.index = Dict[NodeKey, Int]()
         self.schedules = List[List[CachedKernel]]()
         self.schedule_index = Dict[NodeKey, Int]()
+        self.schedule_constants = List[Int]()
         self.cache_schedules = getenv("MINIGRAD_SCHEDULE_CACHE") != "0"
         self.tile_all_products = False
         self.recording = False

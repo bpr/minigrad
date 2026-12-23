@@ -714,5 +714,33 @@ def test_shared_weight_gradient() raises:
         assert_true(abs(a[i] - b[i]) < 1e-3)
 
 
+def test_schedules_with_padded_constants_are_cached() raises:
+    """Such a schedule reads buffers that are not in the graph, which must
+    outlive it. The gradient of a loss of slices has them."""
+    var losses = List[Float64]()
+    var grads = List[Float64]()
+    var hits = 0
+    for i in range(4):
+        var a = 2.0 + Float64(i)
+        var x = Tensor.from_list([1.0, 4.0, 9.0, a, 3.0, 5.0], [2, 3])
+        _ = x.requires_grad_()
+        var d = x.slice(1, 1, 3) - x.slice(1, 0, 2)
+        var loss = d.square().mean()
+        loss.backward()
+        var before = graph()[].stats.schedule_hits
+        Tensor.realize_all([loss, x.grad()])
+        hits += graph()[].stats.schedule_hits - before
+        losses.append(loss.item())
+        grads.append(x.grad().tolist()[3])
+        # Buffers are used again as soon as they are free.
+        for j in range(20):
+            _ = (Tensor(Float64(j)) + 7.0).realize()
+    assert_equal(hits, 3)
+    for i in range(4):
+        var a = 2.0 + Float64(i)
+        assert_equal(losses[i], (9.0 + 25.0 + (3.0 - a) ** 2 + 4.0) / 4.0)
+        assert_equal(grads[i], -(3.0 - a) / 2.0)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
