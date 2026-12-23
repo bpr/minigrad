@@ -35,6 +35,7 @@ from minigrad.graph import (
     OP_FLIP,
     OP_GATHER,
     OP_GELU,
+    OP_MAX_POOL,
     OP_LOG,
     OP_MAX,
     OP_MOD,
@@ -881,6 +882,22 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return self
         return UOp._make2(
             OP_GELU, self.dtype(), self.shape(), List[Int](), self, x
+        )
+
+    def as_max_pool(self, x: UOp, kernel: Int, stride: Int) -> UOp:
+        """Records that this node is the maximum over windows of `x`.
+
+        Args:
+            x: The input. This node must be computed from it.
+            kernel: The size of a window in each of the last two dimensions.
+            stride: The step between windows.
+
+        Returns:
+            A node with this node's value that `gradient` differentiates
+            by a rule of its own.
+        """
+        return UOp._make2(
+            OP_MAX_POOL, self.dtype(), self.shape(), [kernel, stride], self, x
         )
 
     def detach(self) -> UOp:

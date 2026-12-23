@@ -147,7 +147,20 @@ operations, so second derivatives work. The forward pass computes from the
 detached input: otherwise the slope's first nodes would be the forward
 pass's own (nodes are hash-consed), read by two kernels, and kept.
 
-These are the only two gradients that are not derived from the primitive
+### Overlapping `max_pool2d` spreads its gradient in one kernel
+
+The gradient of overlapping windows is, like a convolution's, a tensor the
+size of the input times the window, folded back by one padded term per
+offset within the window (`_window_grad`). For a 3 by 3 pool that was nine
+tensors as large as the input or twice that, and three quarters of the
+memory of a training step of mojepa's `ac_video_jepa`. A `MAX_POOL` node
+names the input, and `_max_pool_grad` turns the sum around: it lays the
+windows' gradients and maxima out where the windows start, so the windows
+an input element is in are a window over those, and one kernel compares
+and adds. Pooling whose windows do not overlap is a reshape and needs no
+rule, and `avg_pool2d` still uses `_window_grad`.
+
+These are the only three gradients that are not derived from the primitive
 operations.
 
 ## Movement operations are views
@@ -245,7 +258,7 @@ weights, so all activations and all gradients are in memory together.
 as much as it writes, or writes next to nothing, runs right after the last
 kernel it depends on.
 
-A marker (`CONV`, `GELU`) refers to inputs that only `gradient` uses, and
+A marker (`CONV`, `GELU`, `MAX_POOL`) refers to inputs that only `gradient` uses, and
 would keep them until the last kernel that reads the marker's value.
 Before the kernels run, `_drop_marks` removes those references from the
 markers that no handle outside the schedule leads to.
@@ -253,6 +266,40 @@ markers that no handle outside the schedule leads to.
 A training step of mojepa's `video_jepa`, at a batch of 4, went from 6.7
 to 4.3 GB with these three, and its time did not grow.
 `Stats.bytes_peak` is the most memory buffers have held.
+
+### Values are dropped and computed again
+
+What the backward pass reads must be in memory when it does, not in
+between. The input of a convolution is `relu` of a normalization of the
+output of the convolution before, and padded: a few cheap operations from
+a value that the normalization's gradient needs in any case. PyTorch keeps
+both. `plan_recomputation` looks, once the order is known, for kernels
+that are elementwise, cheap, and large, whose output is not read for more
+than `RECOMPUTE_GAP` kernels while memory is above half its peak, and whose
+inputs are in memory when it is read next, small, or can themselves be
+computed again (up to `RECOMPUTE_DEPTH` in a row). The schedule then drops
+the output after its last reader before the gap, and runs the same kernel
+on the same inputs before the next one, so the results are the same bits.
+
+It is a property of the schedule, so it is cached with it, and holds on
+any device. Schedules that need less than `Runtime.recompute_above` (64 MB)
+are left alone, and so are those it would save less than a tenth. A
+`MiniJit` capture keeps every buffer it uses, so nothing is dropped in one.
+While its buffer is gone a node is `DROPPED`; if a kernel fails then, what
+was to be computed from it raises an error when asked for.
+
+At a batch of 4, `video_jepa`'s buffers went from 3.9 to 2.3 GB at their
+peak, and its time did not change measurably. PyTorch's process takes 4.1
+GB there and minigrad's 3.0.
+
+### Freed memory is kept for reuse, up to a point
+
+Buffers are reused by exact size, so that a training step takes no fresh
+pages from the system. Sizes that are not asked for again would pile up:
+before new memory is allocated, `_trim_pool` gives back that of the sizes
+used least recently, until the pool and the buffers in use are together no
+larger than those in use have been at their peak (or the pool is below
+`POOL_KEEP_BYTES`).
 
 ### Schedules are cached by structure
 

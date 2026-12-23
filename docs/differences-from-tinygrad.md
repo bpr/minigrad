@@ -122,6 +122,11 @@ in `docs/python.md`.
 - **So does `gelu`** (a `GELU` marker node): the backward pass computes
   the slope from the input instead of keeping intermediate values. The
   values are those of tinygrad's formula, up to rounding.
+- **And overlapping `max_pool2d`** (a `MAX_POOL` marker node), with the
+  same gradient as tinygrad's, shared among ties, up to rounding.
+- **A large schedule computes cheap values twice** rather than keep them
+  from the forward pass for the backward pass
+  (`_Scheduler.plan_recomputation`). The results are the same bits.
 - **Element types**: `bool`, signed and unsigned integers of 8 to 64
   bits, `float16`, `bfloat16`, `float32`, `float64`. Arithmetic on
   16-bit floats is done in their own type, element by element, as in

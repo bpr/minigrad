@@ -3,7 +3,13 @@
 values come from plain loops over `tolist()` data."""
 
 from std.math import exp
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import (
+    TestSuite,
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+)
 
 from minigrad.dtype import DT
 from minigrad.graph import graph, OP_CAST, OP_EXPAND
@@ -740,6 +746,117 @@ def test_schedules_with_padded_constants_are_cached() raises:
         var a = 2.0 + Float64(i)
         assert_equal(losses[i], (9.0 + 25.0 + (3.0 - a) ** 2 + 4.0) / 4.0)
         assert_equal(grads[i], -(3.0 - a) / 2.0)
+
+
+def _deep_step(x: Tensor, w: List[Tensor]) raises -> List[Tensor]:
+    """The loss and gradients of layers of a kind that keep, for the
+    backward pass, what follows cheaply from other values kept."""
+    var h = x
+    for i in range(len(w)):
+        h = h.conv2d(w[i], None, 1, 1, 1, 1)
+        var mean = h.mean([0, 2, 3], keepdim=True)
+        h = ((h - mean) * 0.5 + 0.1).relu() + h * 0.25
+    var loss = h.square().mean()
+    var out = loss.gradient(w)
+    out.append(loss)
+    Tensor.realize_all(out)
+    return out^
+
+
+def test_values_dropped_and_computed_again() raises:
+    """A schedule that needs much memory drops values and computes them
+    again: the results are the same bits, and the peak is lower, the first
+    time and from the cache."""
+    var rt = runtime()
+    var above = rt[].recompute_above
+    var x = Tensor.randn(2, 4, 40, 40).realize()
+    var w = List[Tensor]()
+    for _ in range(12):
+        w.append((Tensor.randn(4, 4, 3, 3) * 0.3).realize())
+        _ = w[len(w) - 1].requires_grad_()
+    var results = List[List[Float64]]()
+    var peaks = List[Int]()
+    var repeated = List[Int]()
+    try:
+        for limit in [above, 1 << 16, 1 << 16]:
+            if limit != rt[].recompute_above:
+                rt[].schedules.clear()
+                rt[].schedule_index.clear()
+            rt[].recompute_above = limit
+            var g = graph()
+            g[].stats.bytes_peak = g[].live_bytes
+            var start = g[].live_bytes
+            var before = g[].stats.kernels_repeated
+            var flat = List[Float64]()
+            for t in _deep_step(x, w):
+                flat.extend(t.tolist())
+            results.append(flat^)
+            peaks.append(g[].stats.bytes_peak - start)
+            repeated.append(g[].stats.kernels_repeated - before)
+            assert_true(g[].live_bytes - start < 1 << 16)  # nothing leaks
+    finally:
+        rt[].recompute_above = above
+        rt[].schedules.clear()
+        rt[].schedule_index.clear()
+    assert_equal(repeated[0], 0)
+    assert_true(repeated[1] > 0)
+    assert_equal(repeated[2], repeated[1])
+    assert_true(peaks[1] * 10 < peaks[0] * 9)
+    assert_equal(peaks[2], peaks[1])
+    assert_equal(results[1], results[0])
+    assert_equal(results[2], results[0])
+
+
+def test_dropped_values_that_others_hold() raises:
+    """A value the caller holds is there after a schedule that dropped it.
+    When a kernel fails, what was dropped is not read, nothing crashes, and
+    no memory is lost."""
+    var rt = runtime()
+    var g = graph()
+    var above = rt[].recompute_above
+    var x = Tensor.randn(2, 4, 40, 40).realize()
+    var w = List[Tensor]()
+    for _ in range(12):
+        w.append((Tensor.randn(4, 4, 3, 3) * 0.3).realize())
+        _ = w[len(w) - 1].requires_grad_()
+    var bad = Tensor.from_list([99999.0], [1]).cast(DT.int32).realize()
+    rt[].recompute_above = 1 << 16
+    var values = List[List[Float64]]()
+    var start = g[].live_bytes
+    try:
+        for fails in [False, True]:
+            var held = List[Tensor]()
+            var h = x
+            for i in range(len(w)):
+                h = h.conv2d(w[i], None, 1, 1, 1, 1)
+                var mean = h.mean([0, 2, 3], keepdim=True)
+                h = ((h - mean) * 0.5 + 0.1).relu() + h * 0.25
+                held.append(h)
+            var loss = h.square().mean()
+            var all = loss.gradient(w)
+            all.append(loss)
+            if fails:  # halfway through the backward pass
+                all.append(all[6].reshape(-1).gather(0, bad))
+            var before = g[].stats.kernels_repeated
+            if not fails:
+                Tensor.realize_all(all)
+                assert_true(g[].stats.kernels_repeated > before)
+                for t in held:
+                    values.append(t.tolist())
+                continue
+            with assert_raises(contains="out of range"):
+                Tensor.realize_all(all)
+            with assert_raises(contains="was lost"):
+                Tensor.realize_all(all)
+            # Each is right or raises.
+            for i in range(len(held)):
+                try:
+                    assert_equal(held[i].tolist(), values[i])
+                except e:
+                    assert_true("was lost" in String(e), String(e))
+    finally:
+        rt[].recompute_above = above
+    assert_true(g[].live_bytes - start < 1 << 16)
 
 
 def main() raises:

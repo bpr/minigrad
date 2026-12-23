@@ -105,10 +105,10 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
   (tinygrad's Threefry) would lift that. Indexing by tensors beyond
   dimension 0, `cumsum`, `GroupNorm`, `ConvTranspose2d` are missing.
 
-- The gradient of overlapping pooling windows is still a sum of one
+- The gradient of overlapping `avg_pool2d` windows is still a sum of one
   padded term per window offset (`_window_grad`); fine for 3 by 3, slow
-  for large windows. Non-overlapping pooling takes the reshape path and
-  has no such cost.
+  for large windows. Non-overlapping pooling takes the reshape path, and
+  `max_pool2d` has a rule of its own: neither has such a cost.
 - A mark on buffers that were realized from an expression, so
   `backward` can warn when the loss depends on one (today the gradient
   silently stops there, as in tinygrad).
@@ -129,9 +129,10 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
   only that many multiply-adds, so the forward products are limited by
   reading B; conv1's weight gradient (C's columns scattered, runs of 24)
   still packs A element by element.
-- Windows over a padded view copy the padded input. A mask that knows
-  about windows, or a `gemm` packer that pads as it packs, would avoid
-  the copy.
+- Windows over a padded view copy the padded input. The copy is no longer
+  kept for the backward pass, so what is left to save is the time of
+  making it: a mask that knows about windows, or a `gemm` packer that pads
+  as it packs, would.
 - `prod` reduction; `scatter` that overwrites; `einsum`.
 - `mojo format` the tree and wire a doc-string check into `pixi run`.
 

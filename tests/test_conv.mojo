@@ -403,6 +403,48 @@ def test_gradient_of_a_realized_neighbor() raises:
     assert_close((x * 2.0).gelu().sum().gradient([x])[0], grad, 1e-6)
 
 
+def test_max_pool_gradient_with_ties() raises:
+    """The gradient of overlapping windows is that of the operations that
+    compute them: shared among ties, and zero for input that no window
+    reaches."""
+    var sizes: List[Tuple[Int, Int]] = [(2, 1), (3, 1), (3, 2), (5, 2), (4, 3)]
+    for size in sizes:
+        var kernel = size[0]
+        var stride = size[1]
+        var d = List[Float64]()
+        for i in range(2 * 3 * 9 * 8):
+            d.append(Float64((i * 37) % 11 % 4))  # many ties, many zeros
+        var x = Tensor.from_list(d, [2, 3, 9, 8], DT.float64)
+        var windows = x._pool([kernel, kernel], [stride, stride], [1, 1])
+        var expected = windows.max(5).max(4)
+        var got = x.max_pool2d(kernel, stride)
+        var weights = _seq(got.shape(), DT.float64)
+        var grad = (got * weights).sum().gradient([x])[0]
+        assert_close(got, expected.tolist())
+        # `max` over two dimensions at once shares among all the ties, as
+        # `max_pool2d` does; one after the other would not.
+        var ties = windows.eq(
+            got.unsqueeze(-1).unsqueeze(-1).expand(windows.shape())
+        ).cast(DT.float64)
+        var share = ties / ties.sum(5).sum(4).unsqueeze(-1).unsqueeze(-1)
+        var each = share * weights.unsqueeze(-1).unsqueeze(-1)
+        var sums = List[Float64](length=len(d), fill=0.0)
+        var e = each.detach().tolist()
+        var rows = got.shape()[2]
+        var cols = got.shape()[3]
+        for i in range(len(e)):
+            var kx = i % kernel
+            var ky = i // kernel % kernel
+            var w = i // (kernel * kernel)
+            var col = w % cols
+            var row = w // cols % rows
+            var plane = w // (cols * rows)
+            sums[(plane * 9 + row * stride + ky) * 8 + col * stride + kx] += e[
+                i
+            ]
+        assert_close(grad, sums, 1e-9)
+
+
 def test_gradient_after_an_error() raises:
     """A step that an index out of range stopped has no gradient, or a
     right one, but does not crash."""

@@ -2171,7 +2171,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var k: List[Int] = [kernel, kernel]
         var st: List[Int] = [s, s]
         var n = self.ndim()
-        return self._pool(k, st, [1, 1])._reduce(REDUCE_MAX, [n, n + 1], False)
+        var ret = self._pool(k, st, [1, 1])._reduce(
+            REDUCE_MAX, [n, n + 1], False
+        )
+        if kernel <= s:
+            return ret
+        return Tensor(ret.uop().as_max_pool(self.uop(), kernel, s))
 
     def avg_pool2d(self, kernel: Int = 2, stride: Int = -1) raises -> Tensor:
         """The mean over `kernel` by `kernel` windows of the last two

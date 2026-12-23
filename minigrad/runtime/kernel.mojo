@@ -949,6 +949,16 @@ struct CachedKernel(Copyable):
     """The kernel's program (it supplies constants' values)."""
     var label: String
     """A description, for `MINIGRAD_DEBUG`."""
+    var again: Bool
+    """Whether the kernel ran before in this schedule and its output was
+    dropped since."""
+    var drops: List[Int]
+    """The positions of the nodes whose buffers to drop after this kernel:
+    each is computed again later."""
+    var unpins: List[Int]
+    """The positions of the nodes that only the schedule may have kept
+    alive, for kernels that run again, and that it needs no longer after
+    this kernel."""
 
     def __init__(
         out self,
@@ -958,6 +968,7 @@ struct CachedKernel(Copyable):
         nbytes: Int,
         var instrs: List[Instr],
         var label: String,
+        again: Bool,
     ):
         self.plan = plan
         self.root = root
@@ -965,6 +976,9 @@ struct CachedKernel(Copyable):
         self.nbytes = nbytes
         self.instrs = instrs^
         self.label = label^
+        self.again = again
+        self.drops = List[Int]()
+        self.unpins = List[Int]()
 
 
 comptime STEP_KERNEL = 0
@@ -1064,6 +1078,10 @@ comptime SCHEDULE_CACHE_LIMIT = 1024
 """Schedules kept before the cache is emptied and starts over."""
 
 
+comptime RECOMPUTE_ABOVE_BYTES = 1 << 26
+"""The default of `Runtime.recompute_above`."""
+
+
 struct Runtime(Movable):
     """The plan cache, schedule cache, and scratch memory of the CPU
     executor."""
@@ -1079,6 +1097,9 @@ struct Runtime(Movable):
     var cache_schedules: Bool
     """False when the environment variable `MINIGRAD_SCHEDULE_CACHE` is
     0, to compare against scheduling every time."""
+    var recompute_above: Int
+    """The bytes a schedule's buffers must need together before it drops
+    values and computes them again: see `_Scheduler.plan_recomputation`."""
     var tile_all_products: Bool
     """Whether the GPU computes even small `float32` products in tiles:
     for tests of that kernel."""
@@ -1106,6 +1127,7 @@ struct Runtime(Movable):
         self.schedule_index = Dict[NodeKey, Int]()
         self.schedule_constants = List[Int]()
         self.cache_schedules = getenv("MINIGRAD_SCHEDULE_CACHE") != "0"
+        self.recompute_above = RECOMPUTE_ABOVE_BYTES
         self.tile_all_products = False
         self.recording = False
         self.tape = List[JitStep]()

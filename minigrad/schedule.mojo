@@ -13,8 +13,10 @@
    nodes fuse into the kernel's program. Movement nodes are collected on
    the way down and applied, innermost first, to the identity view of the
    buffer at the bottom, so every load is one strided view;
-4. runs the kernels in topological order, each through its cached
-   plan, into a new buffer;
+4. runs the kernels in an order that needs little memory, each through
+   its cached plan, into a new buffer; where memory is short, it drops
+   values that are cheap to compute and computes them again when they are
+   read next;
 5. rewrites each root in place into a `BUFFER` node.
 
 A reshape that is not expressible as one strided view of what lies below
@@ -48,6 +50,7 @@ from minigrad.graph import (
     OP_COPY,
     OP_DETACH,
     OP_DIV,
+    OP_DROPPED,
     OP_EXP,
     OP_EXPAND,
     OP_FLIP,
@@ -105,6 +108,15 @@ comptime _SMALL_FACTOR = 64
 comptime RECOMPUTE_OPS = 4
 """The most operations per element that are repeated to save a buffer."""
 
+comptime RECOMPUTE_INSTRS = 32
+"""The longest program of a kernel that runs a second time to save memory."""
+
+comptime RECOMPUTE_GAP = 32
+"""A value that is read again within this many kernels stays in memory."""
+
+comptime RECOMPUTE_DEPTH = 3
+"""How many kernels in a row run again for the sake of another."""
+
 
 def _breaks_zeros(op: Int) -> Bool:
     """Whether elementwise `op` can be nonzero (or trap) when its inputs
@@ -159,6 +171,9 @@ struct _Scheduler(Movable):
     var kernels: List[Kernel]
     var sequence: List[Int]
     """The indices of `kernels`, in the order to run them."""
+    var repeats: List[List[Int]]
+    """For each place in `sequence`, the kernels to run again before that
+    one; empty if there are none at all."""
     var keep: List[UOp]
     """Buffers created for padded constants, alive until execution."""
     var fail_node: Int
@@ -176,6 +191,7 @@ struct _Scheduler(Movable):
         self.memo = Dict[Int, Int]()
         self.kernels = List[Kernel]()
         self.sequence = List[Int]()
+        self.repeats = List[List[Int]]()
         self.keep = List[UOp]()
         self.fail_node = -1
         self.chain_parent.append(-1)
@@ -709,59 +725,291 @@ struct _Scheduler(Movable):
                             next.append(r)
         self.sequence = order^
 
-    def execute(mut self) raises -> List[CachedKernel]:
-        """Runs the kernels, in order, and turns their roots
-        into buffers.
+    def plan_recomputation(mut self, roots: List[Int]):
+        """Decides which kernels to run twice (`repeats`), so that their
+        outputs need not stay in memory in between.
+
+        A training step keeps values from the forward pass for the backward
+        pass. Many are a few cheap operations away from others that it keeps
+        too: a normalized and rectified activation, and the padded copy a
+        convolution reads, follow from the output of the convolution before,
+        which the gradient of the normalization needs. Such a value is
+        dropped after the forward pass and computed again, by the same
+        kernel from the same inputs, when the backward pass comes to it.
+
+        Args:
+            roots: The nodes `realize` was asked for.
+        """
+        var life = _Lifetimes(self, roots)
+        var n = len(self.sequence)
+        var before = life.profile(n)
+        var peak = 0
+        for m in before:
+            peak = max(peak, m)
+        if peak < runtime()[].recompute_above:
+            return
+        # Kernels are numbered by when they run from here on.
+        for k in range(n):
+            if not life.cheap[k]:
+                continue
+            var last = k
+            for c in life.reads[k].copy():
+                if c - last > RECOMPUTE_GAP:
+                    var most = 0
+                    for t in range(last + 1, c):
+                        most = max(most, before[t])
+                    # Elsewhere there is memory to spare.
+                    if 2 * most > peak and life.can_repeat(k, c, 0):
+                        life.cut(k, last, c)
+                        life.repeat_inputs(k, c)
+                last = c
+        var after = 0
+        for m in life.profile(n):
+            after = max(after, m)
+        if after * 10 > peak * 9:
+            return
+        for t in range(n):
+            var again = List[Int]()
+            for k in range(t):
+                for i in range(1, len(life.alive[k])):
+                    if life.alive[k][i].start == t:
+                        again.append(self.sequence[k])
+            self.repeats.append(again^)
+
+    def lower(mut self) raises -> List[CachedKernel]:
+        """Plans the kernels, in the order they are to run.
 
         Returns:
-            The schedule to cache.
+            The schedule, for `_execute` and for the cache.
         """
         var g = graph()
         var rt = runtime()
-        var cached = List[CachedKernel]()
-        var e = g[].epoch
-        var ins = List[Int]()
-        for ki in self.sequence:
-            ref k = self.kernels[ki]
-            var plan_id = -1
-            if prod(k.shape) > 0:
-                var key = k.key()
-                plan_id = rt[].index.get(key, -1)
-                if plan_id < 0:
-                    rt[].plans.append(make_plan(k))
-                    plan_id = len(rt[].plans) - 1
-                    rt[].index[key^] = plan_id
-                    g[].stats.kernels_compiled += 1
-            var inputs = List[Int]()
-            for l in k.loads:
-                if g[].stamp[l.node] == e:
-                    inputs.append(g[].pos[l.node])
-                else:  # a padded constant's buffer, not in the graph
-                    inputs.append(-1 - g[].nodes[l.node].arg[0])
-            var label = String("")
-            if rt[].debug >= 2:
-                var red = String("")
-                if k.reduce_op >= 0:
-                    red = String(t" reduce {k.reduce_axes}")
-                label = String(
-                    t"{k.dtype} {k.shape}{red}  loads {len(k.loads)} instrs"
-                    t" {len(k.instrs)}"
-                )
-            var ck = CachedKernel(
-                plan_id,
-                g[].pos[k.root],
-                inputs^,
-                k.out_size() * k.dtype.itemsize(),
-                k.instrs.copy(),
-                label^,
+        var schedule = List[CachedKernel]()
+        for t in range(len(self.sequence)):
+            if len(self.repeats) > 0:
+                for ki in self.repeats[t]:
+                    schedule.append(self._lower(ki, True))
+            schedule.append(self._lower(self.sequence[t], False))
+        if len(self.repeats) == 0:
+            return schedule^
+        # Drop what is computed again after the last kernel that reads it
+        # before that, and keep it, and what it is computed from, until the
+        # last one that reads it at all.
+        var pinned = List[Bool](length=len(self.order), fill=False)
+        for ck in schedule:
+            if ck.again:
+                pinned[ck.root] = True
+                for p in ck.inputs:
+                    if p >= 0:
+                        pinned[p] = True
+        var used = List[Int](length=len(self.order), fill=-1)
+        for i in range(len(schedule)):
+            var root = schedule[i].root
+            if schedule[i].again:
+                schedule[used[root]].drops.append(root)
+            used[root] = i
+            for p in schedule[i].inputs:
+                if p >= 0:
+                    used[p] = i
+        for p in range(len(pinned)):
+            if pinned[p]:
+                schedule[used[p]].unpins.append(p)
+        return schedule^
+
+    def _lower(self, ki: Int, again: Bool) raises -> CachedKernel:
+        """Plans one kernel."""
+        var g = graph()
+        var rt = runtime()
+        ref k = self.kernels[ki]
+        var plan_id = -1
+        if prod(k.shape) > 0:
+            var key = k.key()
+            plan_id = rt[].index.get(key, -1)
+            if plan_id < 0:
+                rt[].plans.append(make_plan(k))
+                plan_id = len(rt[].plans) - 1
+                rt[].index[key^] = plan_id
+                g[].stats.kernels_compiled += 1
+        var inputs = List[Int]()
+        for l in k.loads:
+            if g[].stamp[l.node] == g[].epoch:
+                inputs.append(g[].pos[l.node])
+            else:  # a padded constant's buffer, not in the graph
+                inputs.append(-1 - g[].nodes[l.node].arg[0])
+        var label = String("")
+        if rt[].debug >= 2:
+            var red = String("")
+            if k.reduce_op >= 0:
+                red = String(t" reduce {k.reduce_axes}")
+            label = String(
+                t"{k.dtype} {k.shape}{red}  loads {len(k.loads)} instrs"
+                t" {len(k.instrs)}"
             )
-            if g[].nodes[k.root].op >= 0:  # else `_drop_marks` freed it
-                ins.clear()
-                for l in k.loads:
-                    ins.append(g[].nodes[l.node].arg[0])
-                _run(ck, k.root, ins)
-            cached.append(ck^)
-        return cached^
+            if again:
+                label += " again"
+        return CachedKernel(
+            plan_id,
+            g[].pos[k.root],
+            inputs^,
+            k.out_size() * k.dtype.itemsize(),
+            k.instrs.copy(),
+            label^,
+            again,
+        )
+
+
+@fieldwise_init
+struct _Interval(ImplicitlyCopyable):
+    """The kernels, numbered by when they run, from the one that computes a
+    value to the last one that reads it before it is dropped."""
+
+    var start: Int
+    var end: Int
+
+
+struct _Lifetimes(Movable):
+    """When each kernel's output is in memory. Kernels are numbered by when
+    they run."""
+
+    var nbytes: List[Int]
+    """The size of the output."""
+    var cheap: List[Bool]
+    """Whether running the kernel again takes little time and saves
+    memory."""
+    var sources: List[List[Int]]
+    """The kernels whose outputs it reads."""
+    var leaves: List[Int]
+    """The bytes it reads of values that were there before, and that no
+    kernel reads later."""
+    var reads: List[List[Int]]
+    """The kernels that read its output, in order."""
+    var alive: List[List[_Interval]]
+    """When the output is in memory: from the first run, then from each
+    repeated one."""
+
+    def __init__(out self, s: _Scheduler, roots: List[Int]):
+        var g = graph()
+        var n = len(s.sequence)
+        self.nbytes = List[Int](capacity=n)
+        self.cheap = List[Bool](capacity=n)
+        self.sources = List[List[Int]](capacity=n)
+        self.leaves = List[Int](length=n, fill=0)
+        self.reads = List[List[Int]](capacity=n)
+        self.alive = List[List[_Interval]](capacity=n)
+        # Per node: the kernel that computes it, and the last that reads it.
+        var number = List[Int](length=len(s.order), fill=-1)
+        var last = List[Int](length=len(s.order), fill=-1)
+        for t in range(n):
+            ref k = s.kernels[s.sequence[t]]
+            number[g[].pos[k.root]] = t
+            self.nbytes.append(k.out_size() * k.dtype.itemsize())
+            self.reads.append(List[Int]())
+            var sources = List[Int]()
+            for l in k.loads:
+                if g[].stamp[l.node] != g[].epoch:
+                    continue  # a padded constant's buffer
+                last[g[].pos[l.node]] = t
+                var i = number[g[].pos[l.node]]
+                if i >= 0 and i not in sources:
+                    sources.append(i)
+                    self.reads[i].append(t)
+            self.sources.append(sources^)
+        for t in range(n):
+            ref k = s.kernels[s.sequence[t]]
+            var cheap = (
+                k.reduce_op < 0
+                and g[].nodes[k.root].op != OP_COPY
+                and k.root not in roots
+                and prod(k.shape) >= RECOMPUTE_ELEMENTS
+                and len(k.instrs) <= RECOMPUTE_INSTRS
+            )
+            for ins in k.instrs:
+                cheap = cheap and (
+                    ins.op == K_LOAD or ins.op == K_CONST or _is_cheap(ins.op)
+                )
+            self.cheap.append(cheap)
+            for l in k.loads:
+                if g[].stamp[l.node] == g[].epoch:
+                    var p = g[].pos[l.node]
+                    if number[p] < 0 and last[p] == t:
+                        self.leaves[t] += (
+                            prod(g[].nodes[l.node].shape) * l.dtype.itemsize()
+                        )
+            var end = t
+            if k.root in roots:
+                end = n - 1
+            elif len(self.reads[t]) > 0:
+                end = self.reads[t][len(self.reads[t]) - 1]
+            self.alive.append([_Interval(t, end)])
+
+    def profile(self, n: Int) -> List[Int]:
+        """The bytes the outputs hold together while each of the `n`
+        kernels runs."""
+        var out = List[Int](length=n + 1, fill=0)
+        for k in range(n):
+            for i in self.alive[k]:
+                out[i.start] += self.nbytes[k]
+                out[i.end + 1] -= self.nbytes[k]
+        for t in range(1, n + 1):
+            out[t] += out[t - 1]
+        return out^
+
+    def _has(self, k: Int, t: Int) -> Bool:
+        """Whether the output of `k` is in memory while `t` runs."""
+        for i in self.alive[k]:
+            if i.start <= t and t <= i.end:
+                return True
+        return False
+
+    def can_repeat(self, k: Int, t: Int, depth: Int) -> Bool:
+        """Whether `k` can run again right before `t`, reading what is in
+        memory then, small values, and what can be repeated itself."""
+        if depth > RECOMPUTE_DEPTH or self.leaves[k] > self.nbytes[k]:
+            return False
+        for s in self.sources[k]:
+            if self._has(s, t) or self._is_small(s, k):
+                continue
+            if not self.cheap[s] or not self.can_repeat(s, t, depth + 1):
+                return False
+        return True
+
+    def _is_small(self, s: Int, k: Int) -> Bool:
+        """Whether keeping the output of `s` costs next to nothing beside
+        that of `k`."""
+        return self.nbytes[s] * _SMALL_FACTOR <= self.nbytes[k]
+
+    def cut(mut self, k: Int, last: Int, t: Int):
+        """Drops the output of `k` after `last`, to compute it again right
+        before `t`."""
+        for j in range(len(self.alive[k])):
+            var i = self.alive[k][j]
+            if i.start <= last and t <= i.end:
+                self.alive[k][j].end = last
+                self.alive[k].insert(j + 1, _Interval(t, i.end))
+                return
+
+    def repeat_inputs(mut self, k: Int, t: Int):
+        """Has the inputs of `k` in memory while `t` runs."""
+        for s in self.sources[k].copy():
+            if self._has(s, t):
+                continue
+            var j = 0  # the interval after `t`
+            while j < len(self.alive[s]) and self.alive[s][j].start < t:
+                j += 1
+            if (
+                self._is_small(s, k)
+                or t - self.alive[s][j - 1].end <= RECOMPUTE_GAP
+            ):
+                self.alive[s][j - 1].end = t
+                continue
+            if (
+                j < len(self.alive[s])
+                and self.alive[s][j].start - t <= RECOMPUTE_GAP
+            ):
+                self.alive[s][j].start = t
+            else:
+                self.alive[s].insert(j, _Interval(t, t))
+            self.repeat_inputs(s, t)
 
 
 def run_kernel(
@@ -871,6 +1119,8 @@ def _run(ck: CachedKernel, root: Int, in_bufs: List[Int]) raises:
     makes `root` that buffer. A `MiniJit` capture records it."""
     var g = graph()
     var rt = runtime()
+    if ck.again:
+        g[].stats.kernels_repeated += 1
     var out_buf = g[].alloc_buffer(ck.nbytes, g[].nodes[root].device)
     if rt[].recording:
         for b in in_bufs:
@@ -982,6 +1232,54 @@ def _drop_marks(order: List[Int], is_root: List[Bool]):
             g[].unmark(node)
 
 
+def _execute(order: List[Int], schedule: List[CachedKernel]) raises:
+    """Runs a schedule and turns the nodes it computes into buffers.
+
+    Args:
+        order: The graph the schedule is for: positions in the schedule
+            index it.
+        schedule: The kernels, in order.
+    """
+    var g = graph()
+    # A capture keeps every buffer, so dropping them would save nothing.
+    var recording = runtime()[].recording
+    # A node whose `op` is negative was freed, by `_drop_marks`: nothing
+    # needs its value.
+    for ck in schedule:
+        for p in ck.unpins:
+            if g[].nodes[order[p]].op >= 0:
+                g[].incref(order[p])
+    var at = 0
+    try:
+        var ins = List[Int]()
+        while at < len(schedule):
+            ref ck = schedule[at]
+            var root = order[ck.root]
+            if g[].nodes[root].op >= 0 and not (ck.again and recording):
+                ins.clear()
+                for p in ck.inputs:
+                    ins.append(g[].nodes[order[p]].arg[0] if p >= 0 else -1 - p)
+                _run(ck, root, ins)
+            if not recording:
+                for p in ck.drops:
+                    if g[].nodes[order[p]].op == OP_BUFFER:
+                        g[].drop_buffer(order[p])
+            _unpin(order, ck)
+            at += 1
+    except e:
+        for i in range(at, len(schedule)):
+            _unpin(order, schedule[i])
+        raise e^
+
+
+def _unpin(order: List[Int], ck: CachedKernel):
+    """Lets go of what a schedule keeps no longer after kernel `ck`."""
+    var g = graph()
+    for p in ck.unpins:
+        if g[].nodes[order[p]].op >= 0:
+            g[].decref(order[p])
+
+
 def realize(roots: List[UOp]) raises:
     """Computes the values of `roots`: afterwards each is a buffer.
 
@@ -1002,27 +1300,25 @@ def realize(roots: List[UOp]) raises:
     # A graph of a structure scheduled before replays that schedule:
     # only which buffers it reads differs.
     var key: Optional[NodeKey] = None
+    var order = g[].toposort(ids)
+    for n in order:
+        if g[].nodes[n].op == OP_DROPPED:
+            raise Error(
+                "a value this one is computed from was lost when computing"
+                " failed: compute it anew"
+            )
     if rt[].cache_schedules:
-        var order = g[].toposort(ids)
         var sig = _signature(order, ids)
         var found = rt[].schedule_index.get(sig, -1)
         if found >= 0:
             var t1 = perf_counter_ns()
             g[].stats.ns_group += Int(t1 - t0)
             g[].stats.schedule_hits += 1
-            var ins = List[Int]()
             var is_root = List[Bool](length=len(order), fill=False)
             for i in range(len(rt[].schedules[found])):
                 is_root[rt[].schedules[found][i].root] = True
             _drop_marks(order, is_root)
-            for i in range(len(rt[].schedules[found])):
-                ref ck = rt[].schedules[found][i]
-                if g[].nodes[order[ck.root]].op < 0:
-                    continue  # `_drop_marks` freed it
-                ins.clear()
-                for p in ck.inputs:
-                    ins.append(g[].nodes[order[p]].arg[0] if p >= 0 else -1 - p)
-                _run(ck, order[ck.root], ins)
+            _execute(order, rt[].schedules[found])
             g[].stats.ns_execute += Int(perf_counter_ns() - t1)
             return
         key = sig^
@@ -1038,8 +1334,10 @@ def realize(roots: List[UOp]) raises:
         g[].stats.ns_build += Int(t3 - t2)
         if built:
             s.order_kernels(ids)
+            s.plan_recomputation(ids)
+            var cached = s.lower()
             _drop_marks(s.order, s.is_root)
-            var cached = s.execute()
+            _execute(s.order, cached)
             g[].stats.ns_execute += Int(perf_counter_ns() - t3)
             if key:
                 if len(rt[].schedules) >= SCHEDULE_CACHE_LIMIT:

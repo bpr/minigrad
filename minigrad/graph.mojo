@@ -92,6 +92,13 @@ of `s0` is added at its index in `s1` along that dimension."""
 comptime OP_GELU = 67
 """The value of `s0`, which other operations compute as `gelu` of `s1`. A
 marker for `gradient`, like `OP_CONV`."""
+comptime OP_MAX_POOL = 69
+"""The value of `s0`, which other operations compute as the maximum over
+windows of the last two dimensions of `s1`; `arg` is the size of a window
+and the step between windows. A marker for `gradient`, like `OP_CONV`."""
+comptime OP_DROPPED = 68
+"""A value whose buffer was given up to save memory. The schedule that did
+so computes it again before anything reads it."""
 
 comptime REDUCE_SUM = 0
 comptime REDUCE_MAX = 1
@@ -128,7 +135,7 @@ def is_marker(op: Int) -> Bool:
         Whether a node of this operation has the value of its first input,
         and its other inputs are there only for `gradient`.
     """
-    return op == OP_CONV or op == OP_GELU
+    return op == OP_CONV or op == OP_GELU or op == OP_MAX_POOL
 
 
 def op_name(op: Int) -> String:
@@ -188,6 +195,10 @@ def op_name(op: Int) -> String:
         return "SCATTER_ADD"
     if op == OP_GELU:
         return "GELU"
+    if op == OP_MAX_POOL:
+        return "MAX_POOL"
+    if op == OP_DROPPED:
+        return "DROPPED"
     return "?"
 
 
@@ -294,6 +305,9 @@ struct Stats(Copyable):
     """Hash-cons hits."""
     var kernels_run: Int
     """Kernels executed, including those a `MiniJit` replays."""
+    var kernels_repeated: Int
+    """Kernels run a second time, because their output had been dropped to
+    save memory."""
     var kernels_compiled: Int
     """Kernels lowered to an execution plan (plan cache misses)."""
     var schedules: Int
@@ -323,6 +337,7 @@ struct Stats(Copyable):
         self.nodes_created = 0
         self.nodes_reused = 0
         self.kernels_run = 0
+        self.kernels_repeated = 0
         self.kernels_compiled = 0
         self.schedules = 0
         self.gemm_kernels = 0
@@ -337,6 +352,11 @@ struct Stats(Copyable):
 
 comptime POOL_LIMIT_BYTES = 1 << 31
 """Freed buffer memory kept for reuse before it goes back to the system."""
+
+comptime POOL_KEEP_BYTES = 1 << 28
+"""Freed buffer memory that is always kept for reuse. More is kept only
+while it and the buffers in use are together no larger than the buffers in
+use have been at their peak."""
 
 
 def _padded(nbytes: Int) -> Int:
@@ -355,6 +375,11 @@ struct Graph(Movable):
     var free_buffers: List[Int]
     var pool: Dict[Int, List[BytePtr]]
     """Freed allocations by size, reused by `alloc_buffer`."""
+    var pool_used: Dict[Int, Int]
+    """For each size in `pool`, when memory of it was last taken or given
+    back, by `pool_clock`."""
+    var pool_clock: Int
+    """How often memory was taken or given back so far."""
     var pool_bytes: Int
     var live_bytes: Int
     """The memory all buffers together hold (see `Stats.bytes_peak`)."""
@@ -378,6 +403,8 @@ struct Graph(Movable):
         self.buffers = List[Buffer]()
         self.free_buffers = List[Int]()
         self.pool = Dict[Int, List[BytePtr]]()
+        self.pool_used = Dict[Int, Int]()
+        self.pool_clock = 0
         self.pool_bytes = 0
         self.live_bytes = 0
         self.stamp = List[Int]()
@@ -554,6 +581,17 @@ struct Graph(Movable):
             self.nodes[d].arg.clear()
             self.free_nodes.append(d)
 
+    def drop_buffer(mut self, n: Int):
+        """Releases the buffer of a node, which becomes a `DROPPED` node
+        until `become_buffer` gives it another.
+
+        Args:
+            n: The id of the node, a `BUFFER`.
+        """
+        self.release_buffer(self.nodes[n].arg[0])
+        self.nodes[n].op = OP_DROPPED
+        self.nodes[n].arg.clear()
+
     def unmark(mut self, n: Int):
         """Drops the inputs a marker (`is_marker`) has for `gradient`, which
         can no longer be asked to differentiate through it, so that they
@@ -630,6 +668,8 @@ struct Graph(Movable):
         """
         var size = _padded(nbytes)
         var pooled: Optional[BytePtr] = None
+        self.pool_clock += 1
+        self.pool_used[size] = self.pool_clock
         if size in self.pool:
             try:
                 ref bucket = self.pool[size]
@@ -638,6 +678,8 @@ struct Graph(Movable):
                     self.pool_bytes -= size
             except:
                 pass
+        if not pooled:
+            self._trim_pool(size)
         var ptr = pooled.value() if pooled else unsafe_alloc[Byte](
             size, alignment=64
         )
@@ -656,6 +698,29 @@ struct Graph(Movable):
         return self._new_buffer(
             BytePtr(unsafe_from_address=Int(address)), size, device
         )
+
+    def _trim_pool(mut self, size: Int):
+        """Gives freed memory back to the system, that of the sizes used
+        least recently first, so that `size` new bytes do not add to the
+        most this process has needed."""
+        var room = max(
+            POOL_KEEP_BYTES, self.stats.bytes_peak - self.live_bytes - size
+        )
+        while self.pool_bytes > room:
+            var oldest = -1
+            var when = 0
+            for entry in self.pool.items():
+                if len(entry.value) == 0:
+                    continue
+                var used = self.pool_used.get(entry.key, 0)
+                if oldest < 0 or used < when:
+                    oldest = entry.key
+                    when = used
+            try:
+                self.pool[oldest].pop().unsafe_free()
+            except:
+                return
+            self.pool_bytes -= oldest
 
     def _new_buffer(mut self, ptr: BytePtr, size: Int, device: Device) -> Int:
         self.live_bytes += size
@@ -694,6 +759,8 @@ struct Graph(Movable):
             ptr.unsafe_free()
             return
         self.pool_bytes += size
+        self.pool_clock += 1
+        self.pool_used[size] = self.pool_clock
         if size not in self.pool:
             self.pool[size] = List[BytePtr]()
         try:

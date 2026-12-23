@@ -31,6 +31,7 @@ from minigrad.graph import (
     OP_FLIP,
     OP_GATHER,
     OP_GELU,
+    OP_MAX_POOL,
     OP_LOG,
     OP_MAX,
     OP_MUL,
@@ -161,6 +162,78 @@ def _window_grad(ctx: UOp, ret: UOp) raises -> UOp:
     return total.value()
 
 
+def _spread(t: Tensor, dim: Int, stride: Int) raises -> Tensor:
+    """Moves the elements of `t` along `dim` to positions `stride` apart,
+    with zeros between them."""
+    if stride == 1:
+        return t
+    # (o) -> (o, 1) -> pad to (o, stride) -> (o stride) -> the first
+    # (o - 1) stride + 1.
+    var shape = t.shape()
+    var o = shape[dim]
+    var split = shape.copy()
+    split.insert(dim + 1, 1)
+    var pad = List[Int](length=2 * len(split), fill=0)
+    pad[2 * (dim + 1) + 1] = stride - 1
+    shape[dim] = o * stride
+    return (
+        t.reshape(split)
+        .pad(pad)
+        .reshape(shape)
+        .slice(dim, 0, (o - 1) * stride + 1)
+    )
+
+
+def _max_pool_grad(ctx: UOp, ret: UOp) raises -> UOp:
+    """The gradient of an overlapping `max_pool2d` with respect to its input:
+    each element collects the gradient of the windows it is the maximum of,
+    shared equally among the ties of a window.
+
+    The windows' gradients and maxima are laid out where the windows start,
+    so that the windows an element is in are themselves a window over
+    these."""
+    var x = Tensor(ret.src(1))
+    var kernel = ret.arg()[0]
+    var stride = ret.arg()[1]
+    var top = Tensor(ret)
+    var shape = x.shape()
+    var n = len(shape)
+    var sizes: List[Int] = [kernel, kernel]
+    var strides: List[Int] = [stride, stride]
+    var ones: List[Int] = [1, 1]
+    var unit = top.shape()
+    unit.append(1)
+    unit.append(1)
+    var windows = x._pool(sizes, strides, ones)
+    var ties = Tensor(
+        windows.uop()
+        .alu2(OP_CMPEQ, top.reshape(unit).expand(windows.shape()).uop())
+        .cast(ctx.dtype())
+    )._reduce(REDUCE_SUM, [n, n + 1], False)
+
+    def around(var t: Tensor) raises {imm} -> Tensor:
+        var pad = List[Int](length=2 * n, fill=0)
+        for d in range(n - 2, n):
+            t = _spread(t, d, stride)
+            pad[2 * d] = kernel - 1
+            pad[2 * d + 1] = shape[d] - t.shape()[d]
+        return t.pad(pad)._pool(sizes, ones, ones)
+
+    var slopes = around(Tensor(ctx) / ties)
+    var tops = around(top)
+    var each = shape.copy()
+    each.append(1)
+    each.append(1)
+    var equal = (
+        x.reshape(each).expand(slopes.shape()).uop().alu2(OP_CMPEQ, tops.uop())
+    )
+    return (
+        Tensor(equal.where(slopes.uop(), slopes.uop().const_like(0.0)))
+        ._reduce(REDUCE_SUM, [n, n + 1], False)
+        .uop()
+    )
+
+
 def _conv_input_grad(ctx: UOp, ret: UOp) raises -> UOp:
     """The gradient of a convolution with respect to its input: the
     transposed convolution. The output gradient is spread out by the
@@ -179,21 +252,8 @@ def _conv_input_grad(ctx: UOp, ret: UOp) raises -> UOp:
     var rcout = ws[0] // groups
     var cin = ws[1]
     var t = Tensor(ctx)
-    var cur = t.shape()
     for j in range(nd):
-        var dim = 2 + j
-        var o = cur[dim]
-        if stride > 1:
-            # (o) -> (o, 1) -> pad to (o, stride) -> (o stride) -> the
-            # first (o - 1) stride + 1.
-            var split = cur.copy()
-            split.insert(dim + 1, 1)
-            var pad = List[Int](length=2 * len(split), fill=0)
-            pad[2 * (dim + 1) + 1] = stride - 1
-            cur[dim] = o * stride
-            t = t.reshape(split).pad(pad).reshape(cur)
-            cur[dim] = (o - 1) * stride + 1
-            t = t.slice(dim, 0, cur[dim])
+        t = _spread(t, 2 + j, stride)
     var pad = List[Int](length=2 * (2 + nd), fill=0)
     for j in range(nd):
         var extent = dilation * (ws[2 + j] - 1)
@@ -422,6 +482,11 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
         # pass would be kept for it. The slope needs only the input.
         out.append(None)
         out.append(_mul(ctx, Tensor(ret.src(1))._gelu_slope().uop()))
+    elif op == OP_MAX_POOL:
+        # Nor here: the gradient of the windows is a tensor the size of the
+        # input times the window.
+        out.append(None)
+        out.append(_max_pool_grad(ctx, ret))
     return out^
 
 
