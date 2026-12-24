@@ -28,7 +28,7 @@ aggressive fusion) and replaces the implementation underneath.
 All tooling runs through pixi (linux-64 only):
 
 ```sh
-pixi install                 # Mojo 1.3 nightly, and molina built from git
+pixi install                 # Mojo 1.3.0, and molina built from git
 pixi run test                # every tests/test_*.mojo
 pixi run test tests/test_view.mojo   # one file
 pixi run format              # mojo format
@@ -53,12 +53,13 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 
 ## Tech stack
 
-- Mojo 1.3 (nightly), managed with pixi. The engine has no other
+- Mojo 1.3 (stable), managed with pixi. The engine has no other
   dependencies: no MAX, no Python, no C compiler at run time.
   `minigrad.linalg` uses the dense routines of molina
   (https://github.com/bpr/molina, a sibling checkout at `../molina`),
   the linear algebra split out of MojoDEC. `pixi.toml` takes it as a
-  git dependency pinned to a commit (`rev`); pixi (0.84 or newer)
+  git dependency on its current state, never on a commit (no `rev`):
+  `pixi update molina` moves `pixi.lock` to it. pixi (0.84 or newer)
   compiles it with the Mojo that `[workspace.build-variants]
   mojo-compiler` names, which must equal the locked `mojo` (a `.mojoc`
   loads only in the compiler that built it: move the two together),
@@ -211,7 +212,8 @@ Design points that span several files:
   (pivoted LU, Cholesky, `tred2`/`tql2` `eigh`): tensors go to
   `RealArray` by `tolist`, and back by `Tensor.from_list`. It replaced a
   copy of MojoDEC's `dense.mojo` (same bits); fixes go to molina, in
-  `../molina`, with its tests; then move `rev`.
+  `../molina`, with its tests; then `pixi update molina`. minigrad has no
+  test of the wrapper.
 - **`MiniJit` replays a tape** recorded in `runtime().tape` while
   `recording` is set: kernels (from `schedule._run`) and in-place writes
   (`_record` in `tensor.mojo`), by buffer id. Captured buffers are held

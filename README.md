@@ -112,7 +112,7 @@ uses, from git.
 
 ```sh
 pixi install
-pixi run test                                  # 122 tests, about a minute
+pixi run test                                  # 206 tests, about a minute
 
 bash examples/get_mnist.sh                     # 55 MB into data/mnist/
 pixi run mojo run -I . examples/mnist.mojo     # 70 steps, batch 512
