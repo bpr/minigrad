@@ -129,9 +129,13 @@ def can_run(plan_id: Int) -> Bool:
 
 def _in_tiles(plan: Plan) -> Bool:
     """Whether to run a plan as a contraction in tiles. The others are
-    reductions like any other, which is faster if C is narrow: then little
-    of what is read for one output serves another. The bounds are from
-    timing both on an RTX 5070 Ti."""
+    reductions like any other, which take some 40 instructions for each
+    multiply-add, but start sooner: that is faster if C is narrow, when
+    little of what is read for one output serves another, or the sums are
+    short.
+
+    On an RTX 3050 Laptop, reductions did 80 billion multiply-adds a second
+    in every convolution of 16 channels, and tiles 800 in those of 32."""
     if not plan.gemm or plan.dtype != DT.float32:
         return False
     if runtime()[].tile_all_products:
@@ -141,8 +145,7 @@ def _in_tiles(plan: Plan) -> Bool:
     var k = len(plan.ak)
     if len(plan.cb) * m * n * k < TILES_FROM:
         return False
-    # A small C with many terms gives a plain reduction few blocks.
-    return n >= 32 or (n >= 16 and k >= 4 * m)
+    return n >= 32 or (n >= 16 and k >= 64)
 
 
 def _prepare_contraction(plan: Plan) raises -> _Contraction:

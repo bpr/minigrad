@@ -7,12 +7,15 @@ A convolution and both of its gradients are contractions, with offset
 tables that step through windows of the image, so one kernel serves them
 all, and nothing is copied into a dense matrix first.
 
-A block of threads computes a tile of C. For a slice of `KS` terms at a
+A block of threads computes a tile of C. For a slice of 16 terms at a
 time, it copies its rows of A and columns of B into shared memory; then
 each thread adds the slice to the 16 x 8 part of the tile it holds in
 registers. That is 128 multiply-adds for 24 values read from shared memory,
 which its bandwidth can just keep up with. While a slice is computed, the
-next one is on its way from global memory.
+next one is on its way from global memory. Each value of A serves only as
+many products as the tile has columns, so a thread of a narrow tile copies
+more of them, and the slices are shorter: 16 terms would need more registers
+than a thread can have.
 
 When C is small and K large (the gradient of the weights), the terms are
 divided among blocks too, and a second kernel adds their partial sums.
@@ -28,7 +31,7 @@ comptime RM = 16
 comptime RN = 8
 """The columns of C a thread holds."""
 comptime KS = 16
-"""The terms in a slice."""
+"""The most terms in a slice."""
 comptime SHARED_BYTES = 48 << 10
 """The most shared memory a block may ask for."""
 comptime START_TERMS = 64
@@ -53,6 +56,15 @@ struct Tiles(Copyable):
     """The terms in each part, a multiple of `KS`."""
     var batch: Int
     """The number of contractions."""
+
+    def slice(self) -> Int:
+        """The size of a slice.
+
+        Returns:
+            The number of terms: `KS`, or fewer in tiles of fewer than 32
+            columns.
+        """
+        return _slice(self.tc)
 
     def threads(self) -> Int:
         return self.tr * self.tc
@@ -91,7 +103,7 @@ def choose_tiles(m: Int, n: Int, k: Int, batch: Int, processors: Int) -> Tiles:
     var best = Tiles(8, tc, _ceildiv(m, RM * 8), bn, 1, k, batch)
     var least = 0
     for tr in [32, 16, 8]:
-        if tr * tc > 128 or 8 * KS * (RM * tr + RN * tc) > SHARED_BYTES:
+        if tr * tc > 128 or 8 * _slice(tc) * (RM * tr + RN * tc) > SHARED_BYTES:
             continue
         var bm = _ceildiv(m, RM * tr)
         for bk in range(1, max(1, k // 128) + 1):
@@ -101,8 +113,9 @@ def choose_tiles(m: Int, n: Int, k: Int, batch: Int, processors: Int) -> Tiles:
             var chunk = _ceildiv(_ceildiv(k, bk), KS) * KS
             var blocks = batch * bm * bn * _ceildiv(k, chunk)
             # A block's start and end cost it as much as some more terms.
-            # Smaller blocks share a processor with more of them.
-            var slots = 2 * processors * (128 // (tr * tc))
+            # Smaller blocks share a processor with more of them, but it
+            # runs 32 threads at a time, of one block.
+            var slots = 2 * processors * (128 // max(tr * tc, 32))
             var cost = _ceildiv(blocks, slots) * (chunk + START_TERMS)
             if bk > 1:
                 cost += START_TERMS  # for adding the parts
@@ -110,6 +123,11 @@ def choose_tiles(m: Int, n: Int, k: Int, batch: Int, processors: Int) -> Tiles:
                 least = cost
                 best = Tiles(tr, tc, bm, bn, _ceildiv(k, chunk), chunk, batch)
     return best^
+
+
+def _slice(tc: Int) -> Int:
+    """The terms in a slice of a tile of `8 tc` columns."""
+    return min(KS, 4 * tc)
 
 
 def _ceildiv(a: Int, b: Int) -> Int:
@@ -146,6 +164,7 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
     var rows = tm // threads  # of A, that each thread copies
     var step = threads // tn  # each thread copies every step-th term of B
     var split = t.blocks_k > 1
+    var terms = t.slice()
     var s = String(
         ".version 7.0\n.target sm_60\n.address_size 64\n.visible .entry"
         " contract("
@@ -174,8 +193,8 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
     for i in range(len(names)):
         s += String(t"{', ' if i > 0 else ''}.param .u64 p_{names[i]}")
     s += ") {\n"
-    s += String(t".shared .align 16 .b8 sa[{8 * tm * KS}];\n")
-    s += String(t".shared .align 16 .b8 sb[{8 * tn * KS}];\n")
+    s += String(t".shared .align 16 .b8 sa[{8 * tm * terms}];\n")
+    s += String(t".shared .align 16 .b8 sb[{8 * tn * terms}];\n")
     s += ".reg .f32 %c<128>, %va<256>, %vb<64>, %x<16>, %y<8>, %zero;\n"
     s += ".reg .u32 %r<64>, %ra<16>, %w<64>; .reg .pred %p<64>, %q<8>;\n"
     s += ".reg .u64 %d<64>; .reg .b16 %h;\nmov.f32 %zero, 0f00000000;\n"
@@ -237,7 +256,7 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
     def fetch() {imm} -> String:
         """Starts reading the slice at r26 into registers."""
         var f = String()
-        for i in range(KS):
+        for i in range(terms):
             f += String(
                 t"add.u32 %w0, %r26, {i}; setp.lt.u32 %p1, %w0, %r18; min.u32"
                 t" %w0, %w0, %r21; mul.wide.u32 %d21, %w0, 4; add.u64 %d22,"
@@ -251,7 +270,7 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
                     t" {_read(a_type, va, '%d23', '%w3')} selp.f32"
                     t" %va{i * rows + r}, %va{i * rows + r}, %zero, %p1;\n"
                 )
-        for i in range(KS // step):
+        for i in range(terms // step):
             var vb = String(t"%vb{i}")
             f += String(
                 t"add.u32 %w0, %r26, %r24; add.u32 %w0, %w0, {i * step};"
@@ -268,29 +287,29 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
         """Writes the slice in registers to shared memory, starts reading
         the one after it if there is one, and exchanges the halves."""
         var f = String()
-        for i in range(KS):
+        for i in range(terms):
             for r in range(rows):
                 f += String(
                     t"st.shared.f32 [%d10+{4 * (i * tm + r * threads)}],"
                     t" %va{i * rows + r};\n"
                 )
-        for i in range(KS // step):
+        for i in range(terms // step):
             f += String(t"st.shared.f32 [%d11+{4 * i * threads}], %vb{i};\n")
         f += "add.u64 %d10, %d10, %d16; add.u64 %d11, %d11, %d17;\n"
         f += "sub.u64 %d12, %d12, %d16; sub.u64 %d13, %d13, %d17;\n"
         f += "neg.s64 %d16, %d16; neg.s64 %d17, %d17;\n"
-        f += String(t"add.u32 %r26, %r26, {KS};\n")
+        f += String(t"add.u32 %r26, %r26, {terms};\n")
         return f^
 
     s += String(
-        t"mov.u64 %d16, {4 * tm * KS}; mov.u64 %d17, {4 * tn * KS};\n"
+        t"mov.u64 %d16, {4 * tm * terms}; mov.u64 %d17, {4 * tn * terms};\n"
         t"add.u64 %d12, %d12, %d16; add.u64 %d13, %d13, %d17;\n"
     )
     s += "mov.u32 %r26, %r17;\n" + fetch() + "loop:\n" + store()
     # r26: the slice after the one just stored.
     s += "setp.ge.u32 %p0, %r26, %r18;\n@%p0 bra fetched;\n"
     s += fetch() + "fetched:\nbar.sync 0;\n"
-    for i in range(KS):
+    for i in range(terms):
         for q in range(0, RM, 4):
             s += String(
                 t"ld.shared.v4.f32 {{%x{q}, %x{q + 1}, %x{q + 2}, %x{q + 3}}},"

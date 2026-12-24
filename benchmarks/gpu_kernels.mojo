@@ -34,8 +34,10 @@ def main() raises:
     var small = Tensor.randn(256, 512).realize()
     var image = Tensor.randn(32, 64, 32, 32).realize()
     var weight = Tensor.randn(64, 64, 3, 3).realize()
+    var wide = Tensor.randn(256, 16, 32, 32).realize()
+    var few = Tensor.randn(16, 16, 3, 3).realize()
     print("milliseconds (CPU, GPU, ratio); activations 256 x 64 x 32 x 32")
-    for k in range(8):
+    for k in range(9):
         var name = String()
         var times = List[Float64]()
         for device in [Device.CPU, Device.CUDA]:
@@ -44,6 +46,8 @@ def main() raises:
             var s = small.to(device).realize()
             var im = image.to(device).realize()
             var w = weight.to(device).realize()
+            var im16 = wide.to(device).realize()
+            var w16 = few.to(device).realize()
 
             def run() raises {ref name, imm} -> Tensor:
                 if k == 0:
@@ -67,8 +71,11 @@ def main() raises:
                 if k == 6:
                     name = "softmax 256 x 512"
                     return s.softmax()
-                name = "conv 3 x 3, batch 32"
-                return im.conv2d(w, padding=1)
+                if k == 7:
+                    name = "conv 3 x 3, batch 32"
+                    return im.conv2d(w, padding=1)
+                name = "conv 3 x 3, 16 channels, batch 256"
+                return im16.conv2d(w16, padding=1)
 
             times.append(_best(run))
         print(name, times[0], times[1], times[0] / times[1])

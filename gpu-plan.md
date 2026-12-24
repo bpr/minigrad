@@ -296,6 +296,14 @@ Each step ends with something that can be tested against the CPU.
    kernels about 57, limited by the card's memory, and the rest is
    scheduling and launching. The run held at most 8.7 GB of the card, where
    PyTorch's step peaks at 3.3.
+   **Narrow products** (2026-12-23). On an RTX 3050 Laptop, plain reductions
+   did 80 billion multiply-adds a second whatever their shape, and tiles
+   800 to 1,800 for C of 32 or more columns, so the convolutions of 16
+   channels took half of the time of `ac_video_jepa`'s step. Products of 16
+   to 31 columns and 64 or more terms now run in tiles too. Their kernel
+   used to spill registers, as `ptxas -v` shows; slices of 8 terms instead
+   of 16 stopped that. Its results are checked, in an interpreter of PTX on
+   the CPU, but its speed is not measured yet.
 6. **What the measurements ask for.** Likely candidates: fusing the
    elementwise tail of a reduction (worth little on the CPU, more where
    each pass goes to memory), random numbers on the device, `bfloat16`

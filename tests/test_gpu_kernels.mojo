@@ -581,6 +581,11 @@ def _products() raises:
         [64, 64, 20000],
         [5, 3, 100000],
         [300, 129, 1500],
+        # Narrow ones, in shorter slices.
+        [4000, 16, 150],
+        [13, 5000, 131],
+        [700, 8, 90],
+        [18, 16, 40000],
     ]
     for s in shapes:
         var a = _fractions([s[0], s[2]], DT.float32, 1)
@@ -660,6 +665,7 @@ def _convolutions() raises:
         [2, 8, 8, 12, 5, 1, 2, 4],
         [4, 16, 16, 10, 3, 1, 1, 16],
         [64, 64, 64, 18, 3, 1, 1, 1],
+        [40, 16, 16, 21, 3, 1, 1, 1],
     ]:
         var image = _fractions([c[0], c[1], c[3], c[3]], DT.float32, 1)
         var filter = _fractions([c[2], c[1] // c[7], c[4], c[4]], DT.float32, 5)
