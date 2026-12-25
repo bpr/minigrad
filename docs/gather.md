@@ -1,6 +1,7 @@
 # Design: `gather` and its gradient
 
-Status: agreed 2026-12-22. Steps 1 to 4 of the order of work are done.
+Status: agreed 2026-12-22. All steps of the order of work are done; the GPU's
+kernels (2026-12-25) have not run on a real GPU yet, see there.
 
 ## The problem
 
@@ -150,34 +151,35 @@ size to negative indices, takes about twice as long as `take_rows`
 
 ## On the GPU
 
-**First, nothing.** `can_run` returns False for these plans, and
-`_run_staged` runs them on the CPU, on copies. That is correct from the
-first day, and `Stats.kernels_staged` shows it.
-
-**Then PTX:**
-
 - `K_GATHER` is `_render_load` with one more term in the address and one
   more condition in the mask. `can_run` counts `limit * scale` toward the
   32-bit reach.
 - `SCATTER_ADD` runs a thread per element of the iteration and ends in
-  `red.global.add` instead of a store. NVIDIA's PTX manual gives that
-  instruction for 32-bit integers and `f32` before `sm_60`, and for `f64`
-  from `sm_60`, which is the target we name. 16-bit floats are not needed,
-  as sums are in `float32`. The `f32` form flushes subnormal numbers to
-  zero, which the CPU does not. The output must be zeroed first
-  (`cuMemsetD8`, not bound yet).
+  `red.global.add` instead of a store. PTX has that instruction for 32 and
+  64 bits. 16-bit floats are not needed, as sums are in `float32`; 8 and
+  16-bit integers run on the CPU, on copies. The `f32` form flushes
+  subnormal numbers to zero, which the CPU does not. The output is filled
+  with zeros first (`Cuda.clear`).
 
 **The order of atomic adds is not fixed**, so `float` gradients of a table
 with repeated indices may differ in the last bits between two runs on the
-GPU. Today a GPU kernel gives the same bits every time. PyTorch documents
+GPU. Every other GPU kernel gives the same bits every time. PyTorch documents
 the same of its `index_add_`. Sorting the indices first would avoid it, at
 a cost.
 
-**An index out of range** reads as zero. The kernel can also set a flag in
-GPU memory, checked when results are read back. That gives a late error,
-and leaves the GPU usable, which PyTorch's device-side assert does not.
+**An index out of range** reads as zero or adds nothing. The first thread
+to meet one notes it, with the size of its dimension, in GPU memory. The
+next copy to the CPU (`Cuda.download`) raises the CPU's error and clears
+the note. So the error comes late, maybe while an unrelated tensor is
+read, and comes once: tensors computed with the bad index stay, with zeros
+in its place. The GPU stays usable, which it does not after PyTorch's
+device-side assert. The note is only read if a kernel that computes indices
+has run since the last copy.
 
-This part can be written now but not tested without a GPU.
+**Tested without a GPU**, by a stand-in for `libcuda` that runs PTX on the
+CPU and checks every address, and by compiling the programs with NVIDIA's
+`ptxas`. Speed is not measured; `benchmarks/gpu_kernels.mojo` has an
+embedding and its gradient.
 
 ## API
 
@@ -246,5 +248,5 @@ with `CUDA_VISIBLE_DEVICES=-1`.
    that `write_` changes before the result is realized sees the new values,
    as every lazy operation does. GPT-2 looks up only weights, so it is not
    affected.
-3. **The GPU's scatter may differ in the last bits between runs.** To be
-   recorded with step 5.
+3. **The GPU's scatter may differ in the last bits between runs.** Recorded
+   in `docs/differences-from-tinygrad.md`.

@@ -248,6 +248,8 @@ Design points that span several files:
   `runtime/ptx.mojo` as well as in `blockops.mojo`, and one in
   `tests/test_gpu_kernels.mojo`. Small products run as plain reductions;
   `runtime()[].tile_all_products` sends them to the contraction kernel.
+  A GPU kernel cannot raise: a bad index is noted in GPU memory and raised
+  by the next `Cuda.download`. A test that expects one must read a result.
 - **Threads come from one pool** (`runtime/pool.mojo`), used by `gemm`,
   batched products, and block kernels of 32K loop elements or more. Jobs
   are split into several chunks per thread where that costs nothing, so

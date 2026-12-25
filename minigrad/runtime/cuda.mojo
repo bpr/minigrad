@@ -47,6 +47,13 @@ struct Cuda(Movable):
     at first."""
     var processors: Int
     """The number of processors, each of which runs a few blocks."""
+    var bad_index: UInt64
+    """The address of 16 bytes where kernels note an index out of range: 1
+    plus the size of its dimension, then the index. Zero if there is none
+    yet; the address is 0 until a kernel needs it."""
+    var indexed: Bool
+    """Whether a kernel that computes indices was started since they were
+    last checked."""
 
     def __init__(out self) raises:
         """Opens the driver and makes a context on the first GPU.
@@ -64,6 +71,8 @@ struct Cuda(Movable):
         self.allocated_peak = 0
         self.limit = 0
         self.processors = 1
+        self.bad_index = 0
+        self.indexed = False
         self._check(self.lib.call["cuInit", Int32](UInt32(0)), "cuInit")
         var device = List[Int32](length=1, fill=0)
         self._check(
@@ -190,15 +199,27 @@ struct Cuda(Movable):
             "cuMemcpyHtoD",
         )
 
-    def download(self, dst: BytePtr, src: UInt64, count: Int) raises:
+    def download(mut self, dst: BytePtr, src: UInt64, count: Int) raises:
         """Copies `count` bytes from the GPU's memory to the CPU's, after
-        the work already started there."""
+        the work already started there.
+
+        Args:
+            dst: The memory to fill, on the CPU.
+            src: The address to read, on the GPU.
+            count: The number of bytes.
+
+        Raises:
+            If the driver refuses, or a kernel started since the last
+            download met an index out of range.
+        """
         if count == 0:
             return
+        self._download(Int(dst), src, count)
+        self._check_indices()
+
+    def _download(self, dst: Int, src: UInt64, count: Int) raises:
         self._check(
-            self.lib.call["cuMemcpyDtoH_v2", Int32](
-                Int(dst), src, UInt64(count)
-            ),
+            self.lib.call["cuMemcpyDtoH_v2", Int32](dst, src, UInt64(count)),
             "cuMemcpyDtoH",
         )
 
@@ -209,6 +230,63 @@ struct Cuda(Movable):
         self._check(
             self.lib.call["cuMemcpyDtoD_v2", Int32](dst, src, UInt64(count)),
             "cuMemcpyDtoD",
+        )
+
+    def clear(self, dst: UInt64, count: Int) raises:
+        """Fills GPU memory with zeros, after the work already started
+        there.
+
+        Args:
+            dst: The address of the memory.
+            count: The number of bytes.
+
+        Raises:
+            If the driver refuses.
+        """
+        if count == 0:
+            return
+        self._check(
+            self.lib.call["cuMemsetD8_v2", Int32](dst, UInt8(0), UInt64(count)),
+            "cuMemsetD8",
+        )
+
+    # ---- indices out of range
+
+    def index_note(mut self) raises -> UInt64:
+        """Prepares to start a kernel that computes indices. A kernel cannot
+        raise: it notes the first index out of range, and the next
+        `download` raises.
+
+        Returns:
+            The address for the note, an argument of such a kernel.
+
+        Raises:
+            If there is no memory for it.
+        """
+        if self.bad_index == 0:
+            var address = self.alloc(16)
+            self.clear(address, 16)
+            self.bad_index = address
+        self.indexed = True
+        return self.bad_index
+
+    def _check_indices(mut self) raises:
+        """Raises an error if a kernel noted an index out of range, and
+        forgets it, so that the GPU can still be used."""
+        if not self.indexed:
+            return
+        self.indexed = False
+        var note = List[Int](length=2, fill=0)
+        self._download(Int(note.unsafe_ptr()), self.bad_index, 16)
+        var limit = note[0] - 1
+        var index = note[1]
+        _ = note^  # filled only through its address
+        if limit < 0:
+            return
+        self.clear(self.bad_index, 16)
+        raise Error(
+            t"index {index} out of range for a dimension of size {limit}, in"
+            t" a kernel the GPU ran since a result was last read"
         )
 
     # ---- kernels

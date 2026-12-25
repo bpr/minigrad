@@ -21,7 +21,8 @@ dimension (see `minigrad.runtime.blockops`).
 A `K_GATHER` instruction is a load whose position includes an index the
 kernel computed, and a `K_SCATTER`, which ends a sum, adds to a position
 of the output that does. An index out of range reads as zero or adds
-nothing, and `run_plan` raises when its threads are done.
+nothing, and `run_plan` raises when its threads are done (on the GPU,
+`Cuda.download` does).
 """
 
 from std.ffi import _Global
@@ -278,7 +279,7 @@ struct PlanLoad(Copyable):
         self.table = List[Int]()
 
 
-struct Dims(Movable):
+struct Dims(Copyable):
     """A kernel's iteration space after `make_plan` has merged its
     dimensions, before it chooses loops for the CPU: what a GPU kernel is
     generated from."""

@@ -50,7 +50,8 @@ in `docs/python.md`.
   range too (only `t[index]` counts them from the end). It reads the
   elements directly, where tinygrad sums over a one-hot mask.
   `scatter_reduce` does the same, and has only `"sum"`; there is no
-  `scatter`.
+  `scatter`. On the GPU the error comes when a tensor is next read, and
+  only once.
 - **GPT-2 decode attends to the cache rounded up to 64 rows**, masked;
   tinygrad's example masks the whole `MAX_CONTEXT` cache and uses
   symbolic shapes. Both keep shapes fixed across steps for replay.
@@ -75,6 +76,9 @@ in `docs/python.md`.
 - **Long sums of floats are compensated** on the CPU (Kahan's method, above
   256 terms per output), so their error does not grow with their length;
   tinygrad adds in order. Matrix products and the GPU's sums are not.
+- **`scatter_reduce` and the gradient of a lookup** may differ in the last
+  bits from one run to the next on the GPU, where the order of the terms is
+  not fixed.
 - **Integer division and modulo** truncate toward zero, as in C and
   tinygrad; `x / 0` and `x % 0` are 0 for integers rather than
   undefined.

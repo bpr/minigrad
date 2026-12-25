@@ -16,8 +16,6 @@ from minigrad.runtime.cuda import cuda
 from minigrad.runtime.kernel import (
     Instr,
     K_CONST,
-    K_GATHER,
-    K_SCATTER,
     Plan,
     runtime,
 )
@@ -25,6 +23,7 @@ from minigrad.runtime.ptx import (
     THREADS,
     Tiling,
     choose_tiling,
+    computes_indices,
     constant_argument,
     render,
 )
@@ -73,11 +72,24 @@ struct _GpuKernel(Copyable):
     var tiling: Tiling
     var kernel: UInt64
     var combine: UInt64
+    var indexed: Bool
+    """Whether the kernel takes an address to note a bad index at."""
+    var clears: Int
+    """The bytes of the output to fill with zeros first."""
 
-    def __init__(out self, var tiling: Tiling, kernel: UInt64, combine: UInt64):
+    def __init__(
+        out self,
+        var tiling: Tiling,
+        kernel: UInt64,
+        combine: UInt64,
+        indexed: Bool,
+        clears: Int,
+    ):
         self.tiling = tiling^
         self.kernel = kernel
         self.combine = combine
+        self.indexed = indexed
+        self.clears = clears
 
 
 struct _Compiled(Movable):
@@ -105,23 +117,31 @@ comptime _COMPILED = _Global["minigrad_gpu_kernels", _init_compiled]
 
 
 def can_run(plan_id: Int) -> Bool:
-    """Whether the GPU can run a plan: it does not gather or scatter,
-    and its indices fit the 32 bits its GPU kernel would compute them in."""
+    """Whether the GPU can run a plan: its indices fit the 32 bits its GPU
+    kernel would compute them in, and it does not scatter integers narrower
+    than that, which threads cannot add to memory they share."""
     ref plan = runtime()[].plans[plan_id]
-    for ins in plan.instrs:
-        if ins.op == K_GATHER or ins.op == K_SCATTER:
-            return False
+    var scatters = plan.scatter_size >= 0
+    if scatters and plan.dtype.itemsize() < 4:
+        return False
     ref dims = plan.dims
     comptime MOST = (1 << 31) - 1
     var elements = 1
     for s in dims.sizes:
         elements *= s
-    if plan.out_size > MOST or elements // max(plan.out_size, 1) > MOST:
+    # A scatter counts all its elements in one index, others their outputs
+    # in one and the terms of each in another.
+    var outputs = 1 if scatters else max(plan.out_size, 1)
+    if plan.out_size > MOST or elements // outputs > MOST:
         return False
     for l in range(len(dims.offsets)):
         var reach = abs(dims.offsets[l])
         for g in range(len(dims.sizes)):
             reach += abs(dims.strides[l][g]) * dims.sizes[g]
+        # A product, which has no computed indices, has no `loads`.
+        if len(plan.loads) > 0:
+            ref load = plan.loads[l]
+            reach += max(1, abs(load.scale)) * load.limit
         if reach > MOST:
             return False
     return True
@@ -288,6 +308,9 @@ def run_on_gpu(
             tiling^,
             functions[0],
             functions[1] if len(functions) > 1 else 0,
+            computes_indices(plan),
+            plan.out_size * plan.dtype.itemsize() if plan.scatter_size
+            >= 0 else 0,
         )
     ref kernel = compiled[].kernels[plan_id]
     ref tiling = kernel.tiling
@@ -298,6 +321,9 @@ def run_on_gpu(
     for i in range(len(instrs)):
         if instrs[i].op == K_CONST:
             args.append(constant_argument(instrs[i].dtype, instrs[i].a))
+    if kernel.indexed:
+        args.append(gpu[].index_note())
+    gpu[].clear(args[0], kernel.clears)
     if tiling.parts == 1:
         gpu[].launch(kernel.kernel, tiling.blocks(), THREADS, args)
         return

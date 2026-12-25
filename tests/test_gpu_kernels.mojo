@@ -29,6 +29,8 @@ from minigrad.graph import (
     OP_XOR,
     graph,
 )
+from minigrad.jit import MiniJit
+from minigrad.nn import SGD, Embedding
 from minigrad.runtime.cuda import cuda
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
@@ -743,6 +745,244 @@ def test_values_dropped_and_computed_again() raises:
         rt[].schedule_index.clear()
     assert_equal(results[1], results[0])
     assert_true(peaks[1] * 10 < peaks[0] * 9, String(t"{peaks}"))
+    assert_equal(_staged(), staged)
+
+
+def _some_indices(
+    mut r: _Random, shape: List[Int], limit: Int, dt: DT
+) raises -> Tensor:
+    """Indices in `[0, limit)`, on the CPU."""
+    var n = 1
+    for s in shape:
+        n *= s
+    var d = List[Float64]()
+    for _ in range(n):
+        d.append(Float64(r.below(limit)))
+    return Tensor.from_list(d, shape, dt).realize()
+
+
+def _gather_types() -> List[DT]:
+    return [
+        DT.float32,
+        DT.int32,
+        DT.uint8,
+        DT.float64,
+        DT.int64,
+        DT.bfloat16,
+        DT.bool,
+    ]
+
+
+def test_gathers() raises:
+    """Lookups in random views, by element and by row, seen through random
+    views, and reductions of them."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    var r = _Random(5)
+    var types = _gather_types()
+    for trial in range(120):
+        var dt = types[trial % len(types)]
+        var a = _counting([6, 5, 4], DT.int32)
+        a = (a.gt(0.0) if dt.is_bool() else a.cast(dt)).realize()
+        var x = a.to("CUDA").realize()
+        # `_shuffle` adds 1 in places, which a bool cannot take.
+        var below = List[Int]()
+        var above = List[Int]()
+        if not dt.is_bool():
+            for _ in range(r.below(4)):
+                below.append(r.below(1 << 12))
+            for _ in range(r.below(4)):
+                above.append(r.below(1 << 12))
+        var u = _shuffle(r, a, below)
+        var v = _shuffle(r, x, below)
+        var d = r.below(u.ndim())
+        var shape = u.shape()
+        var limit = shape[d]
+        shape[d] = 1 + r.below(9)
+        var stored = shape.copy()
+        if trial % 3 == 0:  # one index for every row
+            for i in range(len(shape)):
+                if i != d:
+                    stored[i] = 1
+        var index_type = DT.int64 if trial % 2 == 0 else DT.int32
+        var i = _some_indices(r, stored, limit, index_type)
+        var j = i.to("CUDA").realize()
+        # An index the kernel computes, counted from the other end.
+        var p = _shuffle(r, u.gather(d, (limit - 1 - i).expand(shape)), above)
+        var q = _shuffle(r, v.gather(d, (limit - 1 - j).expand(shape)), above)
+        var what = String(t"trial {trial}, {below}, {d}, {shape}, {above}")
+        _check(q, p, what)
+        if dt.is_bool():
+            continue
+        for axis in range(p.ndim()):
+            _check(q.sum(axis), p.sum(axis), what + " sum")
+        _check((q - 200).max(), (p - 200).max(), what + " max")
+    # A reduction divided among blocks, whose terms are looked up.
+    var table = _counting([1000, 3], DT.float32)
+    var rows = _some_indices(r, [200000, 1], 1000, DT.int32)
+    var p = table.gather(0, rows.expand([200000, 3]))
+    var q = table.to("CUDA").gather(0, rows.to("CUDA").expand([200000, 3]))
+    _check(q.sum(0), p.sum(0), "many rows")
+    _check(q.sum(), p.sum(), "all of many rows")
+    # An index looked up itself.
+    var short = _some_indices(r, [50], 1000, DT.int64)
+    var t = table.shrink([0, 1000, 0, 1]).reshape(1000)
+    var here = rows.reshape(200000).gather(0, short)
+    var there = rows.to("CUDA").reshape(200000).gather(0, short.to("CUDA"))
+    _check(t.to("CUDA").gather(0, there), t.gather(0, here), "twice")
+    assert_equal(_staged(), staged)
+
+
+def _scatter_add(
+    src: Tensor, dim: Int, index: Tensor, size: Int
+) raises -> Tensor:
+    return Tensor(src.uop().scatter_add(dim, index.uop(), size))
+
+
+def test_scatters() raises:
+    """Sums at computed indices that repeat, into every dimension, in every
+    type. The sums are of whole numbers, so their order does not matter."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    var r = _Random(9)
+    var types: List[DT] = [
+        DT.float32,
+        DT.int32,
+        DT.uint32,
+        DT.float64,
+        DT.int64,
+        DT.uint64,
+        DT.float16,
+        DT.bfloat16,
+    ]
+    for trial in range(120):
+        var dt = types[trial % len(types)]
+        var a = _counting([6, 5, 4], dt)
+        var x = a.to("CUDA").realize()
+        var steps = List[Int]()
+        for _ in range(r.below(4)):
+            steps.append(r.below(1 << 12))
+        var u = _shuffle(r, a, steps)
+        var v = _shuffle(r, x, steps)
+        var d = r.below(u.ndim())
+        var stored = u.shape()
+        if trial % 3 == 0:
+            for i in range(len(stored)):
+                if i != d:
+                    stored[i] = 1
+        var size = 1 + r.below(9)
+        var index_type = DT.int64 if trial % 2 == 0 else DT.int32
+        var i = _some_indices(r, stored, size, index_type)
+        var j = i.to("CUDA").realize()
+        var what = String(t"trial {trial}, {steps}, {d}, {size}")
+        _check(
+            _scatter_add(v * 2, d, (size - 1 - j).expand(v.shape()), size),
+            _scatter_add(u * 2, d, (size - 1 - i).expand(u.shape()), size),
+            what,
+        )
+    # Many threads adding to few places, and to many.
+    for size in [1, 7, 70000]:
+        var a = _counting([100000, 3], DT.float32)
+        var i = _some_indices(r, [100000, 1], size, DT.int32)
+        _check(
+            _scatter_add(
+                a.to("CUDA"), 0, i.to("CUDA").expand([100000, 3]), size
+            ),
+            _scatter_add(a, 0, i.expand([100000, 3]), size),
+            String(t"into {size}"),
+        )
+    assert_equal(_staged(), staged)
+    # Threads cannot add to 8 bits of memory: these run on the CPU.
+    for dt in [DT.int8, DT.uint8]:
+        var a = _counting([40], dt)
+        var i = _some_indices(r, [40], 5, DT.int32)
+        var got = _scatter_add(a.to("CUDA"), 0, i.to("CUDA"), 5).realize()
+        staged += 1
+        assert_equal(_staged(), staged)
+        _check(got, _scatter_add(a, 0, i, 5), "narrow integers")
+
+
+def _message(x: Tensor) -> String:
+    """What reading `x` raises, or nothing."""
+    try:
+        _ = x.tolist()
+    except e:
+        return String(e)
+    return String("")
+
+
+def test_indices_out_of_range() raises:
+    """A bad index raises when a result is next read, once, and leaves the
+    GPU usable."""
+    if not _has_gpu():
+        return
+    var x = _counting([3, 2], DT.float32).to("CUDA").realize()
+    var bad: List[Float64] = [3, -1, 1 << 40]
+    for v in bad:
+        var dt = DT.int32 if v < 100 else DT.int64
+        var i = Tensor.from_list([0, v], [2, 1], dt).to("CUDA").realize()
+        var text = String(t"index {Int(v)} out of range for a dimension of")
+        # The sum first: once a lookup has a result, a sum of it is not one.
+        var results: List[Tensor] = [
+            x.gather(0, i).sum(),
+            x.gather(0, i),
+            x.gather(0, i.expand([2, 2])),
+            _scatter_add(x.shrink([0, 2, 0, 2]), 0, i.expand([2, 2]), 3),
+        ]
+        for t in results:
+            var message = _message(t.realize())
+            assert_true(text + " size 3" in message, message)
+            assert_equal(_message(x), "")
+    # What a pad hides is not looked up.
+    var far = Tensor.from_list([0, 9], [2, 1], DT.int32).to("CUDA").realize()
+    var hidden = x.gather(0, far.expand([2, 2])).shrink([0, 1, 0, 2])
+    assert_equal(_message(hidden.pad([0, 3, 1, 0])), "")
+    # The first of several, whichever kernel is read.
+    var later = Tensor.from_list([8], [1, 1], DT.int32).to("CUDA").realize()
+    var one = x.gather(0, far).realize()
+    var two = x.gather(0, later).realize()
+    var message = _message(two)
+    assert_true("index 9 out of range" in message, message)
+    assert_equal(_message(one), "")
+
+
+def test_embedding() raises:
+    """An embedding trains on the GPU as on the CPU, through a `MiniJit`
+    too."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    var start = _counting([40, 8], DT.float32) * 0.01
+    var results = List[List[Float64]]()
+    for way in range(3):
+        var device = String("CPU") if way == 0 else String("CUDA")
+        var emb = Embedding(40, 8)
+        emb.weight = start.to(device).contiguous().realize().requires_grad_()
+        var opt = SGD([emb.weight], lr=0.5)
+
+        def step(xs: List[Tensor]) raises {imm emb, mut opt} -> List[Tensor]:
+            opt.zero_grad()
+            var loss = (emb(xs[0]) - 1.0).square().sum()
+            loss.backward()
+            opt.step([loss])
+            return [loss]
+
+        var jit = MiniJit()
+        var out = List[Float64]()
+        for t in range(8):
+            var ids: List[Int] = [t, 3, 3, (5 * t + 1) % 40]
+            var xs: List[Tensor] = [Tensor(ids).to(device).realize()]
+            var loss = jit(step, xs)[0] if way == 2 else step(xs)[0]
+            out.append(loss.item())
+        out.extend(emb.weight.tolist())
+        results.append(out^)
+    for way in range(1, 3):
+        assert_equal(len(results[way]), len(results[0]))
+        for k in range(len(results[0])):
+            var off = abs(results[way][k] - results[0][k])
+            assert_true(off <= 1e-5 * (1 + abs(results[0][k])), String(t"{k}"))
     assert_equal(_staged(), staged)
 
 

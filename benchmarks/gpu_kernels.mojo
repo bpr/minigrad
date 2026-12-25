@@ -1,5 +1,5 @@
-"""Times elementwise kernels, reductions, and a convolution on the CPU and
-the GPU, each the best of several runs after the first, which compiles.
+"""Times elementwise kernels, reductions, convolutions, and lookups on the
+CPU and the GPU, each the best of several runs after the first, which compiles.
 
 The activations are larger than the GPU's cache, as in training.
 
@@ -36,8 +36,15 @@ def main() raises:
     var weight = Tensor.randn(64, 64, 3, 3).realize()
     var wide = Tensor.randn(256, 16, 32, 32).realize()
     var few = Tensor.randn(16, 16, 3, 3).realize()
+    # GPT-2's embedding, and a batch of 64 texts of 1,024 tokens.
+    var table = Tensor.randn(50257, 768).realize()
+    var tokens = List[Int]()
+    for i in range(1 << 16):
+        tokens.append(i * 7919 % 50257)
+    var ids = Tensor(tokens).realize()
+    var found = Tensor.randn(1 << 16, 768).realize()
     print("milliseconds (CPU, GPU, ratio); activations 256 x 64 x 32 x 32")
-    for k in range(9):
+    for k in range(11):
         var name = String()
         var times = List[Float64]()
         for device in [Device.CPU, Device.CUDA]:
@@ -48,6 +55,9 @@ def main() raises:
             var w = weight.to(device).realize()
             var im16 = wide.to(device).realize()
             var w16 = few.to(device).realize()
+            var rows = ids.to(device).reshape(1 << 16, 1).expand(1 << 16, 768)
+            var e = table.to(device).realize()
+            var f = found.to(device).realize()
 
             def run() raises {ref name, imm} -> Tensor:
                 if k == 0:
@@ -74,6 +84,13 @@ def main() raises:
                 if k == 7:
                     name = "conv 3 x 3, batch 32"
                     return im.conv2d(w, padding=1)
+                if k == 9:
+                    name = "embedding, 65,536 tokens of width 768"
+                    return e.gather(0, rows)
+                if k == 10:
+                    name = "gradient of that embedding"
+                    var g = f.uop().scatter_add(0, rows.uop(), 50257)
+                    return Tensor(g)
                 name = "conv 3 x 3, 16 channels, batch 256"
                 return im16.conv2d(w16, padding=1)
 

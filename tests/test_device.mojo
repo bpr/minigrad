@@ -186,11 +186,11 @@ def test_host_only() raises:
     _raises_about("put_rows_() works on the CPU only", put)
 
 
-def test_gathers_are_staged() raises:
-    """Lookups and their gradients run on the CPU, on copies, for a
-    tensor on the GPU."""
+def test_lookups() raises:
+    """Lookups and their gradients run where the tensor is."""
     if not _has_gpu():
         return
+    var staged = graph()[].stats.kernels_staged
     var x = _seq([4, 3]).contiguous().realize().requires_grad_()
     var y = _seq([4, 3]).to("CUDA").contiguous().realize().requires_grad_()
     var rows: List[Int] = [2, 0, 2]
@@ -202,6 +202,7 @@ def test_gathers_are_staged() raises:
     assert_true(y.grad().device() == Device.CUDA)
     assert_equal(y.grad().tolist(), x.grad().tolist())
     assert_equal(b.tolist(), a.tolist())
+    assert_equal(graph()[].stats.kernels_staged, staged)
     # The indices have to be there too.
     var there = Tensor(rows)
 

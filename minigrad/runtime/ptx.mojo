@@ -18,6 +18,15 @@ one of two ways, chosen by `choose_tiling`:
 
 Whatever does not depend on the term is computed once, before the loop.
 
+A kernel that scatters runs a thread per element it adds, and the threads
+add to the output, which is zero at first, with atomic instructions. They
+do so in any order, so sums of floats may differ in their last bits from
+one run to the next.
+
+An index that is computed is compared with the size of its dimension
+before it is used. One out of range reads as zero or adds nothing, and is
+noted for `Cuda.download` to raise an error.
+
 Narrow integers are kept in 32-bit registers, extended according to their
 sign, and 16-bit floats as the `float32` of the same value.
 """
@@ -51,7 +60,15 @@ from minigrad.graph import (
     REDUCE_MAX,
     REDUCE_SUM,
 )
-from minigrad.runtime.kernel import Instr, K_CONST, K_LOAD, Plan
+from minigrad.runtime.kernel import (
+    Dims,
+    Instr,
+    K_CONST,
+    K_GATHER,
+    K_LOAD,
+    K_SCATTER,
+    Plan,
+)
 
 comptime THREADS = 256
 """The threads in a block."""
@@ -87,6 +104,11 @@ struct Tiling(Copyable):
 
 def choose_tiling(plan: Plan) -> Tiling:
     """Decides how to divide a plan's work."""
+    if plan.scatter_size >= 0:
+        var elements = 1
+        for s in plan.dims.sizes:
+            elements *= s
+        return Tiling(elements, 1, False, 1, 1)
     var terms = 1
     for g in range(len(plan.dims.sizes)):
         if plan.dims.reduced[g]:
@@ -101,6 +123,21 @@ def choose_tiling(plan: Plan) -> Tiling:
     var chunk = (terms + parts - 1) // parts
     chunk = (chunk + THREADS - 1) // THREADS * THREADS
     return Tiling(outputs, terms, True, (terms + chunk - 1) // chunk, chunk)
+
+
+def computes_indices(plan: Plan) -> Bool:
+    """Whether a plan gathers or scatters.
+
+    Args:
+        plan: The plan.
+
+    Returns:
+        Whether its kernel takes the address `bad_index`.
+    """
+    for ins in plan.instrs:
+        if ins.op == K_GATHER or ins.op == K_SCATTER:
+            return True
+    return False
 
 
 def constant_argument(dt: DT, bits: Int) -> UInt64:
@@ -803,19 +840,35 @@ def _index(
     return r^
 
 
+def _thread_dims(plan: Plan) -> Dims:
+    """The dimensions as the threads divide them. In a scatter each thread
+    has one element of all there are, so none of them count as reduced."""
+    var dims = plan.dims.copy()
+    if plan.scatter_size >= 0:
+        var acc = 1
+        for g in range(len(dims.sizes) - 1, -1, -1):
+            dims.reduced[g] = False
+            dims.out_strides[g] = acc
+            acc *= dims.sizes[g]
+    return dims^
+
+
 def render(plan: Plan, tiling: Tiling) -> String:
     """The PTX of a plan's kernel, `kernel`, and of `combine` if the
     tiling has parts.
 
     `kernel` takes the output's address, the address of each load's
-    buffer, and each constant in order (`constant_argument`), all as 64
-    bits. `combine` takes the output's address and that of the parts.
+    buffer, each constant in order (`constant_argument`), and, if
+    `computes_indices`, the address for a bad index (`Cuda.index_note`),
+    all as 64 bits. `combine` takes the output's address and that of the
+    parts.
     """
     var w = _Renderer()
-    ref dims = plan.dims
+    var dims = _thread_dims(plan)
     var ng = len(dims.sizes)
     var dt = plan.dtype
-    var reducing = plan.reduce_op >= 0
+    var scattering = plan.scatter_size >= 0
+    var reducing = plan.reduce_op >= 0 and not scattering
     var folds = tiling.terms > 1 or reducing
 
     var head = String(
@@ -827,6 +880,8 @@ def render(plan: Plan, tiling: Tiling) -> String:
     for i in range(len(plan.instrs)):
         if plan.instrs[i].op == K_CONST:
             head += String(t", .param .u64 c{i}")
+    if computes_indices(plan):
+        head += ", .param .u64 bad_index"
     head += ") {\n"
 
     # Which output element, and where its terms start.
@@ -912,10 +967,39 @@ def render(plan: Plan, tiling: Tiling) -> String:
         if ins.op == K_LOAD:
             var level = 0
             values.append(
-                _render_load(w, plan, ins, indices, out_index, term, level)
+                _render_load(
+                    w, dims, ins.a, ins.dtype, indices, out_index, level
+                )
             )
             levels.append(level)
             continue
+        if ins.op == K_GATHER:
+            var level = levels[ins.a]
+            ref load = plan.loads[ins.b]
+            var by = _ComputedIndex(
+                values[ins.a], ins.src_dtype, load.scale, load.limit
+            )
+            values.append(
+                _render_load(
+                    w, dims, ins.b, ins.dtype, indices, out_index, level, by^
+                )
+            )
+            levels.append(level)
+            continue
+        if ins.op == K_SCATTER:
+            _render_scatter(
+                w,
+                plan,
+                indices,
+                values[ins.a],
+                _ComputedIndex(
+                    values[ins.b],
+                    ins.src_dtype,
+                    plan.scatter_scale,
+                    plan.scatter_size,
+                ),
+            )
+            return head + w.declarations() + w.before + "done: ret;\n}\n"
         var level = levels[ins.a]
         if ins.b >= 0:
             level = max(level, levels[ins.b])
@@ -1011,22 +1095,110 @@ def render(plan: Plan, tiling: Tiling) -> String:
     return text^
 
 
-def _render_load(
+@fieldwise_init
+struct _ComputedIndex(Copyable):
+    """An index the kernel computed."""
+
+    var value: String
+    """The register that holds it."""
+    var dtype: DT
+    """`int32` or `int64`."""
+    var scale: Int
+    """Elements per step of the index."""
+    var limit: Int
+    """The number of indices there are."""
+
+
+@fieldwise_init
+struct _CheckedIndex(Copyable):
+    """An index after the comparison with its limit."""
+
+    var valid: String
+    """The predicate that holds if the index is needed and in range."""
+    var value: String
+    """The index, an int32 if `valid`."""
+
+
+def _check_index(
+    mut w: _Renderer, l: Int, by: _ComputedIndex, needed: String
+) -> _CheckedIndex:
+    """Code comparing an index with its limit and noting one out of range,
+    unless the predicate `needed` (if any) does not hold."""
+    var wide = by.dtype.itemsize() == 8
+    # As an unsigned number, a negative index is a large one.
+    var valid = w.reg(_PRED)
+    var bad = w.reg(_PRED)
+    w.put(
+        l,
+        String(
+            t"setp.lt{'.and' if needed else ''}.u{64 if wide else 32}"
+            t" {valid}|{bad}, {by.value}, {by.limit}"
+            t"{', ' if needed else ''}{needed};"
+        ),
+    )
+    var index = by.value
+    if wide:
+        index = w.op(l, _R32, "cvt.u32.u64", by.value)
+    # The first thread to find the note empty writes it. The label is unique,
+    # as every check uses new predicates.
+    var on = String(t"checked{w.counts[_PRED]}")
+    w.put(l, String(t"@!{bad} bra {on};"))
+    var note = w.op(l, _R64, "ld.param.u64", "[bad_index]")
+    var before = w.op(
+        l, _R64, "atom.global.cas.b64", String(t"[{note}], 0, {by.limit + 1}")
+    )
+    var late = w.op(l, _PRED, "setp.ne.u64", before + ", 0")
+    w.put(l, String(t"@{late} bra {on};"))
+    var whole = by.value
+    if not wide:
+        whole = w.op(l, _R64, "cvt.s64.s32", by.value)
+    w.put(l, String(t"st.global.s64 [{note}+8], {whole};\n{on}:"))
+    return _CheckedIndex(valid^, index^)
+
+
+def _render_scatter(
     mut w: _Renderer,
     plan: Plan,
-    ins: Instr,
+    indices: List[String],
+    value: String,
+    by: _ComputedIndex,
+):
+    """Code adding a thread's value to the output."""
+    var dt = plan.dtype
+    var checked = _check_index(w, 0, by, "")
+    var at = w.op(0, _R32, "mul.lo.s32", String(t"{checked.value}, {by.scale}"))
+    for g in range(len(plan.dims.sizes)):
+        if not plan.dims.reduced[g]:
+            at = w.op(
+                0,
+                _R32,
+                "mad.lo.s32",
+                String(t"{indices[g]}, {plan.dims.out_strides[g]}, {at}"),
+            )
+    var out_base = w.op(0, _R64, "ld.param.u64", "[out]")
+    var to = w.address(0, out_base, at, dt.itemsize())
+    # Integers wrap, so their sign does not matter.
+    var ty = _type(dt) if dt.is_float() else String(t"u{8 * dt.itemsize()}")
+    w.put(0, String(t"@{checked.valid} red.global.add.{ty} [{to}], {value};"))
+
+
+def _render_load(
+    mut w: _Renderer,
+    dims: Dims,
+    n: Int,
+    dt: DT,
     indices: List[String],
     out_index: String,
-    term: String,
     mut level: Int,
+    by: Optional[_ComputedIndex] = None,
 ) -> String:
-    """Code reading a load. Sets `level` to 1 if it depends on the term."""
-    ref dims = plan.dims
-    var n = ins.a
-    var dt = ins.dtype
+    """Code reading load `n`, of type `dt`, moved by the index `by` (if
+    any), which is computed at `level`. Sets `level` to 1 if the value
+    depends on the term."""
     var ng = len(dims.sizes)
     if dims.zero[n]:
         var zero = _float(_type(dt), 0.0) if dt.is_float() else String("0")
+        level = 0
         return w.op(0, _kind(dt), _move(dt), zero)
     # Read in the output's own order, the output's index will do.
     var in_order = True
@@ -1076,6 +1248,15 @@ def _render_load(
                     l, _PRED, "and.pred", String(t"{inside_mask}, {valid}")
                 )
             inside_mask = valid
+    if case .some(computed) = by:
+        var checked = _check_index(w, level, computed, inside_mask)
+        inside_mask = checked.valid
+        index = w.op(
+            level,
+            _R32,
+            "mad.lo.s32",
+            String(t"{checked.value}, {computed.scale}, {index}"),
+        )
     var base = w.op(0, _R64, "ld.param.u64", String(t"[in{n}]"))
     var at = w.address(level, base, index, dt.itemsize())
     return w.load(level, dt, at, inside_mask)

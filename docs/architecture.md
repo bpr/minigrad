@@ -76,8 +76,8 @@ merged dimensions before loops are chosen for the CPU. `runtime/ptx.mojo`
 writes the text, and `runtime/gpu.mojo` compiles it on a plan's first run
 and keeps it. Large `float32` products take the kernel of
 `runtime/contraction.mojo` instead, which reads the plan's offset tables.
-A kernel whose indices do not fit in 32 bits runs on the
-CPU, on copies (`Stats.kernels_staged`).
+A kernel whose indices do not fit in 32 bits, or that scatters 8 or 16-bit
+integers, runs on the CPU, on copies (`Stats.kernels_staged`).
 
 The devices agree up to rounding, not to the bit: sums add in another
 order, and `exp`, `log`, `sin`, and `pow` are other approximations (`exp`
@@ -227,6 +227,11 @@ includes an index: its program ends in an instruction that adds a block
 to the output there. Threads split the dimensions other than the indexed
 one, each walking all the indices, so no two add to the same element and
 the order of a sum's terms is fixed.
+
+On the GPU a gather is a load with one more condition. A scatter has a
+thread for each element it adds, and they add with atomic instructions, in
+no fixed order. A GPU kernel cannot raise, so it notes a bad index in GPU
+memory, and the next copy to the CPU raises.
 
 Pushing a pad down to the loads is right only if every operation in
 between keeps zeros zero: the masked loads read 0, so the kernel
