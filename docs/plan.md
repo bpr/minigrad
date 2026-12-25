@@ -57,8 +57,7 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
    - `gather` as a lazy, differentiable primitive, designed in
      [gather.md](gather.md). `Tensor.gather` and `scatter_reduce` work
      and have gradients, on both devices, and `take_rows`, `t[index]`,
-     and `nn.Embedding` are built on them, in Mojo and in Python. Left:
-     to run and time the GPU's kernels on a GPU.
+     and `nn.Embedding` are built on them, in Mojo and in Python.
    - Slicing with steps and `__getitem__` with ranges; `cumsum`;
      `multinomial`.
 2. **Host work per step** is mostly gone where it matters: schedules
@@ -90,7 +89,12 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
    ResNet-18 step takes 0.22 s, 15 times less than on the CPU, and
    PyTorch 0.15 s in the same precision. Next: `bfloat16` arithmetic and
    tensor cores.
-5. **The benchmark matrix** of the brief: PyTorch (eager and compiled),
+5. **Several GPUs**, to match tinygrad (`Tensor.shard`) and PyTorch
+   (`DistributedDataParallel`, `FullyShardedDataParallel`). After
+   `bfloat16` and tensor cores, which promise more on one GPU than a second
+   GPU can add; sooner if a model does not fit on one. The steps are in
+   [gpu-plan.md](../gpu-plan.md), "Several GPUs".
+6. **The benchmark matrix** of the brief: PyTorch (eager and compiled),
    llama.cpp, and MAX as comparators; vision models; dynamic shapes;
    memory.
 

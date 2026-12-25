@@ -328,6 +328,11 @@ that runs nothing (the lowest limit that was tried and worked is given;
 | `image_jepa`, 256 | 2,393 | 4,166 | 2,902 | 2,800 |
 | `video_jepa`, 64 | 34,969 | 37,964 | 39,866 | 37,800 |
 
+On an A10, giving a page memory or moving it takes about 0.07 ms, and a
+tensor whose pages are there under 2 µs. So `ac_video_jepa`'s step at a
+batch of 384 takes 0.73 s without a limit, 0.87 with one of 11,000 MiB, and
+1.08 with one of 9,400; its loss is the same.
+
 A driver that cannot move pages gets a request for each tensor instead,
 which is slow.
 

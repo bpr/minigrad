@@ -137,9 +137,9 @@ another text format and driver binding.
 5. **Results will differ from the CPU in the last bits.** Sums are
    grouped differently. Tests of the GPU need tolerances, and "the same
    bits at any thread count" becomes a promise about the CPU only.
-6. **Memory is scarcer.** The pool keeps 2 GB of freed buffers in exact
-   size classes. A 16 GB card needs its own limit, and has to empty the
-   pool and retry when an allocation fails.
+6. **Memory is scarcer.** The CPU's pool keeps 2 GB of freed buffers in
+   exact size classes. A 16 GB card needs its own limit and an allocator
+   that wastes less. Done: pages that move (`docs/architecture.md`).
 
 ## The hard part: products and convolutions
 
@@ -295,7 +295,7 @@ Each step ends with something that can be tested against the CPU.
    Of the step's 0.22 s, 136 contractions take 142 ms, 1,147 other
    kernels about 57, limited by the card's memory, and the rest is
    scheduling and launching. The run held at most 8.7 GB of the card, where
-   PyTorch's step peaks at 3.3.
+   PyTorch's step peaks at 3.3. (Before memory came in pages.)
    **Narrow products** (2026-12-23). On an RTX 3050 Laptop, plain reductions
    did 80 billion multiply-adds a second whatever their shape, and tiles
    800 to 1,800 for C of 32 or more columns, so the convolutions of 16
@@ -303,7 +303,9 @@ Each step ends with something that can be tested against the CPU.
    to 31 columns and 64 or more terms now run in tiles too. Their kernel
    used to spill registers, as `ptxas -v` shows; slices of 8 terms instead
    of 16 stopped that. Its results are checked, in an interpreter of PTX on
-   the CPU, but its speed is not measured yet.
+   the CPU. On an A10 (2026-12-25), `ac_video_jepa`'s step at a batch of
+   64 went from 0.27 to 0.17 s; those of `image_jepa` and `video_jepa` changed
+   by less than 4%.
 6. **What the measurements ask for.** Likely candidates: fusing the
    elementwise tail of a reduction (worth little on the CPU, more where
    each pass goes to memory), random numbers on the device, `bfloat16`
@@ -313,6 +315,38 @@ Step 5 decided whether the backend is worth having, so a prototype of it
 came first (above). The optional MAX package comes next only if it is to
 fill the gap to PyTorch: that gap is mostly tensor cores and `bfloat16`,
 which PTX and cuDNN offer without MAX, and memory.
+
+## Several GPUs
+
+Today there is one: `Device.CUDA` is the first, and `cuda()` its only state.
+The goal is what tinygrad and PyTorch offer. In order, each step useful by
+itself:
+
+1. **Numbered devices.** `Device` gets an index, "CUDA:1" as in both.
+   Memory, compiled kernels, and the note of a bad index become one per GPU.
+   The driver ties a context to a thread, so each call has to select its own
+   first. `to` copies from GPU to GPU without passing through the CPU. A
+   schedule may then hold kernels of several devices; launches do not wait,
+   so one thread can keep all of them busy.
+2. **A copy of the model on each GPU** (PyTorch's
+   `DistributedDataParallel`). Each takes a part of the batch, and the
+   gradients are summed over the GPUs before the optimizer's step.
+   Normalization over a batch, and losses that compare its samples, as
+   mojepa's do, see only their part unless they are summed too: decide this
+   per layer, as PyTorch does with `SyncBatchNorm`.
+3. **`Tensor.shard(devices, axis)`** (tinygrad). A tensor is split along an
+   axis or copied to every device, and each operation works out how its
+   result is split. tinygrad does this as a rewrite of the graph, in about
+   330 lines (`schedule/multi.py`, `schedule/allreduce.py`). minigrad's
+   builders would do it as nodes are made. It includes step 2 as a special
+   case, and allows models larger than one GPU, which is what PyTorch's
+   `FullyShardedDataParallel` is for.
+4. **Faster sums**: in a ring, or all to all, from 3 GPUs on.
+5. **Several machines** (PyTorch, over NCCL). tinygrad also has some of it.
+   Not planned until someone needs it.
+
+To test it without GPUs, the stand-in driver can pretend to have several.
+Modal rents machines with up to 8.
 
 ## When
 
