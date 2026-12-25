@@ -160,6 +160,10 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
   where every chunk would pack all of A (a transposed A): there the
   repeated packing cost more than preemption did (512 / 512 MLP step
   1.0 to 0.9 ms).
+- **Fewer threads whenever jobs lose time**, without comparing: right
+  beside programs of the same priority (12 of them on 16 hardware threads:
+  4.9 to 1.3 s for a mojepa plan), but twice as slow as all threads beside
+  low-priority ones, such as a build under `nice`. So the pool measures.
 - **Packing buffers kept per pool thread** (instead of `gemm`
   allocating them per call): not built, as measurement showed nothing to
   gain. glibc reuses the freed blocks, so steady-state steps fault no

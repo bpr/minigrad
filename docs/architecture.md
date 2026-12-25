@@ -525,6 +525,16 @@ thread the system preempts delays only its chunk; except when A must be
 packed (its terms not consecutive, as in a weight gradient), since each
 column chunk packs all of A: then one chunk per thread.
 
+Other programs can still make a job wait for its last thread, for the 3 ms
+that Linux usually lets a program run at a time; a planning round of mojepa
+is 720 jobs of 15 to 170 µs. Three things limit that. The caller sleeps if
+the last tasks take long, instead of keeping a processor from them. The
+caller and the pool's threads ask for turns of 0.1 ms (`sched_setattr`, which
+needs no rights and leaves their share of the processors the same). And when
+jobs lose time, `_account` tries other numbers of threads now and then and
+uses the one that gets the most done; on a machine that is not busy that is
+always all of them.
+
 **Lower-precision weights.** Decode reads every weight once per token,
 so storing them in fewer bytes is the largest lever left. There is no
 quantized-matmul kernel and no weight format: a weight stored as

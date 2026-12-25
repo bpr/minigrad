@@ -252,7 +252,9 @@ Design points that span several files:
   batched products, and block kernels of 32K loop elements or more. Jobs
   are split into several chunks per thread where that costs nothing, so
   one preempted thread holds up only a small share. Chunks never split
-  one output's sum, so results do not depend on the thread count.
+  one output's sum, so results do not depend on the thread count, which
+  the pool lowers by itself while other programs keep the processors busy
+  (`threads_in_use`). Time CPU code on an idle machine.
 
 ## Mojo traps this project has hit
 
