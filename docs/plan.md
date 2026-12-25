@@ -89,7 +89,7 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
    and reductions are done, and so is the contraction kernel: mojepa's
    ResNet-18 step takes 0.22 s, 15 times less than on the CPU, and
    PyTorch 0.15 s in the same precision. Next: `bfloat16` arithmetic and
-   tensor cores, and memory held.
+   tensor cores.
 5. **The benchmark matrix** of the brief: PyTorch (eager and compiled),
    llama.cpp, and MAX as comparators; vision models; dynamic shapes;
    memory.
@@ -164,6 +164,12 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
   beside programs of the same priority (12 of them on 16 hardware threads:
   4.9 to 1.3 s for a mojepa plan), but twice as slow as all threads beside
   low-priority ones, such as a build under `nice`. So the pool measures.
+- **GPU memory kept by exact size** (the first pool): up to 3 times what
+  the tensors needed, as a training step frees many sizes and asks for
+  others. Replaced by pages (`docs/architecture.md`). Simulated on the
+  requests of nine training runs and not built: segments that are split and
+  joined, as in PyTorch's default allocator (up to 2.2 times), and best fit
+  instead of first fit in one range (up to 1.6 against 1.4).
 - **Packing buffers kept per pool thread** (instead of `gemm`
   allocating them per call): not built, as measurement showed nothing to
   gain. glibc reuses the freed blocks, so steady-state steps fault no

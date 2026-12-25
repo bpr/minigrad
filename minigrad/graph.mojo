@@ -751,8 +751,8 @@ struct Graph(Movable):
             try:
                 cuda()[].free(UInt64(Int(ptr)), size)
             except e:
-                # The driver refuses only after a failure it has already
-                # reported, or for memory that was never its own.
+                # Only a driver that cannot move pages is asked at all, and
+                # it refuses only after a failure it has already reported.
                 print("minigrad: GPU memory not freed:", e)
             return
         if self.pool_bytes + size > POOL_LIMIT_BYTES:

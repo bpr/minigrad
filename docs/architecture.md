@@ -306,6 +306,31 @@ used least recently, until the pool and the buffers in use are together no
 larger than those in use have been at their peak (or the pool is below
 `POOL_KEEP_BYTES`).
 
+On the GPU memory is scarcer, and is not kept by size. `Cuda` reserves a
+range of addresses and puts memory behind it in pages of 2 MiB, where there
+are tensors. `Arena` (`runtime/arena.mojo`) puts each tensor at the lowest
+address with room, and joins free space that is adjacent. When a tensor
+needs pages and the program may hold no more, idle ones are moved from
+where they are to where they are needed, so free memory in many pieces is
+as good as in one. The program has to wait for the GPU before it moves
+pages, so it does that only when memory runs out. Memory goes back to the
+driver only through `Cuda.empty_pool`.
+
+Held for training steps of mojepa's models, in MiB, measured with a driver
+that runs nothing (the lowest limit that was tried and worked is given;
+"before" is a pool by size, up to 2 GB):
+
+| Model and batch | Tensors at their peak | Before | Now | Now, with a limit |
+|---|---|---|---|---|
+| `ac_video_jepa`, 32 | 736 | 2,310 | 1,108 | 830 |
+| `ac_video_jepa`, 384 | 8,345 | 11,010 | 12,430 | 9,400 |
+| `image_jepa`, 128 | 1,304 | 2,410 | 1,534 | 1,400 |
+| `image_jepa`, 256 | 2,393 | 4,166 | 2,902 | 2,800 |
+| `video_jepa`, 64 | 34,969 | 37,964 | 39,866 | 37,800 |
+
+A driver that cannot move pages gets a request for each tensor instead,
+which is slow.
+
 ### Schedules are cached by structure
 
 A training loop or a decode loop builds a graph of the same structure

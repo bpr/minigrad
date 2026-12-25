@@ -101,7 +101,8 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | `minigrad/runtime/ptx.mojo` | Writes a plan's kernel as PTX: elementwise and reductions |
 | `minigrad/runtime/contraction.mojo` | PTX for matrix products and convolutions, in tiles |
 | `minigrad/runtime/gpu.mojo` | Compiles GPU kernels, one for each plan, and launches them |
-| `minigrad/runtime/cuda.mojo` | The GPU through `libcuda`: memory and its pool, copies, compiling and launching PTX |
+| `minigrad/runtime/cuda.mojo` | The GPU through `libcuda`: memory in pages, copies, compiling and launching PTX |
+| `minigrad/runtime/arena.mojo` | Where each GPU tensor goes in the range of addresses; needs no GPU |
 | `minigrad/runtime/pool.mojo` | The persistent thread pool: `run_parallel[task](ctx, n)` |
 | `minigrad/tensor.mojo` | `Tensor`: the user API |
 | `minigrad/nn/` | Layers (`Linear`, `Embedding`, `Conv2d`, `BatchNorm`, `LayerNorm`) and optimizers (`SGD`, `Adam`, `AdamW`) |

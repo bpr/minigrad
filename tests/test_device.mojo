@@ -361,12 +361,11 @@ def test_memory_is_returned() raises:
         var x = Tensor.full([MIB], Float64(i)).to("CUDA").realize()
         assert_equal(x.sum().item(), Float64(i * MIB))
         peak = max(peak, gpu[].allocated)
-    # One tensor at a time, from the pool: not twenty.
+    # One tensor at a time, in the same memory: not twenty.
     assert_true(peak - before < 12 * MIB, String(peak - before))
     assert_equal(graph()[].live_buffers(), live)
     gpu[].empty_pool()
     assert_equal(gpu[].allocated, before)
-    assert_equal(gpu[].pool_bytes, 0)
 
 
 def test_memory_limit() raises:
@@ -381,6 +380,71 @@ def test_memory_limit() raises:
     assert_equal(x.sum().item(), Float64(MIB))
     assert_true(gpu[].allocated_peak >= gpu[].allocated)
     assert_true(gpu[].allocated_peak >= 4 * MIB)
+
+
+def test_pages_move() raises:
+    """Memory that is free in pieces serves an allocation larger than any
+    of them, and what is in use keeps its values."""
+    if not _has_gpu() or cuda()[].base == 0:
+        return
+    var gpu = cuda()
+    gpu[].empty_pool()
+    var limit = gpu[].limit
+    gpu[].limit = gpu[].allocated + 66 * MIB
+    var moved = gpu[].pages_moved
+    var tensors = List[Tensor]()
+    for i in range(8):  # 8 MiB each
+        tensors.append(Tensor.full([2 * MIB], Float64(i)).to("CUDA").realize())
+    assert_equal(gpu[].pages_moved, moved)
+    for i in range(6, -1, -2):
+        _ = tensors.pop(i)
+    # Half of what is free, which is in pieces of 8 MiB.
+    var large = Tensor.arange(4 * MIB).to("CUDA").realize()
+    assert_true(gpu[].pages_moved > moved, "nothing was moved")
+    assert_true(gpu[].allocated <= gpu[].limit)
+    for i in range(4):
+        var x = tensors[i]
+        assert_equal(x.min().item(), Float64(2 * i + 1))
+        assert_equal(x.max().item(), Float64(2 * i + 1))
+    assert_equal(
+        (large - Tensor.arange(4 * MIB).to("CUDA")).abs().max().item(), 0
+    )
+    gpu[].limit = limit
+
+
+def test_pages_move_often() raises:
+    """Tensors of many sizes, made by kernels, come and go in little more
+    memory than they need."""
+    if not _has_gpu() or cuda()[].base == 0:
+        return
+    var gpu = cuda()
+    gpu[].empty_pool()
+    var limit = gpu[].limit
+    gpu[].limit = gpu[].allocated + 80 * MIB
+    var moved = gpu[].pages_moved
+    var tensors = List[Tensor]()
+    var values = List[Int]()
+    var elements = 0
+    var state = 1
+    for i in range(120):
+        state = state * 1103515245 % 2147483647
+        var size = 1000 + state % (2 * MIB)
+        while elements + size > 16 * MIB:  # 64 of the 80 MiB
+            var k = state % len(tensors)
+            elements -= tensors[k].numel()
+            _ = tensors.pop(k)
+            _ = values.pop(k)
+        var ones = Tensor.full([1], 1.0).to("CUDA").realize()
+        tensors.append((ones.expand([size]) * Float64(i)).realize())
+        values.append(i)
+        elements += size
+        if i % 40 == 39:
+            for k in range(len(tensors)):
+                var x = tensors[k]
+                assert_equal(x.min().item(), Float64(values[k]))
+                assert_equal(x.max().item(), Float64(values[k]))
+    assert_true(gpu[].pages_moved > moved, "nothing was moved")
+    gpu[].limit = limit
 
 
 def test_out_of_memory() raises:
@@ -399,8 +463,7 @@ def test_out_of_memory() raises:
     var live = graph()[].live_buffers()
     _raises_about("out of GPU memory", too_much)
     assert_equal(graph()[].live_buffers(), live)
-    # What is freed goes to the pool, in sizes of its own: an allocation
-    # of another size has to empty it.
+    # What is freed can become part of something larger.
     _ = kept^
     var x = Tensor.full([2 * MIB], 1.0).to("CUDA").realize()
     assert_equal(x.sum().item(), Float64(2 * MIB))

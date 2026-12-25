@@ -13,11 +13,12 @@ from std.ffi import _Global, OwnedDLHandle
 from std.os import abort, getenv
 
 from minigrad.graph import BytePtr
+from minigrad.runtime.arena import Arena
 
 comptime MIB = 1 << 20
 
-comptime CUDA_POOL_BYTES = 2048 * MIB
-"""Freed GPU memory kept for reuse before it goes back to the driver."""
+comptime CUDA_PAGE_BYTES = 2 * MIB
+"""The memory requested from the driver at a time. It allows no less."""
 
 comptime CUDA_RESERVE_BYTES = 512 * MIB
 """GPU memory always left to other programs: the card may be driving the
@@ -34,11 +35,16 @@ struct Cuda(Movable):
     """The first GPU: its memory, and kernels compiled from PTX."""
 
     var lib: OwnedDLHandle
-    var pool: Dict[Int, List[UInt64]]
-    """Freed allocations by size, reused by `alloc`."""
-    var pool_bytes: Int
+    var arena: Arena
+    """Where each allocation is, counted from `base`."""
+    var base: UInt64
+    """The first of the addresses reserved for allocations. Zero if the
+    driver cannot move pages: then each allocation is the driver's own."""
+    var pages_moved: Int
+    """How many pages were taken from where they were idle to where one was
+    missing. The program waits for the GPU each time it moves some."""
     var allocated: Int
-    """Bytes held from the driver, those in `pool` included."""
+    """Bytes held from the driver, including what no tensor uses now."""
     var allocated_peak: Int
     """The most `allocated` has been."""
     var limit: Int
@@ -65,8 +71,9 @@ struct Cuda(Movable):
             self.lib = OwnedDLHandle("libcuda.so.1")
         except:
             raise Error("no NVIDIA driver: cannot open libcuda.so.1")
-        self.pool = Dict[Int, List[UInt64]]()
-        self.pool_bytes = 0
+        self.arena = Arena(0, CUDA_PAGE_BYTES)
+        self.base = 0
+        self.pages_moved = 0
         self.allocated = 0
         self.allocated_peak = 0
         self.limit = 0
@@ -90,14 +97,9 @@ struct Cuda(Movable):
             self.lib.call["cuCtxSetCurrent", Int32](context[0]),
             "cuCtxSetCurrent",
         )
-        var count = List[Int32](length=1, fill=0)
-        self._check(
-            self.lib.call["cuDeviceGetAttribute", Int32](
-                count.unsafe_ptr(), Int32(16), device[0]
-            ),
-            "cuDeviceGetAttribute",
-        )
-        self.processors = Int(count[0])
+        self.processors = self._attribute(16, device[0])
+        if self._attribute(102, device[0]) != 0:
+            self._reserve()
         var mib = getenv("MINIGRAD_CUDA_MEMORY")
         if mib:
             self.limit = atol(mib) * MIB
@@ -111,82 +113,258 @@ struct Cuda(Movable):
             raise Error("no NVIDIA GPU: the driver found no device")
         raise Error(t"{what} failed with CUDA error {code}")
 
+    def _attribute(self, which: Int32, device: Int32) raises -> Int:
+        """A property of a device, by its number in `CUdevice_attribute`."""
+        var value = List[Int32](length=1, fill=0)
+        self._check(
+            self.lib.call["cuDeviceGetAttribute", Int32](
+                value.unsafe_ptr(), which, device
+            ),
+            "cuDeviceGetAttribute",
+        )
+        return Int(value[0])
+
     # ---- memory
 
-    def free_memory(self) raises -> Int:
-        """The bytes of GPU memory no program holds."""
+    def _reserve(mut self) raises:
+        """Reserves addresses for allocations: several times the memory
+        there is, since free space between blocks takes addresses too."""
+        var size = 4 * self._memory()[1] // CUDA_PAGE_BYTES * CUDA_PAGE_BYTES
+        var base = List[UInt64](length=1, fill=0)
+        self._check(
+            self.lib.call["cuMemAddressReserve", Int32](
+                base.unsafe_ptr(),
+                UInt64(size),
+                UInt64(CUDA_PAGE_BYTES),
+                UInt64(0),
+                UInt64(0),
+            ),
+            "cuMemAddressReserve",
+        )
+        self.arena = Arena(size, CUDA_PAGE_BYTES)
+        self.base = base[0]
+
+    def _memory(self) raises -> List[Int]:
+        """The bytes of GPU memory no program holds, and all there are."""
         var sizes = List[Int](length=2, fill=0)
         var p = Int(sizes.unsafe_ptr())
         self._check(
             self.lib.call["cuMemGetInfo_v2", Int32](p, p + 8), "cuMemGetInfo"
         )
-        var free = sizes[0]
-        _ = sizes^  # reached only through its address
-        return free
+        return sizes^
+
+    def free_memory(self) raises -> Int:
+        """The bytes of GPU memory no program holds."""
+        return self._memory()[0]
+
+    def _room(self) raises -> Int:
+        """The bytes this program may still ask the driver for."""
+        return max(
+            0,
+            min(
+                self.limit - self.allocated,
+                self.free_memory() - CUDA_RESERVE_BYTES,
+            ),
+        )
 
     def alloc(mut self, size: Int) raises -> UInt64:
         """Allocates `size` bytes of uninitialized GPU memory.
+
+        Args:
+            size: The bytes, more than 0.
 
         Returns:
             Its address, which only the GPU can read.
 
         Raises:
-            If there is not enough memory, even after giving back what
-            the pool holds.
+            If there is not enough memory, counting what is held and idle.
         """
-        if size in self.pool and len(self.pool[size]) > 0:
-            self.pool_bytes -= size
-            return self.pool[size].pop()
-        for attempt in range(2):
-            var room = self.allocated + size <= self.limit and (
-                self.free_memory() - size >= CUDA_RESERVE_BYTES
+        if self.base == 0:
+            return self._alloc_apart(size)
+        guard case .some(start) = self.arena.take(size) else:
+            raise self._out_of_memory(size)
+        var missing = self.arena.missing(start, size)
+        if len(missing) > 0:
+            try:
+                self._fill(missing, size)
+            except e:
+                self.arena.give(start, size)
+                raise e^
+        return self.base + UInt64(start)
+
+    def free(mut self, address: UInt64, size: Int) raises:
+        """Takes back memory from `alloc(size)`. Kernels already started
+        may still use it: those that write to it next run after them.
+
+        Args:
+            address: What `alloc` returned.
+            size: The size it was given.
+
+        Raises:
+            If the driver refuses.
+        """
+        if self.base == 0:
+            self._check(
+                self.lib.call["cuMemFree_v2", Int32](address), "cuMemFree"
             )
-            if room:
-                var address = List[UInt64](length=1, fill=0)
-                var code = self.lib.call["cuMemAlloc_v2", Int32](
-                    address.unsafe_ptr(), UInt64(size)
-                )
-                if code == 0:
-                    self.allocated += size
-                    self.allocated_peak = max(
-                        self.allocated_peak, self.allocated
-                    )
-                    return address[0]
-                if code != _OUT_OF_MEMORY:
-                    self._check(code, "cuMemAlloc")
-            if attempt == 0:
-                self.empty_pool()
-        raise Error(
+            self.allocated -= size
+            return
+        self.arena.give(Int(address - self.base), size)
+
+    def empty_pool(mut self) raises:
+        """Gives the memory that no tensor uses back to the driver."""
+        var idle = self.arena.idle(len(self.arena.pages))
+        if len(idle) == 0:
+            return
+        self.wait()
+        for page in idle:
+            self._check(
+                self.lib.call["cuMemRelease", Int32](self._unmap(page)),
+                "cuMemRelease",
+            )
+            self.allocated -= CUDA_PAGE_BYTES
+
+    def _alloc_apart(mut self, size: Int) raises -> UInt64:
+        """`alloc` for a driver that cannot move pages. It is slow, as the
+        driver waits for the GPU when memory is freed."""
+        if size > self._room():
+            raise self._out_of_memory(size)
+        var address = List[UInt64](length=1, fill=0)
+        var code = self.lib.call["cuMemAlloc_v2", Int32](
+            address.unsafe_ptr(), UInt64(size)
+        )
+        if code == _OUT_OF_MEMORY:
+            raise self._out_of_memory(size)
+        self._check(code, "cuMemAlloc")
+        self._count(size)
+        return address[0]
+
+    def _count(mut self, size: Int):
+        """Adds to the bytes held."""
+        self.allocated += size
+        self.allocated_peak = max(self.allocated_peak, self.allocated)
+
+    def _out_of_memory(self, size: Int) raises -> Error:
+        return Error(
             t"out of GPU memory: {size // MIB} MiB asked for,"
-            t" {self.allocated // MIB} MiB in use by this program, which may"
+            t" {self.allocated // MIB} MiB held by this program, which may"
             t" hold {self.limit // MIB} (set by MINIGRAD_CUDA_MEMORY),"
             t" {self.free_memory() // MIB} MiB free, of which"
             t" {CUDA_RESERVE_BYTES // MIB} are kept for other programs"
         )
 
-    def free(mut self, address: UInt64, size: Int) raises:
-        """Takes back memory from `alloc(size)`, for reuse or for the
-        driver."""
-        if self.pool_bytes + size > CUDA_POOL_BYTES:
-            self._release(address, size)
-            return
-        if size not in self.pool:
-            self.pool[size] = List[UInt64]()
-        self.pool[size].append(address)
-        self.pool_bytes += size
+    # ---- pages
 
-    def empty_pool(mut self) raises:
-        """Gives the pool's memory back to the driver."""
-        var pool = self.pool^
-        self.pool = Dict[Int, List[UInt64]]()
-        self.pool_bytes = 0
-        for entry in pool.items():
-            for address in entry.value:
-                self._release(address, entry.key)
+    def _fill(mut self, missing: List[Int], size: Int) raises:
+        """Puts memory behind pages: new memory while there is room, then
+        that of idle pages.
 
-    def _release(mut self, address: UInt64, size: Int) raises:
-        self._check(self.lib.call["cuMemFree_v2", Int32](address), "cuMemFree")
-        self.allocated -= size
+        Args:
+            missing: The pages, in order.
+            size: The size of the allocation they are for.
+
+        Raises:
+            If there is not enough of both.
+        """
+        var new = min(len(missing), self._room() // CUDA_PAGE_BYTES)
+        if len(self.arena.idle(len(missing) - new)) < len(missing) - new:
+            raise self._out_of_memory(size)
+        for i in range(new):
+            var handle = self._new_page()
+            if handle == 0:
+                # Another program was faster.
+                new = i
+                break
+            self._map(missing[i], handle)
+        if new < len(missing):
+            var idle = self.arena.idle(len(missing) - new)
+            if len(idle) < len(missing) - new:
+                # What was mapped is idle once the block is given back.
+                self._allow(missing, new)
+                raise self._out_of_memory(size)
+            # Kernels already started may use the idle pages.
+            self.wait()
+            for i in range(len(idle)):
+                self._map(missing[new + i], self._unmap(idle[i]))
+            self.pages_moved += len(idle)
+        self._allow(missing, len(missing))
+
+    def _new_page(mut self) raises -> UInt64:
+        """Gets a page of memory, at no address yet.
+
+        Returns:
+            The driver's handle for it, or 0 if there is no memory left.
+        """
+        # `CUmemAllocationProp`: pinned memory, not shared, on device 0.
+        var properties: List[Int32] = [1, 0, 1, 0, 0, 0, 0, 0]
+        var handle = List[UInt64](length=1, fill=0)
+        var code = self.lib.call["cuMemCreate", Int32](
+            handle.unsafe_ptr(),
+            UInt64(CUDA_PAGE_BYTES),
+            properties.unsafe_ptr(),
+            UInt64(0),
+        )
+        if code == _OUT_OF_MEMORY:
+            return 0
+        self._check(code, "cuMemCreate")
+        self._count(CUDA_PAGE_BYTES)
+        return handle[0]
+
+    def _address(self, page: Int) -> UInt64:
+        return self.base + UInt64(page * CUDA_PAGE_BYTES)
+
+    def _map(mut self, page: Int, handle: UInt64) raises:
+        """Puts memory behind a page, which kernels cannot use before
+        `_allow`."""
+        self._check(
+            self.lib.call["cuMemMap", Int32](
+                self._address(page),
+                UInt64(CUDA_PAGE_BYTES),
+                UInt64(0),
+                handle,
+                UInt64(0),
+            ),
+            "cuMemMap",
+        )
+        self.arena.pages[page] = handle
+
+    def _unmap(mut self, page: Int) raises -> UInt64:
+        """Takes the memory from behind a page the GPU has finished with.
+
+        Returns:
+            The driver's handle for the memory.
+        """
+        self._check(
+            self.lib.call["cuMemUnmap", Int32](
+                self._address(page), UInt64(CUDA_PAGE_BYTES)
+            ),
+            "cuMemUnmap",
+        )
+        var handle = self.arena.pages[page]
+        self.arena.pages[page] = 0
+        return handle
+
+    def _allow(self, pages: List[Int], count: Int) raises:
+        """Lets kernels read and write the first `count` of `pages`, with
+        one call for each run of consecutive ones."""
+        # `CUmemAccessDesc`: device 0, to read and write.
+        var access: List[Int32] = [1, 0, 3]
+        var first = 0
+        for i in range(1, count + 1):
+            if i < count and pages[i] == pages[i - 1] + 1:
+                continue
+            self._check(
+                self.lib.call["cuMemSetAccess", Int32](
+                    self._address(pages[first]),
+                    UInt64((i - first) * CUDA_PAGE_BYTES),
+                    access.unsafe_ptr(),
+                    UInt64(1),
+                ),
+                "cuMemSetAccess",
+            )
+            first = i
+
+    # ---- copies
 
     def upload(self, dst: UInt64, src: BytePtr, count: Int) raises:
         """Copies `count` bytes from the CPU's memory to the GPU's."""
