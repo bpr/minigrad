@@ -136,6 +136,9 @@ in `docs/python.md`.
   16-bit floats is done in their own type, element by element, as in
   tinygrad; their sums accumulate in `float32` and are converted back,
   as in tinygrad. The fp8 types are absent.
+- **`set_float32_matmul_precision`** is PyTorch's. tinygrad has no such
+  setting. It lets the GPU round the operands of `float32` products to
+  TF32 or `bfloat16`; the default rounds nothing.
 - **`minigrad.linalg`** (`solve`, `det`, `inv`, `cholesky`, `eigh`) has no
   counterpart in tinygrad, whose `Tensor` has `qr` and `svd` built from
   tensor operations. These are eager host routines in float64, not

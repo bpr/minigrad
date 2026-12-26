@@ -54,6 +54,9 @@ Early. What works, on CPU:
 - **Gradients** of all of the above, including second derivatives.
 - **`minigrad.nn`**: `Linear`, `Embedding`, `Conv2d`, `BatchNorm`,
   `LayerNorm`; `SGD`, `Adam`, `AdamW`.
+- **`set_float32_matmul_precision`**, as in PyTorch: large products and
+  convolutions on a GPU round their operands to TF32 or `bfloat16` and run
+  on its tensor cores.
 - **`minigrad.linalg`**: `solve`, `det`, `inv`, `cholesky`, `eigh` on small
   dense matrices (eager, in float64, not differentiable), from
   [molina](https://github.com/bpr/molina), the linear algebra of

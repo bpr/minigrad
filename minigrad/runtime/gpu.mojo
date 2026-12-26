@@ -11,7 +11,12 @@ from std.ffi import _Global
 from minigrad.device import Device
 from minigrad.dtype import DT
 from minigrad.graph import BytePtr, graph
-from minigrad.runtime.contraction import Tiles, choose_tiles, contraction_ptx
+from minigrad.runtime.contraction import (
+    Rounding,
+    Tiles,
+    choose_tiles,
+    contraction_ptx,
+)
 from minigrad.runtime.cuda import cuda
 from minigrad.runtime.kernel import (
     Instr,
@@ -168,7 +173,7 @@ def _in_tiles(plan: Plan) -> Bool:
     return n >= 32 or (n >= 16 and k >= 64)
 
 
-def _prepare_contraction(plan: Plan) raises -> _Contraction:
+def _prepare_contraction(plan: Plan, rounding: Rounding) raises -> _Contraction:
     """Compiles a contraction, unless one like it was, and copies the
     plan's offset tables to the GPU."""
     var gpu = cuda()
@@ -177,13 +182,15 @@ def _prepare_contraction(plan: Plan) raises -> _Contraction:
     var m = max(len(plan.ci), len(plan.cj))
     var n = min(len(plan.ci), len(plan.cj))
     var k = len(plan.ak)
-    var tiles = choose_tiles(m, n, k, len(plan.cb), gpu[].processors)
+    var tiles = choose_tiles(m, n, k, len(plan.cb), gpu[].processors, rounding)
     var a = plan.gemm_b if swap else plan.gemm_a
     var b = plan.gemm_a if swap else plan.gemm_b
     var a_type = plan.gemm_bdt if swap else plan.dtype
     var b_type = plan.dtype if swap else plan.gemm_bdt
     var divided = tiles.blocks_k > 1
-    var key = String(t"{tiles.tr} {tiles.tc} {divided} {a_type} {b_type}")
+    var key = String(
+        t"{tiles.tr} {tiles.tc} {divided} {a_type} {b_type} {tiles.rounding}"
+    )
     var compiled = _COMPILED.get_or_create_ptr()
     if key not in compiled[].programs:
         var names: List[String] = ["contract"]
@@ -236,11 +243,17 @@ def _run_contraction(plan_id: Int, out_buf: Int, in_bufs: List[Int]) raises:
     var g = graph()
     var gpu = cuda()
     var compiled = _COMPILED.get_or_create_ptr()
-    if plan_id not in compiled[].contractions:
-        compiled[].contractions[plan_id] = _prepare_contraction(
-            runtime()[].plans[plan_id]
+    # The GPU's instructions for it came with Ampere (`sm_80`).
+    var rounding = Rounding.NONE
+    if gpu[].architecture >= 80:
+        rounding = Rounding(runtime()[].product_precision)
+    # A plan has a contraction for each precision it was run in.
+    var id = 3 * plan_id + rounding.code
+    if id not in compiled[].contractions:
+        compiled[].contractions[id] = _prepare_contraction(
+            runtime()[].plans[plan_id], rounding
         )
-    ref c = compiled[].contractions[plan_id]
+    ref c = compiled[].contractions[id]
     ref tiles = c.tiles
     var out = UInt64(Int(g[].buffers[out_buf].ptr))
     var args: List[UInt64] = [

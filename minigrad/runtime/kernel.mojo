@@ -1104,6 +1104,10 @@ struct Runtime(Movable):
     var tile_all_products: Bool
     """Whether the GPU computes even small `float32` products in tiles:
     for tests of that kernel."""
+    var product_precision: Int
+    """What the GPU may round the operands of `float32` products to: 0 for
+    nothing, 1 for TF32, 2 for `bfloat16`. See
+    `set_float32_matmul_precision`."""
     var recording: Bool
     """Whether a `MiniJit` is capturing: kernels and eager operations
     are appended to `tape`, and their buffers held."""
@@ -1130,6 +1134,7 @@ struct Runtime(Movable):
         self.cache_schedules = getenv("MINIGRAD_SCHEDULE_CACHE") != "0"
         self.recompute_above = RECOMPUTE_ABOVE_BYTES
         self.tile_all_products = False
+        self.product_precision = 0
         self.recording = False
         self.tape = List[JitStep]()
         self.scratch_slots = 32
@@ -1141,12 +1146,37 @@ struct Runtime(Movable):
         self.threads = gemm_threads()
         self.kernels_split = 0
         self.debug = 0
+        try:
+            self.set_precision(getenv("MINIGRAD_MATMUL_PRECISION", "highest"))
+        except e:
+            abort(String(t"MINIGRAD_MATMUL_PRECISION: {e}"))
         var s = getenv("MINIGRAD_DEBUG")
         if s:
             try:
                 self.debug = atol(s)
             except:
                 pass
+
+    def set_precision(mut self, precision: String) raises:
+        """Sets `product_precision` by its name in PyTorch.
+
+        Args:
+            precision: "highest", "high", or "medium".
+
+        Raises:
+            If it is none of these.
+        """
+        if precision == "highest":
+            self.product_precision = 0
+        elif precision == "high":
+            self.product_precision = 1
+        elif precision == "medium":
+            self.product_precision = 2
+        else:
+            raise Error(
+                t"unknown precision '{precision}': use \"highest\", \"high\","
+                t" or \"medium\""
+            )
 
     def reserve(mut self, nslots: Int):
         """Makes room for `nslots` block temporaries."""

@@ -22,6 +22,17 @@ divided among blocks too, and a second kernel adds their partial sums.
 
 A batch of contractions is one launch, with more blocks. An operand stored
 as `float16`, `bfloat16`, or `int8` is converted as it is read.
+
+**Tensor cores.** If the operands may be rounded to TF32 or `bfloat16`
+(`Rounding`), 32 threads together (a warp) add the product of a 16 x 8 or
+16 x 16 piece of A and a piece of B of 8 columns to a 16 x 8 piece of C, in
+one instruction, `mma`. The sums stay in `float32`. Tiles and slices are
+divided as before, but which elements a thread holds is up to the
+instruction: of a piece of C, rows g and g + 8 and columns 2 t and 2 t + 1,
+where g is the thread's number in its warp divided by 4, and t the rest.
+Shared memory holds the pieces of A and B in the order in which the threads
+of a warp need them, 16 bytes for each, so one load per thread gets a piece
+of A or two of B.
 """
 
 from minigrad.dtype import DT
@@ -41,6 +52,23 @@ comptime PART_BYTES = 64 << 20
 
 
 @fieldwise_init
+struct Rounding(Equatable, ImplicitlyCopyable, Writable):
+    """What a contraction may round its operands to."""
+
+    var code: Int
+
+    comptime NONE = Rounding(0)
+    comptime TF32 = Rounding(1)
+    """`float32` with 10 bits after the point instead of 23."""
+    comptime BFLOAT16 = Rounding(2)
+    """7 bits after the point."""
+
+    def per_word(self) -> Int:
+        """The operands' elements in 32 bits of shared memory."""
+        return 2 if self == Rounding.BFLOAT16 else 1
+
+
+@fieldwise_init
 struct Tiles(Copyable):
     """How contractions of `m` x `n` x `k` are divided."""
 
@@ -56,6 +84,9 @@ struct Tiles(Copyable):
     """The terms in each part, a multiple of `KS`."""
     var batch: Int
     """The number of contractions."""
+    var rounding: Rounding
+    """What the operands are rounded to. If anything, tensor cores do the
+    work."""
 
     def slice(self) -> Int:
         """The size of a slice.
@@ -65,6 +96,11 @@ struct Tiles(Copyable):
             columns.
         """
         return _slice(self.tc)
+
+    def warps_across(self) -> Int:
+        """How many warps divide the columns of a tile; the others divide
+        its rows."""
+        return max(1, self.tc // 8)
 
     def threads(self) -> Int:
         return self.tr * self.tc
@@ -87,7 +123,14 @@ struct Tiles(Copyable):
         return self.batch * self.blocks_k * self.rows() * self.columns()
 
 
-def choose_tiles(m: Int, n: Int, k: Int, batch: Int, processors: Int) -> Tiles:
+def choose_tiles(
+    m: Int,
+    n: Int,
+    k: Int,
+    batch: Int,
+    processors: Int,
+    rounding: Rounding = Rounding.NONE,
+) -> Tiles:
     """Chooses tiles, and the number of parts, for the least time by a
     simple model. Expects `m >= n`.
 
@@ -95,15 +138,21 @@ def choose_tiles(m: Int, n: Int, k: Int, batch: Int, processors: Int) -> Tiles:
     computes while the other waits for memory. Blocks run in rounds of
     `2 * processors`, and a last round with few of them takes as long as a full
     one.
+
+    `rounding` is what the operands may be rounded to. Tiles of fewer than 32
+    columns do not round, as they are too narrow for tensor cores.
     """
     var tc = 1
     while tc < 16 and RN * tc < n:
         tc *= 2
     var bn = _ceildiv(n, RN * tc)
-    var best = Tiles(8, tc, _ceildiv(m, RM * 8), bn, 1, k, batch)
+    var use = rounding if tc >= 4 else Rounding.NONE
+    var bytes_per = 4 // use.per_word()
+    var best = Tiles(8, tc, _ceildiv(m, RM * 8), bn, 1, k, batch, use)
     var least = 0
     for tr in [32, 16, 8]:
-        if tr * tc > 128 or 8 * _slice(tc) * (RM * tr + RN * tc) > SHARED_BYTES:
+        var shared = 2 * bytes_per * _slice(tc) * (RM * tr + RN * tc)
+        if tr * tc > 128 or shared > SHARED_BYTES:
             continue
         var bm = _ceildiv(m, RM * tr)
         for bk in range(1, max(1, k // 128) + 1):
@@ -121,7 +170,9 @@ def choose_tiles(m: Int, n: Int, k: Int, batch: Int, processors: Int) -> Tiles:
                 cost += START_TERMS  # for adding the parts
             if least == 0 or cost < least:
                 least = cost
-                best = Tiles(tr, tc, bm, bn, _ceildiv(k, chunk), chunk, batch)
+                best = Tiles(
+                    tr, tc, bm, bn, _ceildiv(k, chunk), chunk, batch, use
+                )
     return best^
 
 
@@ -165,9 +216,28 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
     var step = threads // tn  # each thread copies every step-th term of B
     var split = t.blocks_k > 1
     var terms = t.slice()
+    var cores = t.rounding != Rounding.NONE
+    var per = t.rounding.per_word()
+    # The bytes of a slice of A and of B, in shared memory.
+    var size_a = 4 * tm * terms // per
+    var size_b = 4 * tn * terms // per
+    # For tensor cores: the pieces of A and B whose products a warp adds.
+    var pieces_a = tm * t.warps_across() // (RM * threads // 32)
+    var pieces_b = tn // (RN * t.warps_across())
+    # The rows and columns of C a thread holds, beyond its first.
+    var held_rows = List[Int]()
+    var held_columns = List[Int]()
+    if cores:
+        for i in range(2 * pieces_a):
+            held_rows.append(8 * i)
+        for i in range(2 * pieces_b):
+            held_columns.append(8 * (i // 2) + i % 2)
+    else:
+        held_rows = [i for i in range(RM)]
+        held_columns = [i for i in range(RN)]
     var s = String(
-        ".version 7.0\n.target sm_60\n.address_size 64\n.visible .entry"
-        " contract("
+        t".version 7.0\n.target {'sm_80' if cores else 'sm_60'}\n"
+        t".address_size 64\n.visible .entry contract("
     )
     var names: List[String] = [
         "c",
@@ -193,11 +263,12 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
     for i in range(len(names)):
         s += String(t"{', ' if i > 0 else ''}.param .u64 p_{names[i]}")
     s += ") {\n"
-    s += String(t".shared .align 16 .b8 sa[{8 * tm * terms}];\n")
-    s += String(t".shared .align 16 .b8 sb[{8 * tn * terms}];\n")
+    s += String(t".shared .align 16 .b8 sa[{2 * size_a}];\n")
+    s += String(t".shared .align 16 .b8 sb[{2 * size_b}];\n")
     s += ".reg .f32 %c<128>, %va<256>, %vb<64>, %x<16>, %y<8>, %zero;\n"
-    s += ".reg .u32 %r<64>, %ra<16>, %w<64>; .reg .pred %p<64>, %q<8>;\n"
-    s += ".reg .u64 %d<64>; .reg .b16 %h;\nmov.f32 %zero, 0f00000000;\n"
+    s += ".reg .u32 %r<64>, %ra<16>, %w<64>; .reg .pred %p<64>, %q<16>;\n"
+    s += ".reg .u64 %d<64>; .reg .b16 %h; .reg .b32 %e<128>;\n"
+    s += "mov.f32 %zero, 0f00000000;\n"
     for i in range(9):
         s += String(t"ld.param.u64 %d{i}, [p_{names[i]}];\n")
     for i in range(12, 18):
@@ -234,6 +305,7 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
             t"min.u32 %r22, %r22, %r19; mul.wide.u32 %d20, %r22, 4; add.u64"
             t" %d20, %d20, %d5; ld.global.u32 %ra{i}, [%d20];\n"
         )
+    # The column of B, and the first term, or word of terms, of its share.
     s += String(
         t"rem.u32 %r23, %r0, {tn}; div.u32 %r24, %r0, {tn};\n"
         t"add.u32 %r22, %r16, %r23; min.u32 %r22, %r22, %r20; mul.wide.u32"
@@ -244,12 +316,31 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
     # written. Addresses: d10, d11 to write to, d12, d13 to read from; d16,
     # d17 take the reading ones to the other half.
     s += "mov.u64 %d14, sa; mov.u64 %d15, sb;\n"
-    s += "mul.wide.u32 %d10, %r0, 4; add.u64 %d11, %d10, %d15;\n"
-    s += "add.u64 %d10, %d10, %d14;\n"
-    s += String(
-        t"mul.wide.u32 %d12, %r2, {4 * RM}; add.u64 %d12, %d12, %d14;\n"
-        t"mul.wide.u32 %d13, %r1, {4 * RN}; add.u64 %d13, %d13, %d15;\n"
-    )
+    if cores:
+        # r35: the thread in its warp. r36, r37: the warp's place across and
+        # down.
+        s += String(
+            t"and.b32 %r35, %r0, 31; shr.u32 %w0, %r0, 5;\n"
+            t"rem.u32 %r36, %w0, {t.warps_across()};"
+            t" div.u32 %r37, %w0, {t.warps_across()};\n"
+        )
+        s += _place_ptx("%d10", "%d14", "%r0", 4)
+        s += _place_ptx("%d11", "%d15", "%r23", 8)
+        s += "mul.wide.u32 %d18, %r24, 16; add.u64 %d11, %d11, %d18;\n"
+        s += String(
+            t"mul.wide.u32 %d18, %r35, 16;\n"
+            t"mul.wide.u32 %d12, %r37, {512 * pieces_a};"
+            t" add.u64 %d12, %d12, %d14; add.u64 %d12, %d12, %d18;\n"
+            t"mul.wide.u32 %d13, %r36, {256 * pieces_b};"
+            t" add.u64 %d13, %d13, %d15; add.u64 %d13, %d13, %d18;\n"
+        )
+    else:
+        s += "mul.wide.u32 %d10, %r0, 4; add.u64 %d11, %d10, %d15;\n"
+        s += "add.u64 %d10, %d10, %d14;\n"
+        s += String(
+            t"mul.wide.u32 %d12, %r2, {4 * RM}; add.u64 %d12, %d12, %d14;\n"
+            t"mul.wide.u32 %d13, %r1, {4 * RN}; add.u64 %d13, %d13, %d15;\n"
+        )
     for i in range(RM * RN):
         s += String(t"mov.f32 %c{i}, %zero;\n")
 
@@ -272,8 +363,11 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
                 )
         for i in range(terms // step):
             var vb = String(t"%vb{i}")
+            # Term `i` of the thread's share: words of `per` terms, every
+            # `step`-th of them.
+            var skip = i // per * per * step + i % per
             f += String(
-                t"add.u32 %w0, %r26, %r24; add.u32 %w0, %w0, {i * step};"
+                t"mad.lo.u32 %w0, %r24, {per}, %r26; add.u32 %w0, %w0, {skip};"
                 t" setp.lt.u32 %p1, %w0, %r18; min.u32 %w0, %w0, %r21;"
                 t" mul.wide.u32 %d21, %w0, 4; add.u64 %d22, %d21, %d7;"
                 t" ld.global.u32 %w1, [%d22]; add.u32 %w2, %w1, %r25;"
@@ -287,14 +381,41 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
         """Writes the slice in registers to shared memory, starts reading
         the one after it if there is one, and exchanges the halves."""
         var f = String()
-        for i in range(terms):
-            for r in range(rows):
-                f += String(
-                    t"st.shared.f32 [%d10+{4 * (i * tm + r * threads)}],"
-                    t" %va{i * rows + r};\n"
+        if cores:
+            for w in range(terms // per):
+                for r in range(rows):
+                    var at = (
+                        w // 8 * 32 * tm
+                        + 32 * r * threads
+                        + 16 * (w % 4)
+                        + 8 * (w % 8 // 4)
+                    )
+                    f += _round_ptx(
+                        t.rounding,
+                        String(t"%va{w * per * rows + r}"),
+                        String(t"%va{(w * per + per - 1) * rows + r}"),
+                    )
+                    f += String(t" st.shared.b32 [%d10+{at}], %e127;\n")
+            for i in range(terms // step // per):
+                var w = i * step
+                var at = w // 8 * 32 * tn + 16 * (w % 4) + 4 * (w % 8 // 4)
+                f += _round_ptx(
+                    t.rounding,
+                    String(t"%vb{i * per}"),
+                    String(t"%vb{i * per + per - 1}"),
                 )
-        for i in range(terms // step):
-            f += String(t"st.shared.f32 [%d11+{4 * i * threads}], %vb{i};\n")
+                f += String(t" st.shared.b32 [%d11+{at}], %e127;\n")
+        else:
+            for i in range(terms):
+                for r in range(rows):
+                    f += String(
+                        t"st.shared.f32 [%d10+{4 * (i * tm + r * threads)}],"
+                        t" %va{i * rows + r};\n"
+                    )
+            for i in range(terms // step):
+                f += String(
+                    t"st.shared.f32 [%d11+{4 * i * threads}], %vb{i};\n"
+                )
         f += "add.u64 %d10, %d10, %d16; add.u64 %d11, %d11, %d17;\n"
         f += "sub.u64 %d12, %d12, %d16; sub.u64 %d13, %d13, %d17;\n"
         f += "neg.s64 %d16, %d16; neg.s64 %d17, %d17;\n"
@@ -302,68 +423,157 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
         return f^
 
     s += String(
-        t"mov.u64 %d16, {4 * tm * terms}; mov.u64 %d17, {4 * tn * terms};\n"
+        t"mov.u64 %d16, {size_a}; mov.u64 %d17, {size_b};\n"
         t"add.u64 %d12, %d12, %d16; add.u64 %d13, %d13, %d17;\n"
     )
     s += "mov.u32 %r26, %r17;\n" + fetch() + "loop:\n" + store()
     # r26: the slice after the one just stored.
     s += "setp.ge.u32 %p0, %r26, %r18;\n@%p0 bra fetched;\n"
     s += fetch() + "fetched:\nbar.sync 0;\n"
-    for i in range(terms):
-        for q in range(0, RM, 4):
-            s += String(
-                t"ld.shared.v4.f32 {{%x{q}, %x{q + 1}, %x{q + 2}, %x{q + 3}}},"
-                t" [%d12+{4 * (i * tm + q)}];\n"
-            )
-        for q in range(0, RN, 4):
-            s += String(
-                t"ld.shared.v4.f32 {{%y{q}, %y{q + 1}, %y{q + 2}, %y{q + 3}}},"
-                t" [%d13+{4 * (i * tn + q)}];\n"
-            )
-        for r in range(RM):
-            for c in range(RN):
-                var at = r * RN + c
-                s += String(t"fma.rn.f32 %c{at}, %x{r}, %y{c}, %c{at};\n")
+    if cores:
+        s += _multiply_ptx(t, pieces_a, pieces_b)
+    else:
+        for i in range(terms):
+            for q in range(0, RM, 4):
+                s += String(
+                    t"ld.shared.v4.f32 {{%x{q}, %x{q + 1}, %x{q + 2},"
+                    t" %x{q + 3}}}, [%d12+{4 * (i * tm + q)}];\n"
+                )
+            for q in range(0, RN, 4):
+                s += String(
+                    t"ld.shared.v4.f32 {{%y{q}, %y{q + 1}, %y{q + 2},"
+                    t" %y{q + 3}}}, [%d13+{4 * (i * tn + q)}];\n"
+                )
+            for r in range(RM):
+                for c in range(RN):
+                    var at = r * RN + c
+                    s += String(t"fma.rn.f32 %c{at}, %x{r}, %y{c}, %c{at};\n")
     s += "@!%p0 bra loop;\n"
 
     # r27, r28: the thread's first row and column of C.
-    s += String(
-        t"mul.lo.u32 %r27, %r2, {RM}; add.u32 %r27, %r27, %r15;\n"
-        t"mul.lo.u32 %r28, %r1, {RN}; add.u32 %r28, %r28, %r16;\n"
-    )
+    if cores:
+        s += String(
+            t"shr.u32 %w0, %r35, 2; and.b32 %w1, %r35, 3;\n"
+            t"mad.lo.u32 %r27, %r37, {RM * pieces_a}, %w0;"
+            t" mul.lo.u32 %w1, %w1, 2;\n"
+            t"mad.lo.u32 %r28, %r36, {RN * pieces_b}, %w1;\n"
+        )
+    else:
+        s += String(
+            t"mul.lo.u32 %r27, %r2, {RM}; mul.lo.u32 %r28, %r1, {RN};\n"
+        )
+    s += "add.u32 %r27, %r27, %r15; add.u32 %r28, %r28, %r16;\n"
+    var nr = len(held_rows)
+    var nc = len(held_columns)
+
+    def sum(r: Int, c: Int) {imm} -> Int:
+        """The register `%c` that holds a sum, by its place in the lists of
+        rows and columns."""
+        if not cores:
+            return r * nc + c
+        return 4 * (r // 2 * pieces_b + c // 2) + 2 * (r % 2) + c % 2
+
     if split:
         s += String(
             t"mul.lo.u32 %r29, %r13, {tm}; mul.lo.u32 %r30, %r14, {tn};\n"
             t"mad.lo.u32 %r31, %r8, %r29, %r27; mad.lo.u32 %r31, %r31, %r30,"
             t" %r28;\nmul.wide.u32 %d30, %r31, 4; add.u64 %d30, %d30, %d0;\n"
-            t"mul.wide.u32 %d31, %r30, 4;\n"
+            t"mul.wide.u32 %d31, %r30, {4 * (held_rows[1] - held_rows[0])};\n"
         )
-        for r in range(RM):
-            for c in range(RN):
-                s += String(t"st.global.f32 [%d30+{4 * c}], %c{r * RN + c};\n")
+        for r in range(nr):
+            for c in range(nc):
+                s += String(
+                    t"st.global.f32 [%d30+{4 * held_columns[c]}],"
+                    t" %c{sum(r, c)};\n"
+                )
             s += "add.u64 %d30, %d30, %d31;\n"
     else:
-        for c in range(RN):
+        for c in range(nc):
             s += String(
-                t"add.u32 %w8, %r28, {c}; setp.lt.u32 %q{c}, %w8, %r10;"
-                t" min.u32 %w8, %w8, %r20; mul.wide.u32 %d30, %w8, 4; add.u64"
-                t" %d30, %d30, %d4; ld.global.u32 %w{16 + c}, [%d30];\n"
+                t"add.u32 %w8, %r28, {held_columns[c]}; setp.lt.u32 %q{c},"
+                t" %w8, %r10; min.u32 %w8, %w8, %r20; mul.wide.u32 %d30, %w8,"
+                t" 4; add.u64 %d30, %d30, %d4; ld.global.u32 %w{16 + c},"
+                t" [%d30];\n"
             )
-        for r in range(RM):
+        for r in range(nr):
             s += String(
-                t"add.u32 %w8, %r27, {r}; setp.ge.u32 %p2, %w8, %r9;\n@%p2"
-                t" bra done;\nmul.wide.u32 %d30, %w8, 4; add.u64 %d30, %d30,"
-                t" %d3; ld.global.u32 %w9, [%d30];\n"
+                t"add.u32 %w8, %r27, {held_rows[r]}; setp.ge.u32 %p2, %w8,"
+                t" %r9;\n@%p2 bra done;\nmul.wide.u32 %d30, %w8, 4; add.u64"
+                t" %d30, %d30, %d3; ld.global.u32 %w9, [%d30];\n"
             )
-            for c in range(RN):
+            for c in range(nc):
                 s += String(
                     t"add.u32 %w10, %w9, %w{16 + c}; mul.wide.s32 %d31,"
                     t" %w10, 4; add.u64 %d31, %d31, %d0;\n@%q{c}"
-                    t" st.global.f32 [%d31], %c{r * RN + c};\n"
+                    t" st.global.f32 [%d31], %c{sum(r, c)};\n"
                 )
     s += "done: ret;\n}\n"
     if split:
         s += _add_parts_ptx()
+    return s^
+
+
+def _place_ptx(to: String, base: String, line: String, half: Int) -> String:
+    """Code for the address in shared memory of the first word of a row of A
+    or a column of B, for tensor cores.
+
+    Sixteen lines take 512 bytes for each 8 words of terms: 16 for each
+    thread of a warp, in order. Thread `4 g + t` reads words t and t + 4 of
+    lines g and g + 8, as two groups of 8 bytes.
+
+    Args:
+        to: The register for the address.
+        base: The register with the address of the slice.
+        line: The register with the row or column in the tile.
+        half: The bytes from a word of line g to the same one of g + 8: 4 in
+            A, 8 in B. Those to word t + 4 are the other of the two.
+    """
+    return String(
+        t"shr.u32 %w0, {line}, 4; mul.lo.u32 %w0, %w0, 512;"
+        t" and.b32 %w1, {line}, 7; mad.lo.u32 %w0, %w1, 64, %w0;\n"
+        t"shr.u32 %w1, {line}, 3; and.b32 %w1, %w1, 1;"
+        t" mad.lo.u32 %w0, %w1, {half}, %w0;\n"
+        t"mul.wide.u32 {to}, %w0, 1; add.u64 {to}, {to}, {base};\n"
+    )
+
+
+def _round_ptx(rounding: Rounding, low: String, high: String) -> String:
+    """Code rounding a term, or two, into the word `%e127`."""
+    if rounding == Rounding.BFLOAT16:
+        return String(t"cvt.rn.bf16x2.f32 %e127, {high}, {low};")
+    return String(t"cvt.rna.tf32.f32 %e127, {low};")
+
+
+def _multiply_ptx(t: Tiles, pieces_a: Int, pieces_b: Int) -> String:
+    """Code adding a slice's products to a warp's part of the tile, on
+    tensor cores."""
+    var s = String()
+    var kind = String("m16n8k8.row.col.f32.tf32.tf32.f32")
+    if t.rounding == Rounding.BFLOAT16:
+        kind = "m16n8k16.row.col.f32.bf16.bf16.f32"
+    for w in range(t.slice() // t.rounding.per_word() // 8):
+        for i in range(pieces_a):
+            var e = 4 * i
+            s += String(
+                t"ld.shared.v4.b32 {{%e{e}, %e{e + 1}, %e{e + 2}, %e{e + 3}}},"
+                t" [%d12+{w * 32 * RM * t.tr + 512 * i}];\n"
+            )
+        for j in range(pieces_b // 2):
+            var e = 64 + 4 * j
+            s += String(
+                t"ld.shared.v4.b32 {{%e{e}, %e{e + 1}, %e{e + 2}, %e{e + 3}}},"
+                t" [%d13+{w * 32 * RN * t.tc + 512 * j}];\n"
+            )
+        for i in range(pieces_a):
+            for j in range(pieces_b):
+                var c = 4 * (i * pieces_b + j)
+                var sums = String(t"{{%c{c}, %c{c + 1}, %c{c + 2}, %c{c + 3}}}")
+                var a = 4 * i
+                var b = 64 + 2 * j
+                s += String(
+                    t"mma.sync.aligned.{kind} {sums}, {{%e{a}, %e{a + 1},"
+                    t" %e{a + 2}, %e{a + 3}}}, {{%e{b}, %e{b + 1}}}, {sums};\n"
+                )
     return s^
 
 

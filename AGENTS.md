@@ -46,6 +46,8 @@ MINIGRAD_DEBUG=2 build/mlp   # print every kernel run (and MiniJit replay step),
 MINIGRAD_THREADS=1 build/mlp # cap the threads of every kernel
 MINIGRAD_CUDA_MEMORY=1024 build/mlp # cap the GPU memory held, in MiB
                                     # (default: 75% of what is free)
+MINIGRAD_MATMUL_PRECISION=medium build/mlp # round GPU products to bfloat16
+                                    # ("high": TF32; default "highest": no)
 ```
 
 Tests import `tests/helpers.mojo`, so they need `-I tests` as well
@@ -99,7 +101,7 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | `minigrad/runtime/blockops.mojo` | Typed SIMD loops over one block: the executor's instruction set |
 | `minigrad/runtime/gemm.mojo` | The tuned matrix-multiply kernel (also runs convolutions), and its matrix-vector path |
 | `minigrad/runtime/ptx.mojo` | Writes a plan's kernel as PTX: elementwise and reductions |
-| `minigrad/runtime/contraction.mojo` | PTX for matrix products and convolutions, in tiles |
+| `minigrad/runtime/contraction.mojo` | PTX for matrix products and convolutions, in tiles, on tensor cores if they may round |
 | `minigrad/runtime/gpu.mojo` | Compiles GPU kernels, one for each plan, and launches them |
 | `minigrad/runtime/cuda.mojo` | The GPU through `libcuda`: memory in pages, copies, compiling and launching PTX |
 | `minigrad/runtime/arena.mojo` | Where each GPU tensor goes in the range of addresses; needs no GPU |

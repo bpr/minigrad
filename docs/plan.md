@@ -87,12 +87,12 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
    transfers, an allocator per device, and PTX for elementwise kernels
    and reductions are done, and so is the contraction kernel: mojepa's
    ResNet-18 step takes 0.22 s, 15 times less than on the CPU, and
-   PyTorch 0.15 s in the same precision. Next: `bfloat16` arithmetic and
-   tensor cores.
+   PyTorch 0.15 s in the same precision. Products can use tensor cores,
+   in TF32 or `bfloat16`, if asked to. Next: activations that stay in
+   `bfloat16`, as under PyTorch's autocast.
 5. **Several GPUs**, to match tinygrad (`Tensor.shard`) and PyTorch
    (`DistributedDataParallel`, `FullyShardedDataParallel`). After
-   `bfloat16` and tensor cores, which promise more on one GPU than a second
-   GPU can add; sooner if a model does not fit on one. The steps are in
+   activations in `bfloat16`; sooner if a model does not fit on one. The steps are in
    [gpu-plan.md](../gpu-plan.md), "Several GPUs".
 6. **The benchmark matrix** of the brief: PyTorch (eager and compiled),
    llama.cpp, and MAX as comparators; vision models; dynamic shapes;
@@ -174,6 +174,12 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
   requests of nine training runs and not built: segments that are split and
   joined, as in PyTorch's default allocator (up to 2.2 times), and best fit
   instead of first fit in one range (up to 1.6 against 1.4).
+- **Blocks of 256 threads on tensor cores**, for tiles of 256 x 128 or
+  512 x 64 instead of 128 x 128 or 256 x 64. They read a quarter less
+  memory, but fill a processor, so that none waits ready while another
+  loads. On an A10 some convolutions took up to 24% less time and a
+  product of 4,096 x 4,096 matrices 10% more; whole training steps gained
+  about 1%, and nothing clear on an RTX PRO 6000.
 - **Packing buffers kept per pool thread** (instead of `gemm`
   allocating them per call): not built, as measurement showed nothing to
   gain. glibc reuses the freed blocks, so steady-state steps fault no

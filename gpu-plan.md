@@ -306,10 +306,31 @@ Each step ends with something that can be tested against the CPU.
    the CPU. On an A10 (2026-12-25), `ac_video_jepa`'s step at a batch of
    64 went from 0.27 to 0.17 s; those of `image_jepa` and `video_jepa` changed
    by less than 4%.
-6. **What the measurements ask for.** Likely candidates: fusing the
-   elementwise tail of a reduction (worth little on the CPU, more where
-   each pass goes to memory), random numbers on the device, `bfloat16`
-   arithmetic, tensor cores.
+6. **Tensor cores** (2026-12-25). Done for products and convolutions of
+   `float32`: `set_float32_matmul_precision("high")` lets the GPU round
+   their operands to TF32, and "medium" to `bfloat16`, as in PyTorch.
+   Nothing rounds unless asked. Step times in ms, and in brackets the part
+   spent in products, timed one kernel at a time; on a cloud A10:
+
+   | Step, batch | highest | high | medium |
+   |---|---:|---:|---:|
+   | `image_jepa`, ResNet-18, 256 | 720 (300) | 603 (186) | 568 (148) |
+   | `image_jepa`, ViT-S, 512 | 1,153 (299) | 1,074 (230) | 1,036 (192) |
+   | `ac_video_jepa`, 384 | 728 (374) | 679 (329) | 641 (287) |
+   | `video_jepa`, 16 | 1,211 (562) | 988 (361) | 935 (309) |
+
+   So products take 1.3 to 2 times less, and steps 10 to 23% less. In the
+   `image_jepa` steps, the CPU's augmentation is a large part of the rest:
+   245 ms for 256 images on the cloud machine, in one thread, where the
+   desktop takes 23.
+
+   Not done: values that *stay* in `bfloat16` between operations, as under
+   PyTorch's autocast, which halves the memory they take and the time to
+   read them. The operands of these products are still read as `float32`.
+7. **What the measurements ask for.** Likely candidates: activations in
+   `bfloat16`; fusing the elementwise tail of a reduction (worth little on
+   the CPU, more where each pass goes to memory); random numbers on the
+   device.
 
 Step 5 decided whether the backend is worth having, so a prototype of it
 came first (above). The optional MAX package comes next only if it is to

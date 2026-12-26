@@ -53,6 +53,8 @@ struct Cuda(Movable):
     at first."""
     var processors: Int
     """The number of processors, each of which runs a few blocks."""
+    var architecture: Int
+    """What its processors can do, as in PTX's targets: 80 for `sm_80`."""
     var bad_index: UInt64
     """The address of 16 bytes where kernels note an index out of range: 1
     plus the size of its dimension, then the index. Zero if there is none
@@ -78,6 +80,7 @@ struct Cuda(Movable):
         self.allocated_peak = 0
         self.limit = 0
         self.processors = 1
+        self.architecture = 0
         self.bad_index = 0
         self.indexed = False
         self._check(self.lib.call["cuInit", Int32](UInt32(0)), "cuInit")
@@ -98,6 +101,9 @@ struct Cuda(Movable):
             "cuCtxSetCurrent",
         )
         self.processors = self._attribute(16, device[0])
+        self.architecture = 10 * self._attribute(
+            75, device[0]
+        ) + self._attribute(76, device[0])
         if self._attribute(102, device[0]) != 0:
             self._reserve()
         var mib = getenv("MINIGRAD_CUDA_MEMORY")

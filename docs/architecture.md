@@ -76,6 +76,10 @@ merged dimensions before loops are chosen for the CPU. `runtime/ptx.mojo`
 writes the text, and `runtime/gpu.mojo` compiles it on a plan's first run
 and keeps it. Large `float32` products take the kernel of
 `runtime/contraction.mojo` instead, which reads the plan's offset tables.
+If `set_float32_matmul_precision` allows it to round the operands, that
+kernel runs on tensor cores (NVIDIA's Ampere or newer). The precision is
+looked up when a kernel is launched, so plans, schedules, and captured
+steps do not depend on it.
 A kernel whose indices do not fit in 32 bits, or that scatters 8 or 16-bit
 integers, runs on the CPU, on copies (`Stats.kernels_staged`).
 

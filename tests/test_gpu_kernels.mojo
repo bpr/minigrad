@@ -4,7 +4,7 @@ a GPU nothing runs."""
 
 from std.ffi import external_call
 from std.math import isnan
-from std.testing import TestSuite, assert_equal, assert_true
+from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.dtype import DT
 from minigrad.graph import (
@@ -33,7 +33,7 @@ from minigrad.jit import MiniJit
 from minigrad.nn import SGD, Embedding
 from minigrad.runtime.cuda import cuda
 from minigrad.runtime.kernel import runtime
-from minigrad.tensor import Tensor
+from minigrad.tensor import Tensor, set_float32_matmul_precision
 from helpers import deep_step
 
 
@@ -551,13 +551,22 @@ def _fractions(shape: List[Int], dt: DT, seed: Int) raises -> Tensor:
     return x.reshape(shape).cast(dt).contiguous().realize()
 
 
+def _in_each_kernel(products: Some[def() raises]) raises:
+    """Runs products as reductions, in tiles, and on tensor cores."""
+    var rt = runtime()
+    var precision = rt[].product_precision
+    try:
+        for way in range(4):
+            rt[].tile_all_products = way > 0
+            rt[].product_precision = max(0, way - 1)
+            products()
+    finally:
+        rt[].tile_all_products = False
+        rt[].product_precision = precision
+
+
 def test_products() raises:
-    for tiles in [False, True]:
-        runtime()[].tile_all_products = tiles
-        try:
-            _products()
-        finally:
-            runtime()[].tile_all_products = False
+    _in_each_kernel(_products)
 
 
 def _products() raises:
@@ -605,12 +614,7 @@ def _products() raises:
 
 
 def test_batched_and_converted_products() raises:
-    for tiles in [False, True]:
-        runtime()[].tile_all_products = tiles
-        try:
-            _batched_and_converted_products()
-        finally:
-            runtime()[].tile_all_products = False
+    _in_each_kernel(_batched_and_converted_products)
 
 
 def _batched_and_converted_products() raises:
@@ -646,12 +650,7 @@ def _batched_and_converted_products() raises:
 
 
 def test_convolutions() raises:
-    for tiles in [False, True]:
-        runtime()[].tile_all_products = tiles
-        try:
-            _convolutions()
-        finally:
-            runtime()[].tile_all_products = False
+    _in_each_kernel(_convolutions)
 
 
 def _convolutions() raises:
@@ -682,6 +681,51 @@ def _convolutions() raises:
         for i in range(3):
             _check(results[3 + i], results[i], String(t"convolution {c}, {i}"))
     assert_equal(_staged(), staged)
+
+
+def test_precision() raises:
+    """Products round their operands to the type that was asked for, and
+    nothing else."""
+    if not _has_gpu() or cuda()[].architecture < 80:
+        return
+    var a = Tensor.randn(200, 300).realize()
+    var b = Tensor.randn(300, 90).realize()
+    var x = a.to("CUDA").realize()
+    var y = b.to("CUDA").realize()
+    var rt = runtime()
+    var precision = rt[].product_precision
+    rt[].tile_all_products = True
+    try:
+        for name in ["highest", "high", "medium"]:
+            set_float32_matmul_precision(String(name))
+            var got = x.dot(y).to("CPU").realize()
+            for other in ["highest", "high", "medium"]:
+                var want = _rounded(a, String(other)).dot(
+                    _rounded(b, String(other))
+                )
+                var error = (got - want).abs().max().item()
+                # TF32 rounds one number in 8,192, a tie, away from zero.
+                var limit = 5e-3 if String(name) == "high" else 2e-4
+                if String(name) == String(other):
+                    assert_true(error < limit, String(t"{name}: {error}"))
+                else:
+                    assert_true(error > 1e-2, String(t"{name}, not {other}"))
+        with assert_raises(contains="unknown precision"):
+            set_float32_matmul_precision("low")
+    finally:
+        rt[].tile_all_products = False
+        rt[].product_precision = precision
+
+
+def _rounded(x: Tensor, precision: String) raises -> Tensor:
+    """What a product at a precision makes of an operand."""
+    if precision == "highest":
+        return x
+    if precision == "medium":
+        return x.cast(DT.bfloat16).cast(DT.float32).realize()
+    # Adding and subtracting a multiple rounds to 10 bits after the point.
+    var multiple = (x * 8193.0).realize()
+    return (multiple - (multiple - x).realize()).realize()
 
 
 def test_overlapping_max_pool() raises:

@@ -329,6 +329,27 @@ AVX-512: 8 rows need more than AVX2's 16 vector registers, and ran at
 efficiency cores are slower, so 14 threads reach 5.7x to 6.6x one. The
 smallest product is mostly packing and thread overhead.
 
+## Products on a GPU
+
+```sh
+pixi run mojo build -I . -o build/gpu_products benchmarks/gpu_products.mojo
+build/gpu_products
+```
+
+The best of 11 runs, in ms, at each precision of
+`set_float32_matmul_precision`, on cloud GPUs (2026-12-25). Convolutions
+are 3 x 3, on 256 images, with as many channels out as in.
+
+| | A10: highest | high | medium | RTX PRO 6000: highest | high | medium |
+|---|---:|---:|---:|---:|---:|---:|
+| 4,096 x 4,096 matrices | 12.8 | 9.4 | 7.6 | 3.3 | 2.9 | 2.3 |
+| 64 channels, 32 x 32 | 3.2 | 1.9 | 1.8 | 0.82 | 0.62 | 0.54 |
+| its gradient, image | 4.0 | 2.6 | 2.3 | 1.29 | 1.08 | 0.96 |
+| its gradient, filter | 3.1 | 2.8 | 2.4 | 1.16 | 1.14 | 1.31 |
+| 512 channels, 4 x 4 | 2.1 | 1.7 | 1.6 | 0.72 | 0.64 | 0.55 |
+| its gradient, image | 3.9 | 2.9 | 2.3 | 1.53 | 1.18 | 0.97 |
+| its gradient, filter | 2.7 | 1.8 | 1.6 | 0.99 | 0.89 | 0.82 |
+
 ## Against the brief's bar
 
 `~/markdown/tinygrad-mojo.md` sets seven criteria. Where this stands:

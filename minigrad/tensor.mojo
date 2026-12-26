@@ -160,6 +160,29 @@ def _next_uniform() -> Float64:
     return Float64(_next_u64() >> 11) * (1.0 / 9007199254740992.0)
 
 
+def set_float32_matmul_precision(precision: String) raises:
+    """Lets the GPU round the operands of `float32` matrix products and
+    convolutions, which its tensor cores then multiply several times faster.
+    The results stay `float32`, and are added up in it. As in PyTorch, with
+    its names.
+
+    It holds for every product computed from now on, gradients included, and
+    also for the kernels a `MiniJit` replays. The CPU and GPUs older than
+    NVIDIA's Ampere do not round, and neither do products that are small or
+    have 16 or fewer rows or columns, which would gain nothing. The
+    environment variable `MINIGRAD_MATMUL_PRECISION` sets it at the start.
+
+    Args:
+        precision: "highest" for no rounding, the default; "high" for TF32,
+            which keeps 10 bits after the point; "medium" for `bfloat16`,
+            which keeps 7.
+
+    Raises:
+        If `precision` is none of these.
+    """
+    runtime()[].set_precision(precision)
+
+
 struct TensorCell(Movable):
     """The state shared by every copy of a `Tensor`."""
 
