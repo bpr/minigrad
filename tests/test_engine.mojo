@@ -366,6 +366,75 @@ def test_converted_operand() raises:
     assert_true(graph()[].stats.gemm_kernels >= before + 30)
 
 
+def _kernels_for(x: Tensor) raises -> Int:
+    """Realizes `x` and counts the kernels that took."""
+    var before = graph()[].stats.kernels_run
+    _ = x.realize()
+    return graph()[].stats.kernels_run - before
+
+
+def test_products_in_16_bits() raises:
+    """Both operands and the result in 16-bit floats: no more kernels than
+    in `float32`, and that result, rounded once."""
+    for dt in [DT.float16, DT.bfloat16]:
+        # Outputs within a block, past one, and past a task's share.
+        for s in [[3, 64, 50], [40, 100, 90], [300, 9, 301], [1, 70, 33000]]:
+            var x = _seq([s[0], s[1]], dt).realize()
+            var w = _seq([s[1], s[2]], dt).realize()
+            var wide_x = x.float().contiguous().realize()
+            var wide = wide_x @ w.float().contiguous().realize()
+            var kernels = _kernels_for(wide)
+            var products = graph()[].stats.gemm_kernels
+            var y = x @ w
+            assert_equal(_kernels_for(y), kernels)
+            assert_equal(graph()[].stats.gemm_kernels, products + 1)
+            assert_true(y.dtype() == dt)
+            assert_close(y, wide.cast(dt).tolist(), 0.0)
+        # A batch, and operands read through windows and a pad.
+        var q = _seq([4, 6, 32], dt).realize()
+        var k = _seq([4, 32, 50], dt).realize()
+        assert_close(
+            q @ k,
+            (q.float().contiguous() @ k.float().contiguous()).cast(dt).tolist(),
+            0.0,
+        )
+        var image = _seq([2, 3, 11, 11], dt).realize()
+        var filter = _seq([5, 3, 3, 3], dt).realize()
+        var wide_image = image.float().contiguous().realize()
+        var wide = wide_image.conv2d(
+            filter.float().contiguous().realize(), padding=1
+        )
+        var kernels = _kernels_for(wide)
+        var y = image.conv2d(filter, padding=1)
+        assert_equal(_kernels_for(y), kernels)
+        assert_close(y, wide.cast(dt).tolist(), 0.0)
+
+
+def test_sums_in_16_bits() raises:
+    """Sums of 16-bit floats add up in `float32` and end in 16 bits in one
+    kernel, unless the `float32` sum is wanted too."""
+    # A bfloat16 has 8 bits: adding ones in it would stop at 256.
+    var ones = Tensor.ones(3000, 7).contiguous().cast(DT.bfloat16).realize()
+    var s = ones.sum(0, keepdim=True)
+    assert_equal(_kernels_for(s), 1)
+    assert_close(s, List[Float64](length=7, fill=3008.0), 0.0)
+    # A graph transformation adds up in it as well: the gradient of a value
+    # that is broadcast.
+    var b = Tensor.ones(7).cast(DT.bfloat16).contiguous().requires_grad_()
+    (ones * b).sum().backward()
+    assert_true(b.grad().dtype() == DT.bfloat16)
+    assert_close(b.grad(), List[Float64](length=7, fill=3008.0), 0.0)
+    var x = _seq([600, 5])
+    var wide = x.sum(0)
+    var narrow = wide.cast(DT.bfloat16)
+    Tensor.realize_all([narrow, wide])
+    assert_close(narrow, wide.cast(DT.bfloat16).tolist(), 0.0)
+    assert_close(wide, x.contiguous().sum(0).tolist(), 1e-2)
+    # Through a second conversion, which reads the same sum.
+    var again = x.sum(1)
+    Tensor.realize_all([again.cast(DT.bfloat16), again.cast(DT.float16)])
+
+
 def test_pad_over_ops_that_break_zeros() raises:
     """A pad over `exp`, `log`, a reciprocal, a division, `pow` or an
     equality reads zeros where it pads, not `f(0)`: the padded value
@@ -391,8 +460,7 @@ def test_pad_over_ops_that_break_zeros() raises:
 
 def test_unconverted_operand() raises:
     """An operand cast from a type gemm does not convert (uint8 images,
-    int32), or a second converted operand, is materialized first: the
-    product still runs on gemm."""
+    int32) is materialized first: the product still runs on gemm."""
     var x = (_seq([40, 100]) * 3.0).round().abs()
     var w = _seq([100, 90])
     for dt in [DT.uint8, DT.int32, DT.float16]:

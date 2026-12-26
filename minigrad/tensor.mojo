@@ -209,6 +209,25 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     var cell: ArcPointer[TensorCell]
 
+    # ---- autocast
+
+    def _for_product(self) -> Tensor:
+        """This tensor as an operand of a product: in the 16-bit type of
+        `autocast` where it is on."""
+        var to = graph()[].autocast
+        if to == DT.float32 or not (
+            self.dtype() == DT.float32 or self.dtype().is_half()
+        ):
+            return self
+        return self.cast(to)
+
+    def _in_full(self) -> Tensor:
+        """This tensor as an operand of what `autocast`, where it is on, has
+        computed in `float32`."""
+        if graph()[].autocast == DT.float32 or not self.dtype().is_half():
+            return self
+        return self.cast(DT.float32)
+
     # ---- construction
 
     def __init__(out self, uop: UOp):
@@ -1085,10 +1104,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return self.div(self._scalar(Float64(rhs), True))
 
     def __rtruediv__(self, lhs: Float64) raises -> Tensor:
-        return self._scalar(lhs, False).div(self)
+        return self._scalar(lhs, False).div(self._in_full())
 
     def __rtruediv__(self, lhs: Int) raises -> Tensor:
-        return self._scalar(Float64(lhs), True).div(self)
+        return self._scalar(Float64(lhs), True).div(self._in_full())
 
     def __floordiv__(self, rhs: Tensor) raises -> Tensor:
         return self.idiv(rhs)
@@ -1145,19 +1164,19 @@ struct Tensor(ImplicitlyCopyable, Writable):
             return self.ones_like()
         if e == 1.0:
             return self
+        var x = self._in_full()
         if e == 2.0:
-            return self * self
+            return x * x
         if e == 3.0:
-            return self * self * self
+            return x * x * x
         if e == 0.5:
-            return self.sqrt()
+            return x.sqrt()
         if e == -0.5:
-            return self.rsqrt()
+            return x.rsqrt()
         if e == -1.0:
-            return self.reciprocal()
+            return x.reciprocal()
         if e == -2.0:
-            return (self * self).reciprocal()
-        var x = self
+            return (x * x).reciprocal()
         if not x.dtype().is_float():
             x = x.cast(DT.default_float)
         return x._binary(OP_POW, x._scalar(e, False))
@@ -1165,8 +1184,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def pow(self, e: Tensor) raises -> Tensor:
         """Elementwise power, with broadcasting; computed in floating
         point."""
-        var x = self
-        var y = e
+        var x = self._in_full()
+        var y = e._in_full()
         if not promote(x.dtype(), y.dtype()).is_float():
             x = x.cast(DT.default_float)
         return x._binary(OP_POW, y)
@@ -1273,11 +1292,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def exp(self) raises -> Tensor:
         """Elementwise `e ** x`."""
-        return self._unary(OP_EXP)
+        return self._in_full()._unary(OP_EXP)
 
     def log(self) raises -> Tensor:
         """Elementwise natural logarithm."""
-        return self._unary(OP_LOG)
+        return self._in_full()._unary(OP_LOG)
 
     def sqrt(self) raises -> Tensor:
         """Elementwise square root."""
@@ -1285,11 +1304,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def rsqrt(self) raises -> Tensor:
         """Elementwise `1 / sqrt(x)`."""
-        return self._unary(OP_SQRT).reciprocal()
+        return self._in_full()._unary(OP_SQRT).reciprocal()
 
     def reciprocal(self) raises -> Tensor:
         """Elementwise `1 / x`."""
-        return self._unary(OP_RECIP)
+        return self._in_full()._unary(OP_RECIP)
 
     def sin(self) raises -> Tensor:
         """Elementwise sine."""
@@ -1301,7 +1320,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def tan(self) raises -> Tensor:
         """Elementwise tangent."""
-        return self.sin() / self.cos()
+        var x = self._in_full()
+        return x.sin() / x.cos()
 
     def trunc(self) raises -> Tensor:
         """Rounds every element toward zero."""
@@ -1343,7 +1363,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def square(self) raises -> Tensor:
         """Elementwise `x * x`."""
-        return self * self
+        var x = self._in_full()
+        return x * x
 
     def abs(self) raises -> Tensor:
         """Elementwise absolute value."""
@@ -1359,11 +1380,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def sigmoid(self) raises -> Tensor:
         """Elementwise logistic function `1 / (1 + exp(-x))`."""
-        return (1.0 + self.neg().exp()).reciprocal()
+        var y = (1.0 + self.neg().exp()).reciprocal()
+        return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def tanh(self) raises -> Tensor:
         """Elementwise hyperbolic tangent."""
-        return 2.0 * (2.0 * self).sigmoid() - 1.0
+        var x = self._in_full()
+        var y = 2.0 * (2.0 * x).sigmoid() - 1.0
+        return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def gelu(self) raises -> Tensor:
         """The Gaussian error linear unit (tanh approximation)."""
@@ -1371,9 +1395,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
         # that `x` is all the backward pass needs kept. `detach` makes this
         # gate's nodes different from those: a node that both passes read
         # would get a buffer.
-        var x = self if self.dtype().is_float() else self.float()
+        var x = self._in_full() if self.dtype().is_float() else self.float()
         var fixed = x.detach()
-        return Tensor((fixed * fixed._gelu_gate()).uop().as_gelu(x.uop()))
+        var y = Tensor((fixed * fixed._gelu_gate()).uop().as_gelu(x.uop()))
+        return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def _gelu_gate(self) raises -> Tensor:
         """What `gelu` multiplies `x` by: `(1 + tanh(u)) / 2`, which is
@@ -1392,7 +1417,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def silu(self) raises -> Tensor:
         """The sigmoid linear unit `x * sigmoid(x)` (swish)."""
-        return self * self.sigmoid()
+        var x = self._in_full()
+        var y = x * x.sigmoid()
+        return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def leaky_relu(self, neg_slope: Float64 = 0.01) raises -> Tensor:
         """`x` where positive, `neg_slope * x` elsewhere."""
@@ -1400,7 +1427,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def softplus(self, beta: Float64 = 1.0) raises -> Tensor:
         """Elementwise `log(1 + exp(beta * x)) / beta`."""
-        return (1.0 + (self * beta).exp()).log() * (1.0 / beta)
+        var x = self._in_full()
+        return (1.0 + (x * beta).exp()).log() * (1.0 / beta)
 
     def clip(self, lo: Float64, hi: Float64) raises -> Tensor:
         """Limits every element to [`lo`, `hi`]."""
@@ -1857,14 +1885,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def sum(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
         """The sum over the given dimensions (all when none are given).
         Narrow integers and booleans are summed as 32-bit integers, and
-        16-bit floats in `float32` and converted back, as in tinygrad."""
+        16-bit floats in `float32` and converted back, as in tinygrad, but
+        for `autocast`."""
         return self.sum(_list(axis), keepdim)
 
     def sum(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
         """The sum over `axes` (all dimensions when empty)."""
         var x = self.cast(sum_acc_dtype(self.dtype()))
         var s = x._reduce(REDUCE_SUM, axes, keepdim)
-        if self.dtype().is_half():
+        if self.dtype().is_half() and graph()[].autocast == DT.float32:
             return s.cast(self.dtype())
         return s
 
@@ -1905,10 +1934,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def mean(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
         """The mean over `axes` (all dimensions when empty)."""
         var x = self
-        if not x.dtype().is_float():
+        if not x.dtype().is_float() or x.dtype().is_half():
             x = x.cast(DT.default_float)
-        var s = x._reduce(REDUCE_SUM, axes, keepdim)
-        return s * (1.0 / Float64(self._count(axes)))
+        var y = x._reduce(REDUCE_SUM, axes, keepdim) * (
+            1.0 / Float64(self._count(axes))
+        )
+        return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def `var`(
         self, *axis: Int, keepdim: Bool = False, correction: Int = 1
@@ -1922,25 +1953,29 @@ struct Tensor(ImplicitlyCopyable, Writable):
     ) raises -> Tensor:
         """The variance over `axes` (all dimensions when empty)."""
         var x = self
-        if not x.dtype().is_float():
+        if not x.dtype().is_float() or x.dtype().is_half():
             x = x.cast(DT.default_float)
         var m = x._reduce(REDUCE_SUM, axes, True) * (
             1.0 / Float64(self._count(axes))
         )
         var d = x - m
         var n = max(1, self._count(axes) - correction)
-        return (d * d)._reduce(REDUCE_SUM, axes, keepdim) * (1.0 / Float64(n))
+        var y = (d * d)._reduce(REDUCE_SUM, axes, keepdim) * (1.0 / Float64(n))
+        return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def std(
         self, *axis: Int, keepdim: Bool = False, correction: Int = 1
     ) raises -> Tensor:
         """The standard deviation over the given dimensions."""
-        return self.`var`(_list(axis), keepdim, correction).sqrt()
+        return self.std(_list(axis), keepdim, correction)
 
     def std(
         self, axes: List[Int], keepdim: Bool = False, correction: Int = 1
     ) raises -> Tensor:
         """The standard deviation over `axes` (all dimensions when empty)."""
+        if self.dtype().is_half():
+            var y = self.float().`var`(axes, keepdim, correction).sqrt()
+            return y.cast(self.dtype())
         return self.`var`(axes, keepdim, correction).sqrt()
 
     def argmax(self, axis: Int = -1) raises -> Tensor:
@@ -1961,21 +1996,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def logsumexp(self, axis: Int = -1, keepdim: Bool = False) raises -> Tensor:
         """`log(sum(exp(x)))` along `axis`, computed stably."""
-        var m = self._reduce(REDUCE_MAX, [axis], True).detach()
-        var s = (self - m).exp()._reduce(REDUCE_SUM, [axis], True).log() + m
+        var x = self._in_full()
+        var m = x._reduce(REDUCE_MAX, [axis], True).detach()
+        var s = (x - m).exp()._reduce(REDUCE_SUM, [axis], True).log() + m
         if keepdim:
             return s
         return s.squeeze(axis)
 
     def softmax(self, axis: Int = -1) raises -> Tensor:
         """Exponentials normalized to sum to 1 along `axis`."""
-        var m = self - self._reduce(REDUCE_MAX, [axis], True).detach()
+        var x = self._in_full()
+        var m = x - x._reduce(REDUCE_MAX, [axis], True).detach()
         var e = m.exp()
         return e / e._reduce(REDUCE_SUM, [axis], True)
 
     def log_softmax(self, axis: Int = -1) raises -> Tensor:
         """The logarithm of `softmax`, computed stably."""
-        var m = self - self._reduce(REDUCE_MAX, [axis], True).detach()
+        var x = self._in_full()
+        var m = x - x._reduce(REDUCE_MAX, [axis], True).detach()
         return m - m.exp()._reduce(REDUCE_SUM, [axis], True).log()
 
     # ---- linear algebra
@@ -2007,9 +2045,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
             ws.append(1)
         for i in range(n2 - k, n2):
             ws.append(sw[i])
-        var x = self.reshape(xs)
-        var y = w.reshape(ws)
+        var x = self._for_product().reshape(xs)
+        var y = w._for_product().reshape(ws)
         y = y.transpose(-1, -k)
+        if x.dtype().is_half() and y.dtype().is_half():
+            return x._sum_product(y, [x.ndim() - 1], False)
         return (x * y).sum(-1)
 
     def matmul(self, w: Tensor) raises -> Tensor:
@@ -2022,8 +2062,20 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """`self @ weight + bias`, with `weight` of shape (in, out)."""
         var y = self.dot(weight)
         if bias:
-            return y + bias.value()
+            return y + bias.value()._for_product()
         return y
+
+    def _sum_product(
+        self, other: Tensor, axes: List[Int], keepdim: Bool
+    ) raises -> Tensor:
+        """The sum of `self * other` over `axes`, in their promoted type. For
+        two 16-bit floats it is computed in `float32`, which holds each
+        product exactly, and rounded once."""
+        var dt = promote(self.dtype(), other.dtype())
+        if self.dtype().is_half() and other.dtype().is_half():
+            var product = self.cast(DT.float32) * other.cast(DT.float32)
+            return product._reduce(REDUCE_SUM, axes, keepdim).cast(dt)
+        return (self * other)._reduce(REDUCE_SUM, axes, keepdim)
 
     # ---- convolution and pooling
 
@@ -2137,7 +2189,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             pad.append(padding)
             pad.append(padding)
         # (bs, groups * cin, o..., k...)
-        var x = self.pad(pad)._pool(kernel, strides, dilations)
+        var input = self._for_product()
+        var filters = weight._for_product()
+        var x = input.pad(pad)._pool(kernel, strides, dilations)
         var rcout = cout // groups
         var o = List[Int]()
         var xsh = x.shape()
@@ -2165,7 +2219,6 @@ struct Tensor(ImplicitlyCopyable, Writable):
         wsh.append(cin)
         for j in range(nd):
             wsh.append(kernel[j])
-        var prod = x * weight.reshape(wsh)
         var axes = List[Int]()
         for j in range(1 + nd):
             axes.append(3 + nd + j)
@@ -2173,18 +2226,18 @@ struct Tensor(ImplicitlyCopyable, Writable):
         for j in range(nd):
             out_shape.append(o[j])
         var ret = Tensor(
-            prod._reduce(REDUCE_SUM, axes, True)
+            x._sum_product(filters.reshape(wsh), axes, True)
             .reshape(out_shape)
             .uop()
             .as_conv(
-                self.uop(), weight.uop(), [groups, stride, dilation, padding]
+                input.uop(), filters.uop(), [groups, stride, dilation, padding]
             )
         )
         if bias:
             var bsh: List[Int] = [1, cout]
             for _ in range(nd):
                 bsh.append(1)
-            return ret + bias.value().reshape(bsh)
+            return ret + bias.value()._for_product().reshape(bsh)
         return ret
 
     def max_pool2d(self, kernel: Int = 2, stride: Int = -1) raises -> Tensor:
@@ -2216,11 +2269,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
         self, weight: Tensor, bias: Tensor, mean: Tensor, invstd: Tensor
     ) raises -> Tensor:
         """`(self - mean) * invstd * weight + bias`, with the four
-        per-channel vectors broadcast along dimension 1."""
+        per-channel vectors broadcast along dimension 1. In the type of this
+        tensor: a 16-bit float is computed in that of the others and rounded
+        once."""
         var shape = List[Int](length=self.ndim(), fill=1)
         shape[1] = self.shape()[1]
         var x = self - mean.reshape(shape)
-        return x * (weight * invstd).reshape(shape) + bias.reshape(shape)
+        var y = x * (weight * invstd).reshape(shape) + bias.reshape(shape)
+        return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     # ---- attention
 
@@ -2314,7 +2370,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def layernorm(self, axis: Int = -1, eps: Float64 = 1e-5) raises -> Tensor:
         """Normalizes to zero mean and unit variance along `axis`."""
-        var y = self - self.mean(axis, keepdim=True)
+        var x = self._in_full()
+        var y = x - x.mean(axis, keepdim=True)
         return y * ((y * y).mean(axis, keepdim=True) + eps).rsqrt()
 
     @staticmethod

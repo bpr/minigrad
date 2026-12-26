@@ -20,11 +20,12 @@ than a thread can have.
 When C is small and K large (the gradient of the weights), the terms are
 divided among blocks too, and a second kernel adds their partial sums.
 
-A batch of contractions is one launch, with more blocks. An operand stored
-as `float16`, `bfloat16`, or `int8` is converted as it is read.
+A batch of contractions is one launch, with more blocks. Operands stored as
+`float16`, `bfloat16`, or `int8` are converted as they are read, and sums are
+rounded as they are written if the output is a 16-bit float.
 
-**Tensor cores.** If the operands may be rounded to TF32 or `bfloat16`
-(`Rounding`), 32 threads together (a warp) add the product of a 16 x 8 or
+**Tensor cores.** If the operands may be rounded to TF32 or `bfloat16`, or are
+stored in no more bits than that (`Rounding`), 32 threads together (a warp) add the product of a 16 x 8 or
 16 x 16 piece of A and a piece of B of 8 columns to a 16 x 8 piece of C, in
 one instruction, `mma`. The sums stay in `float32`. Tiles and slices are
 divided as before, but which elements a thread holds is up to the
@@ -62,6 +63,13 @@ struct Rounding(Equatable, ImplicitlyCopyable, Writable):
     """`float32` with 10 bits after the point instead of 23."""
     comptime BFLOAT16 = Rounding(2)
     """7 bits after the point."""
+
+    @staticmethod
+    def exact_for(dt: DT) -> Rounding:
+        """The most rounding that changes no `dt`."""
+        if dt == DT.bfloat16 or dt == DT.int8:
+            return Rounding.BFLOAT16
+        return Rounding.TF32 if dt == DT.float16 else Rounding.NONE
 
     def per_word(self) -> Int:
         """The operands' elements in 32 bits of shared memory."""
@@ -201,9 +209,29 @@ def _read(dt: DT, to: String, address: String, scratch: String) -> String:
     )
 
 
-def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
-    """The kernel `contract` for tiles of this shape and operands stored in
-    these types, and `add_parts` if the terms are divided.
+def _write(dt: DT, address: String, sum: String, on: String = "") -> String:
+    """Code that writes a `float32` as a `dt`, if the predicate `on` holds."""
+    if dt == DT.float16:
+        return String(
+            t"cvt.rn.f16.f32 %h, {sum}; {on} st.global.b16 [{address}], %h;\n"
+        )
+    if dt == DT.bfloat16:
+        # To nearest, ties to even; a carry must not make a NaN a number.
+        # (There is an instruction for it, but only from `sm_80` on.)
+        return String(
+            t"mov.b32 %w11, {sum}; shr.u32 %w12, %w11, 16; and.b32 %w12, %w12,"
+            t" 1;\nadd.u32 %w11, %w11, %w12; add.u32 %w11, %w11, 32767;"
+            t" shr.u32 %w11, %w11, 16;\nsetp.nan.f32 %p3, {sum}, {sum};"
+            t" selp.b32 %w11, 32704, %w11, %p3;\n{on} st.global.u16"
+            t" [{address}], %w11;\n"
+        )
+    return String(t"{on} st.global.f32 [{address}], {sum};\n")
+
+
+def contraction_ptx(t: Tiles, a_type: DT, b_type: DT, c_type: DT) -> String:
+    """The kernel `contract` for tiles of this shape, operands stored in
+    these types, and an output in `c_type`, and `add_parts` if the terms are
+    divided.
 
     `contract` takes the addresses of the output (or of the parts), A, B,
     and the tables ci, cj, ai, ak, bk, bj, and those of each contraction's
@@ -286,7 +314,7 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
     for i in range(3):
         if i == 0 and split:
             continue
-        var size = 4 if i == 0 else (a_type if i == 1 else b_type).itemsize()
+        var size = [c_type, a_type, b_type][i].itemsize()
         s += String(
             t"ld.param.u64 %d41, [p_{names[9 + i]}]; add.u64 %d41, %d41, %d40;"
             t" ld.global.u32 %r34, [%d41];\nmul.wide.s32 %d42, %r34, {size};"
@@ -504,12 +532,17 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT) -> String:
             for c in range(nc):
                 s += String(
                     t"add.u32 %w10, %w9, %w{16 + c}; mul.wide.s32 %d31,"
-                    t" %w10, 4; add.u64 %d31, %d31, %d0;\n@%q{c}"
-                    t" st.global.f32 [%d31], %c{sum(r, c)};\n"
+                    t" %w10, {c_type.itemsize()}; add.u64 %d31, %d31, %d0;\n"
+                )
+                s += _write(
+                    c_type,
+                    "%d31",
+                    String(t"%c{sum(r, c)}"),
+                    String(t"@%q{c}"),
                 )
     s += "done: ret;\n}\n"
     if split:
-        s += _add_parts_ptx()
+        s += _add_parts_ptx(c_type)
     return s^
 
 
@@ -577,14 +610,15 @@ def _multiply_ptx(t: Tiles, pieces_a: Int, pieces_b: Int) -> String:
     return s^
 
 
-def _add_parts_ptx() -> String:
+def _add_parts_ptx(c_type: DT) -> String:
     """`add_parts(parts, c, ci, cj, cb, m, n, rows, columns, count,
-    batch)`: one thread per element of C adds its partial sums."""
+    batch)`: one thread per element of C, stored in `c_type`, adds its
+    partial sums."""
     var s = String(".visible .entry add_parts(")
     for i in range(11):
         s += String(t"{', ' if i > 0 else ''}.param .u64 p{i}")
     s += ") {\n.reg .u64 %d<16>; .reg .u32 %r<32>; .reg .f32 %f<2>;"
-    s += " .reg .pred %p<2>;\n"
+    s += " .reg .pred %p<4>; .reg .u32 %w<16>; .reg .b16 %h;\n"
     for i in range(5):
         s += String(t"ld.param.u64 %d{i}, [p{i}];\n")
     for i in range(5, 11):
@@ -612,6 +646,10 @@ def _add_parts_ptx() -> String:
         )
     return (
         s
-        + "mul.wide.s32 %d8, %r21, 4; add.u64 %d8, %d8, %d1;"
-        " st.global.f32 [%d8], %f0;\ndone: ret;\n}\n"
+        + String(
+            t"mul.wide.s32 %d8, %r21, {c_type.itemsize()};"
+            t" add.u64 %d8, %d8, %d1;\n"
+        )
+        + _write(c_type, "%d8", "%f0")
+        + "done: ret;\n}\n"
     )

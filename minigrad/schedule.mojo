@@ -153,6 +153,19 @@ def _looks_through(op: Int) -> Bool:
     return is_movement(op) or op == OP_DETACH or is_marker(op)
 
 
+def _widens_or_narrows(node: Int) -> Bool:
+    """Whether `node` converts between `float32` and a 16-bit float, which
+    is part of reading or writing the latter."""
+    var g = graph()
+    if g[].nodes[node].op != OP_CAST:
+        return False
+    var to = g[].nodes[node].dtype
+    var from_ = g[].nodes[g[].nodes[node].s0].dtype
+    return (to.is_half() and from_ == DT.float32) or (
+        from_.is_half() and to == DT.float32
+    )
+
+
 struct _Scheduler(Movable):
     var order: List[Int]
     """The unrealized graph below the roots, inputs first."""
@@ -232,29 +245,26 @@ struct _Scheduler(Movable):
                 continue
             if not self._is_contraction(node, m):
                 continue
-            var converted = False
             for j in range(2):
                 var s = g[].nodes[m].s0 if j == 0 else g[].nodes[m].s1
                 while is_movement(g[].nodes[s].op):
                     s = g[].nodes[s].s0
-                if g[].nodes[s].op == OP_CAST and not converted:
-                    # A buffer stored in a type gemm converts as it reads
-                    # (bfloat16 weights, say) stays as it is; one operand
-                    # at most (`_contraction_conversion` in the planner).
+                if g[].nodes[s].op == OP_CAST:
+                    # What is converted from a type that products read as it
+                    # is (bfloat16 weights, say) gets a buffer of that type
+                    # (`_multiplies_loads` in the planner).
                     var t = g[].nodes[s].s0
                     while is_movement(g[].nodes[t].op):
                         t = g[].nodes[t].s0
-                    var stored = g[].nodes[t].dtype
                     if (
-                        g[].nodes[t].op == OP_BUFFER
-                        and g[].nodes[s].dtype == DT.float32
-                        and (stored.is_half() or stored == DT.int8)
+                        g[].nodes[s].dtype == DT.float32
+                        and g[].nodes[t].dtype.is_product_operand()
                     ):
-                        converted = True
-                        continue
+                        s = t
                 var sop = g[].nodes[s].op
                 if sop != OP_BUFFER and sop != OP_CONST:
                     self.is_root[g[].pos[s]] = True
+        self._store_narrow(roots, forced)
         # What a gather reads, below its movements, needs a buffer. (A
         # constant too: its one element.)
         for i in range(n):
@@ -305,6 +315,45 @@ struct _Scheduler(Movable):
                 elif self.owner[p] != c:
                     self.owner[p] = _MULTI
 
+    def _store_narrow(mut self, roots: List[Int], forced: List[Int]):
+        """Has reductions in `float32` that are only converted to a 16-bit
+        float store that: the conversion is the root, not the reduction."""
+        var g = graph()
+        var n = len(self.order)
+        var reads = List[Int](length=n, fill=0)
+        for node in self.order:
+            for j in range(3):
+                var s = g[].nodes[node].s0
+                if j == 1:
+                    s = g[].nodes[node].s1
+                elif j == 2:
+                    s = g[].nodes[node].s2
+                if s >= 0:
+                    reads[g[].pos[s]] += 1
+        for i in range(n):
+            var node = self.order[i]
+            if self._narrowed(node) < 0:
+                continue
+            var reduction = g[].nodes[node].s0
+            if (
+                reads[g[].pos[reduction]] == 1
+                and reduction not in roots
+                and reduction not in forced
+            ):
+                self.is_root[g[].pos[reduction]] = False
+                self.is_root[i] = True
+
+    def _narrowed(self, node: Int) -> Int:
+        """The `float32` reduction that `node` converts to a 16-bit float, or
+        -1 if it is something else."""
+        var g = graph()
+        if g[].nodes[node].op != OP_CAST or not g[].nodes[node].dtype.is_half():
+            return -1
+        var s = g[].nodes[node].s0
+        if g[].nodes[s].op != OP_REDUCE or g[].nodes[s].dtype != DT.float32:
+            return -1
+        return s
+
     def _recompute(self, root: Int) -> Bool:
         """Whether each kernel that reads elementwise node `root` should
         compute it, rather than one kernel store it for all.
@@ -341,7 +390,7 @@ struct _Scheduler(Movable):
                 if read > nbytes + nbytes // 8:
                     return False
                 continue
-            if not _looks_through(op):
+            if not _looks_through(op) and not _widens_or_narrows(node):
                 ops += 1
                 if ops > RECOMPUTE_OPS or not _is_cheap(op):
                     return False
@@ -630,13 +679,18 @@ struct _Scheduler(Movable):
         for i in range(len(self.order)):
             if not self.is_root[i]:
                 continue
-            var node = self.order[i]
+            var root = self.order[i]
+            var node = root
+            var reduction = self._narrowed(root)
+            if reduction >= 0 and not self.is_root[g[].pos[reduction]]:
+                node = reduction
             var op = g[].nodes[node].op
             var dt = g[].nodes[node].dtype
             var shape = g[].nodes[node].shape.copy()
             if op == OP_REDUCE or op == OP_SCATTER_ADD:
                 shape = g[].nodes[g[].nodes[node].s0].shape.copy()
-            var k = Kernel(node, shape^, dt)
+            var k = Kernel(root, shape^, dt)
+            k.stored = g[].nodes[root].dtype
             if op == OP_SCATTER_ADD:
                 k.reduce_op = REDUCE_SUM
                 k.reduce_axes.append(g[].nodes[node].arg[0])
@@ -680,7 +734,7 @@ struct _Scheduler(Movable):
             ref k = self.kernels[i]
             sources.append(List[Int]())
             readers.append(List[Int]())
-            nbytes[i] = k.out_size() * k.dtype.itemsize()
+            nbytes[i] = k.out_size() * k.stored.itemsize()
             kernel_of[g[].pos[k.root]] = i
             for l in k.loads:
                 if g[].stamp[l.node] != g[].epoch:
@@ -841,8 +895,11 @@ struct _Scheduler(Movable):
             var red = String("")
             if k.reduce_op >= 0:
                 red = String(t" reduce {k.reduce_axes}")
+            var types = String(k.dtype)
+            if k.stored != k.dtype:
+                types += String(t" as {k.stored}")
             label = String(
-                t"{k.dtype} {k.shape}{red}  loads {len(k.loads)} instrs"
+                t"{types} {k.shape}{red}  loads {len(k.loads)} instrs"
                 t" {len(k.instrs)}"
             )
             if again:
@@ -851,7 +908,7 @@ struct _Scheduler(Movable):
             plan_id,
             g[].pos[k.root],
             inputs^,
-            k.out_size() * k.dtype.itemsize(),
+            k.out_size() * k.stored.itemsize(),
             k.instrs.copy(),
             label^,
             again,
@@ -902,7 +959,7 @@ struct _Lifetimes(Movable):
         for t in range(n):
             ref k = s.kernels[s.sequence[t]]
             number[g[].pos[k.root]] = t
-            self.nbytes.append(k.out_size() * k.dtype.itemsize())
+            self.nbytes.append(k.out_size() * k.stored.itemsize())
             self.reads.append(List[Int]())
             var sources = List[Int]()
             for l in k.loads:
@@ -1107,7 +1164,7 @@ def _run_staged(
             result = stage(out_buf)
         run_plan(plan, g[].buffers[result].ptr, ins, instrs)
         if result != out_buf:
-            var count = plan.out_size * plan.dtype.itemsize()
+            var count = plan.out_size * plan.stored.itemsize()
             g[].copy_buffer(result, out_buf, count)
     finally:
         for s in staged:

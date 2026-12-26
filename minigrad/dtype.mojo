@@ -62,6 +62,11 @@ struct DT(Equatable, Hashable, ImplicitlyCopyable, Writable):
         are for storage: arithmetic on them is done in `float32`."""
         return self.code == 9 or self.code == 10
 
+    def is_product_operand(self) -> Bool:
+        """Whether the kernels of `float32` products and convolutions can
+        read operands stored in this type, which is narrower."""
+        return self.is_half() or self == DT.int8
+
     def is_bool(self) -> Bool:
         """Whether this is `bool`."""
         return self.code == 0

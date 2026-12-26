@@ -88,11 +88,10 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
    and reductions are done, and so is the contraction kernel: mojepa's
    ResNet-18 step takes 0.22 s, 15 times less than on the CPU, and
    PyTorch 0.15 s in the same precision. Products can use tensor cores,
-   in TF32 or `bfloat16`, if asked to. Next: activations that stay in
-   `bfloat16`, as under PyTorch's autocast.
+   in TF32 or `bfloat16`, if asked to, and activations stay in `bfloat16`
+   under `autocast`, as in PyTorch.
 5. **Several GPUs**, to match tinygrad (`Tensor.shard`) and PyTorch
-   (`DistributedDataParallel`, `FullyShardedDataParallel`). After
-   activations in `bfloat16`; sooner if a model does not fit on one. The steps are in
+   (`DistributedDataParallel`, `FullyShardedDataParallel`). The steps are in
    [gpu-plan.md](../gpu-plan.md), "Several GPUs".
 6. **The benchmark matrix** of the brief: PyTorch (eager and compiled),
    llama.cpp, and MAX as comparators; vision models; dynamic shapes;
@@ -137,6 +136,13 @@ GPU (item 4). Numbers are in `benchmarks/README.md`.
   kept for the backward pass, so what is left to save is the time of
   making it: a mask that knows about windows, or a `gemm` packer that pads
   as it packs, would.
+- **Loss scaling**, without which gradients in `float16` can vanish. Not
+  needed while everything trains in `bfloat16`, which has the range of
+  `float32`. Worth adding if a model trains worse in `bfloat16` (`float16`
+  rounds less), or for a GPU whose fast 16-bit products take `float16`
+  only. The loss is scaled up, the gradients down, and a step with an
+  infinite or NaN gradient skipped, which must either read a flag from the
+  GPU every step or be part of every optimizer.
 - `prod` reduction; `scatter` that overwrites; `einsum`.
 - `mojo format` the tree and wire a doc-string check into `pixi run`.
 

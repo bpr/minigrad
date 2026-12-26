@@ -246,9 +246,12 @@ struct BatchNorm(Copyable, Module):
             if d != 1:
                 axes.append(d)
         var count = x.numel() // x.shape()[1]
-        var mean = x._reduce(0, axes, False) * (1.0 / Float64(count))
+        # The statistics, and what is computed from them, are not rounded to
+        # 16 bits where `x` is.
+        var wide = x.float() if x.dtype().is_half() else x
+        var mean = wide._reduce(0, axes, False) * (1.0 / Float64(count))
         # d(var)/d(mean) is zero: the mean is detached, as in tinygrad.
-        var y = x - mean.detach().reshape(shape)
+        var y = wide - mean.detach().reshape(shape)
         var variance = (y * y)._reduce(0, axes, False) * (1.0 / Float64(count))
         var unbiased = Float64(count) / Float64(max(1, count - 1))
         _ = self.running_mean.assign(

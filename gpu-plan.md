@@ -324,11 +324,21 @@ Each step ends with something that can be tested against the CPU.
    245 ms for 256 images on the cloud machine, in one thread, where the
    desktop takes 23.
 
-   Not done: values that *stay* in `bfloat16` between operations, as under
-   PyTorch's autocast, which halves the memory they take and the time to
-   read them. The operands of these products are still read as `float32`.
-7. **What the measurements ask for.** Likely candidates: activations in
-   `bfloat16`; fusing the elementwise tail of a reduction (worth little on
+   **Activations in `bfloat16`** (2026-12-26): `autocast`, as in PyTorch.
+   Products read and write 16 bits, and so do most kernels between them.
+   On an A10, on made-up data, step times in ms and the GPU memory held in
+   MiB:
+
+   | Step, batch | highest | medium | `autocast` | held before | with it |
+   |---|---:|---:|---:|---:|---:|
+   | `image_jepa`, ResNet-18, 256 | 557 | 410 | 380 | 2,974 | 1,862 |
+   | `ac_video_jepa`, 384 | 734 | 647 | 537 | 12,430 | 6,900 |
+   | `image_jepa`, ViT-S, 512 | | 664 | 698 | 5,610 | 4,886 |
+
+   The transformer gains little memory and is 5% slower than at "medium".
+   Its residual stream stays in `float32`, as in PyTorch, so there is more
+   converting; which kernels cost the time was not looked at.
+7. **What the measurements ask for.** Likely candidates: fusing the elementwise tail of a reduction (worth little on
    the CPU, more where each pass goes to memory); random numbers on the
    device.
 

@@ -136,9 +136,18 @@ in `docs/python.md`.
   16-bit floats is done in their own type, element by element, as in
   tinygrad; their sums accumulate in `float32` and are converted back,
   as in tinygrad. The fp8 types are absent.
+- **Matrix products and convolutions of 16-bit floats** multiply in
+  `float32`, where each product is exact, and round the sum once.
+  tinygrad rounds every product to 16 bits first. `mean`, `var`, `std`,
+  `sigmoid`, `tanh`, `gelu`, `silu`, and `BatchNorm` of 16-bit floats also
+  compute in `float32` and round their results only.
 - **`set_float32_matmul_precision`** is PyTorch's. tinygrad has no such
   setting. It lets the GPU round the operands of `float32` products to
   TF32 or `bfloat16`; the default rounds nothing.
+- **`autocast`** is PyTorch's as well: a context in which products give
+  `bfloat16` and functions that need precision `float32`. tinygrad has
+  only a default type for everything. There is no loss scaling, so
+  `float16` is of little use for training. The Python bindings lack it.
 - **`minigrad.linalg`** (`solve`, `det`, `inv`, `cholesky`, `eigh`) has no
   counterpart in tinygrad, whose `Tensor` has `qr` and `svd` built from
   tensor operations. These are eager host routines in float64, not

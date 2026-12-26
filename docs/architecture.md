@@ -79,7 +79,9 @@ and keeps it. Large `float32` products take the kernel of
 If `set_float32_matmul_precision` allows it to round the operands, that
 kernel runs on tensor cores (NVIDIA's Ampere or newer). The precision is
 looked up when a kernel is launched, so plans, schedules, and captured
-steps do not depend on it.
+steps do not depend on it. Operands that fit in the 16 bits tensor cores
+read (`bfloat16`, `int8`, and in TF32 `float16`) lose nothing there, and
+always run on them.
 A kernel whose indices do not fit in 32 bits, or that scatters 8 or 16-bit
 integers, runs on the CPU, on copies (`Stats.kernels_staged`).
 
@@ -202,7 +204,7 @@ compute again (see below; the readers are found by propagating
 mark through); and both operands of a contraction, so that the kernel is
 exactly two loads and a multiply. An operand that is a cast of a buffer
 stays unmaterialized when `gemm` can convert it as it reads (16-bit
-floats or int8 into float32, one operand); any other cast is a root.
+floats or int8 into float32); any other cast is a root.
 Such a root is the size of the images, not of their windows: the cast
 builder converts before any movement that keeps every element
 (`UOp.cast`), so `cast(expand(window(x)))` is built as
@@ -589,6 +591,21 @@ output, which factors out of the sum: `x.dot(q) * scale`, a contraction
 followed by an elementwise multiply. Scales that vary along the summed
 dimension (group-wise quantization, as llama.cpp uses for 4-bit
 weights) do not factor out and would need more than this.
+
+**16-bit activations.** A product of two 16-bit floats is built as
+`CAST(REDUCE(CAST(a) * CAST(b)))`: multiplied and summed in `float32`,
+rounded once. It is still one kernel. Both operands stay unmaterialized
+casts, and the `CAST` above the reduction, if it alone reads it, is the
+kernel's root in its place (`_store_narrow`), so that the `float32` sums
+never get a buffer. `Kernel.dtype` is what the kernel computes in,
+`Kernel.stored` what it writes. GPU kernels read and write 16 bits. On
+the CPU, `gemm` converts one operand as it packs it, and `run_plan` the
+other and the output, through temporary memory.
+
+`autocast` (`minigrad/autocast.mojo`) only chooses types while the graph
+is built: `Tensor.dot` and `conv2d` cast their operands, `exp` and its
+like cast theirs back. `compute_gradients` turns it off, so that a
+gradient operation computes in the type of the one it belongs to.
 
 A decode step attends to the cache's first rows rounded up to a
 multiple of 64, with a mask buffer (0 for rows written, -inf after) that

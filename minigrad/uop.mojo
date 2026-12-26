@@ -512,8 +512,16 @@ struct UOp(Equatable, ImplicitlyCopyable):
         # cast is materialized (a contraction operand gemm cannot
         # convert), it is then the size of its source, not of a window
         # or a broadcast. Zeros a pad adds convert to zero either way.
+        # Kernels of products read narrow operands as they are
+        # (`is_product_operand`): there what is materialized is the
+        # padded input below a window, which should be narrow too.
         var op = self.op()
-        if is_movement(op) and op != OP_SHRINK:
+        var stays = (
+            (op == OP_PAD or op == OP_WINDOW)
+            and dt == DT.float32
+            and self.dtype().is_product_operand()
+        )
+        if is_movement(op) and op != OP_SHRINK and not stays:
             return UOp._make1(
                 op, dt, self.shape(), self.arg(), self.src(0).cast(dt)
             )
@@ -783,8 +791,11 @@ struct UOp(Equatable, ImplicitlyCopyable):
             axes: The distinct dimensions to reduce, in increasing order.
 
         Returns:
-            The reduced array, of the same element type.
+            The reduced array, of the same element type. 16-bit floats are
+            added up in `float32`.
         """
+        if rop == REDUCE_SUM and self.dtype().is_half():
+            return self.cast(DT.float32).reduce(rop, axes).cast(self.dtype())
         var n = self.ndim()
         var shape = self.shape()
         var kept = List[Int]()

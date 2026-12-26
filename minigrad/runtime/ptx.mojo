@@ -1083,15 +1083,15 @@ def render(plan: Plan, tiling: Tiling) -> String:
     if not dt.is_float():
         total = w.wrap(0, dt, total)
     if tiling.parts == 1:
-        var to = w.address(0, out_base, store_index, dt.itemsize())
-        w.store(0, dt, to, total)
+        var to = w.address(0, out_base, store_index, plan.stored.itemsize())
+        w.store(0, plan.stored, to, total)
     else:
         var to = w.address(0, out_base, store_index, part_size)
         w.put(0, String(t"st.global.{part_type} [{to}], {total};"))
     var text = head + w.declarations() + shared + before + body + w.before
     text += "done: ret;\n}\n"
     if tiling.parts > 1:
-        text += _render_combine(dt, fold, tiling, part_size, plan.reduce_op)
+        text += _render_combine(plan, fold, tiling, part_size)
     return text^
 
 
@@ -1263,9 +1263,10 @@ def _render_load(
 
 
 def _render_combine(
-    dt: DT, fold: String, tiling: Tiling, part_size: Int, reduce_op: Int
+    plan: Plan, fold: String, tiling: Tiling, part_size: Int
 ) -> String:
     """`combine`: a thread per output reduces its parts."""
+    var dt = plan.dtype
     var w = _Renderer()
     var block = w.op(0, _R32, "mov.u32", "%ctaid.x")
     var thread = w.op(0, _R32, "mov.u32", "%tid.x")
@@ -1275,7 +1276,7 @@ def _render_combine(
     var parts = w.op(0, _R64, "ld.param.u64", "[parts]")
     var first = w.op(0, _R32, "mul.lo.u32", String(t"{i}, {tiling.parts}"))
     var at = w.address(0, parts, first, part_size)
-    var total = w.op(0, _kind(dt), _move(dt), _identity(dt, reduce_op))
+    var total = w.op(0, _kind(dt), _move(dt), _identity(dt, plan.reduce_op))
     var left = w.op(0, _R32, "mov.b32", String(tiling.parts))
     w.put(0, "next:")
     var part = w.op(0, _kind(dt), "ld.global." + _type(dt), String(t"[{at}]"))
@@ -1287,8 +1288,8 @@ def _render_combine(
     if not dt.is_float():
         total = w.wrap(0, dt, total)
     var out_base = w.op(0, _R64, "ld.param.u64", "[out]")
-    var to = w.address(0, out_base, i, dt.itemsize())
-    w.store(0, dt, to, total)
+    var to = w.address(0, out_base, i, plan.stored.itemsize())
+    w.store(0, plan.stored, to, total)
     return (
         "\n.visible .entry combine(.param .u64 out, .param .u64 parts) {\n"
         + w.declarations()

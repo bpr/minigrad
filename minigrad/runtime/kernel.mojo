@@ -178,7 +178,10 @@ struct Kernel(Movable):
     dimension its index is for, which is the one in `reduce_axes`; else
     -1."""
     var dtype: DT
-    """The element type of the output."""
+    """The element type of the value."""
+    var stored: DT
+    """The element type of the output: `dtype`, or the 16-bit float a
+    `float32` reduction ends in."""
     var loads: List[Load]
     var instrs: List[Instr]
     """The program; the last instruction is the value."""
@@ -190,6 +193,7 @@ struct Kernel(Movable):
         self.reduce_axes = List[Int]()
         self.scatter_size = -1
         self.dtype = dtype
+        self.stored = dtype
         self.loads = List[Load]()
         self.instrs = List[Instr]()
 
@@ -215,6 +219,7 @@ struct Kernel(Movable):
             d.append(a)
         d.append(self.scatter_size)
         d.append(self.dtype.code)
+        d.append(self.stored.code)
         d.append(len(self.loads))
         for l in self.loads:
             d.append(l.dtype.code)
@@ -324,6 +329,8 @@ struct Plan(Movable):
     vector elements that fold into one output element; else 1."""
     var reduce_op: Int
     var dtype: DT
+    var stored: DT
+    """As in `Kernel`."""
     var out_size: Int
     var loads: List[PlanLoad]
     var instrs: List[Instr]
@@ -349,6 +356,9 @@ struct Plan(Movable):
     var gemm_a: Int
     """The load that is operand A."""
     var gemm_b: Int
+    var gemm_adt: DT
+    """How operand A is stored: the plan's type, or a narrower one if B is
+    narrower too."""
     var gemm_bdt: DT
     """How operand B is stored: the plan's type, or a narrower one that
     gemm converts as it reads (bfloat16 weights, say)."""
@@ -371,6 +381,7 @@ struct Plan(Movable):
         self.group = 1
         self.reduce_op = reduce_op
         self.dtype = dtype
+        self.stored = dtype
         self.out_size = out_size
         self.loads = List[PlanLoad]()
         self.instrs = List[Instr]()
@@ -384,6 +395,7 @@ struct Plan(Movable):
         self.gemm = False
         self.gemm_a = 0
         self.gemm_b = 1
+        self.gemm_adt = dtype
         self.gemm_bdt = dtype
         self.ci = List[Int]()
         self.cj = List[Int]()
@@ -413,48 +425,40 @@ def _offsets(
     return out^
 
 
-def _contraction_conversion(k: Kernel) -> Int:
+def _multiplies_loads(k: Kernel) -> Bool:
     """Whether `k` is a sum of the products of two loads, each perhaps
-    converted to the kernel's type on the way, that gemm can run.
-
-    Returns:
-        -2 if not; else the load gemm must convert (stored as `float16`,
-        `bfloat16`, or `int8`, in a `float32` kernel), or -1 for none.
-    """
+    stored narrower (as `float16`, `bfloat16`, or `int8`, in a `float32`
+    kernel), that gemm can run."""
     if k.reduce_op != REDUCE_SUM or len(k.loads) != 2:
-        return -2
+        return False
     if k.dtype != DT.float32 and k.dtype != DT.float64:
-        return -2
+        return False
     if k.loads[0].view.has_mask() or k.loads[1].view.has_mask():
-        return -2
+        return False
     var n = len(k.instrs)
     ref mul = k.instrs[n - 1]
     if mul.op != OP_MUL:
-        return -2
-    var converted = -1
+        return False
+    var converted = 0
     var seen = 0
     for operand in [mul.a, mul.b]:
         ref ins = k.instrs[operand]
         if ins.op == K_LOAD:
             if k.loads[ins.a].dtype != k.dtype:
-                return -2
+                return False
             seen |= 1 << ins.a
         elif ins.op == OP_CAST and k.instrs[ins.a].op == K_LOAD:
             var load = k.instrs[ins.a].a
-            var stored = k.loads[load].dtype
-            var ok = k.dtype == DT.float32 and (
-                stored.is_half() or stored == DT.int8
-            )
-            if not ok or converted >= 0:
-                return -2
-            converted = load
+            if k.dtype != DT.float32 or (
+                not k.loads[load].dtype.is_product_operand()
+            ):
+                return False
+            converted += 1
             seen |= 1 << load
         else:
-            return -2
+            return False
     # Both loads, and nothing but the loads, the casts, and the product.
-    if seen != 3 or n != 3 + (1 if converted >= 0 else 0):
-        return -2
-    return converted
+    return seen == 3 and n == 3 + converted
 
 
 def _index_varies(
@@ -508,6 +512,7 @@ def make_plan(k: Kernel) -> Plan:
     var n = len(k.shape)
     var nl = len(k.loads)
     var plan = Plan(k.dtype, k.reduce_op, k.out_size())
+    plan.stored = k.stored
     plan.copies = (
         k.reduce_op < 0
         and nl == 1
@@ -606,8 +611,7 @@ def make_plan(k: Kernel) -> Plan:
 
     # A sum of products of two loads, where each output dimension
     # belongs to one operand only, is a contraction: hand it to gemm.
-    var converted = _contraction_conversion(k)
-    if converted >= -1:
+    if _multiplies_loads(k):
         var gi = List[Int]()
         var gj = List[Int]()
         var gk = List[Int]()
@@ -630,9 +634,12 @@ def make_plan(k: Kernel) -> Plan:
                 ni *= gsize[g]
             for g in gj:
                 nj *= gsize[g]
-            # gemm converts operand B as it reads it; otherwise it
-            # vectorizes along j, so make that the longer side.
-            if converted == 0 or (converted < 0 and ni > nj):
+            # gemm converts operand B as it reads it, so if one is stored
+            # narrower, that is B. Otherwise it vectorizes along j, so make
+            # that the longer side.
+            var narrow_a = k.loads[0].dtype != k.dtype
+            var narrow_b = k.loads[1].dtype != k.dtype
+            if narrow_a if narrow_a != narrow_b else ni > nj:
                 a = 1
                 b = 0
                 var t = gi^
@@ -641,6 +648,7 @@ def make_plan(k: Kernel) -> Plan:
             plan.gemm = True
             plan.gemm_a = a
             plan.gemm_b = b
+            plan.gemm_adt = k.loads[a].dtype
             plan.gemm_bdt = k.loads[b].dtype
             plan.ci = _offsets(gi, gsize, gostride, 0)
             plan.cj = _offsets(gj, gsize, gostride, 0)
@@ -1273,6 +1281,65 @@ def _gemm[
     )
 
 
+comptime _CONVERT = 1 << 15
+"""The elements a task converts."""
+
+
+@fieldwise_init
+struct _Conversion(Copyable):
+    """Elements to convert from one type to another, by address."""
+
+    var src: Int
+    var src_type: DT
+    var dst: Int
+    var dst_type: DT
+    var count: Int
+
+
+def _convert_task(ctx: Int, i: Int):
+    """Converts part `i` of a `_Conversion`."""
+    ref job = Pointer[_Conversion, MutUntrackedOrigin](
+        unsafe_from_address=ctx
+    )[]
+    var isz = job.src_type.itemsize()
+    var osz = job.dst_type.itemsize()
+    var a = BytePtr(unsafe_from_address=job.src + i * _CONVERT * isz)
+    var o = BytePtr(unsafe_from_address=job.dst + i * _CONVERT * osz)
+    var n = min(_CONVERT, job.count - i * _CONVERT)
+    var whole = n // BLOCK * BLOCK
+    cast_block(job.src_type, job.dst_type, a, o, whole)
+    if whole == n:
+        return
+    # `cast_block` works on whole vectors: the rest goes through blocks of
+    # its own, so that nothing beyond the ends is touched.
+    var blocks = List[UInt8](length=2 * SLOT_BYTES, fill=0)
+    var from_ = BytePtr(unsafe_from_address=Int(blocks.unsafe_ptr()))
+    var to = from_.unsafe_offset(SLOT_BYTES)
+    unsafe_memcpy(
+        dest=from_, src=a.unsafe_offset(whole * isz), count=(n - whole) * isz
+    )
+    cast_block(job.src_type, job.dst_type, from_, to, n - whole)
+    unsafe_memcpy(
+        dest=o.unsafe_offset(whole * osz), src=to, count=(n - whole) * osz
+    )
+    _ = blocks^
+
+
+def _convert(var job: _Conversion):
+    """Converts elements, on several threads if there are many."""
+    var jobs: List[_Conversion] = [job^]
+    var tasks = (jobs[0].count + _CONVERT - 1) // _CONVERT
+    run_parallel[_convert_task](Int(jobs.unsafe_ptr()), tasks)
+    _ = jobs^  # reached only through its address
+
+
+def _greatest(offsets: List[Int]) -> Int:
+    var out = offsets[0]
+    for x in offsets:
+        out = max(out, x)
+    return out
+
+
 def run_plan(
     plan: Plan, out_ptr: BytePtr, ins: List[BytePtr], instrs: List[Instr]
 ) raises:
@@ -1291,6 +1358,53 @@ def run_plan(
         range. What it reads there is zero, and what it adds there is
         dropped.
     """
+    # `gemm` and the block loops store what they compute in, and `gemm`
+    # reads its operand A in that type. The GPU converts as it goes.
+    var narrow_a = plan.gemm and plan.gemm_adt != plan.dtype
+    if plan.stored == plan.dtype and not narrow_a:
+        _run_plan(plan, out_ptr, ins, instrs)
+        return
+    var size = plan.dtype.itemsize()
+    var count = plan.out_size
+    var out_bytes = count * size if plan.stored != plan.dtype else 0
+    var a_count = 0
+    if narrow_a:
+        a_count = 1 + (
+            _greatest(plan.ab) + _greatest(plan.ai) + _greatest(plan.ak)
+        )
+    var wide = unsafe_alloc[Byte](out_bytes + 64 + a_count * size, alignment=64)
+    try:
+        var wide_ins = ins.copy()
+        if narrow_a:
+            var a = wide.unsafe_offset((out_bytes + 63) // 64 * 64)
+            _convert(
+                _Conversion(
+                    Int(ins[plan.gemm_a]),
+                    plan.gemm_adt,
+                    Int(a),
+                    plan.dtype,
+                    a_count,
+                )
+            )
+            wide_ins[plan.gemm_a] = a
+        if plan.stored == plan.dtype:
+            _run_plan(plan, out_ptr, wide_ins, instrs)
+        else:
+            _run_plan(plan, wide, wide_ins, instrs)
+            _convert(
+                _Conversion(
+                    Int(wide), plan.dtype, Int(out_ptr), plan.stored, count
+                )
+            )
+    finally:
+        wide.unsafe_free()
+
+
+def _run_plan(
+    plan: Plan, out_ptr: BytePtr, ins: List[BytePtr], instrs: List[Instr]
+) raises:
+    """Executes a plan, whose output, and operand A if it is a product, are
+    in the plan's type."""
     var rt = runtime()
     if plan.gemm:
         var p = Int(Pointer(to=plan))

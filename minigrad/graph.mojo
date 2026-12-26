@@ -393,6 +393,9 @@ struct Graph(Movable):
     var free_slots: List[Int]
     var training: Bool
     """Whether layers such as dropout are in training mode."""
+    var autocast: DT
+    """The type `minigrad.autocast` computes products in; `float32` if it is
+    off."""
     var rng_state: UInt64
     var stats: Stats
 
@@ -413,6 +416,7 @@ struct Graph(Movable):
         self.grad_slots = List[GradSlot]()
         self.free_slots = List[Int]()
         self.training = False
+        self.autocast = DT.float32
         self.rng_state = 0x9E3779B97F4A7C15
         self.stats = Stats()
 

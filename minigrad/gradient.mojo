@@ -282,7 +282,7 @@ def _conv_input_grad(ctx: UOp, ret: UOp) raises -> UOp:
             tail[2 * dim + 1] = full - have
             gx = gx.pad(tail)
         gx = gx.slice(dim, padding, padding + xs[dim])
-    return gx.uop()
+    return gx.cast(x.dtype()).uop()
 
 
 def _conv_weight_grad(ctx: UOp, ret: UOp) raises -> UOp:
@@ -327,10 +327,12 @@ def _conv_weight_grad(ctx: UOp, ret: UOp) raises -> UOp:
         xr.append(kernel[j])
         cr.append(1)
         full.append(kernel[j])
-    var prod = xw.reshape(xr).expand(full) * Tensor(ctx).reshape(cr).expand(
-        full
+    var sums = (
+        xw.reshape(xr)
+        .expand(full)
+        ._sum_product(Tensor(ctx).reshape(cr).expand(full), axes, True)
     )
-    return prod._reduce(REDUCE_SUM, axes, True).reshape(ws).uop()
+    return sums.reshape(ws).cast(w.dtype()).uop()
 
 
 def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
@@ -495,6 +497,9 @@ def compute_gradients(
 ) raises -> Dict[Int, UOp]:
     """Differentiates `root` with respect to nodes below it.
 
+    The operations it adds compute in the types of those they are for, also
+    where `autocast` is on.
+
     Args:
         root: The node to differentiate.
         root_grad: The gradient with respect to `root`, of its shape.
@@ -504,6 +509,18 @@ def compute_gradients(
         The gradient of each target that `root` depends on, by node id.
         Targets it does not depend on are absent.
     """
+    var g = graph()
+    var autocast = g[].autocast
+    g[].autocast = DT.float32
+    try:
+        return _compute_gradients(root, root_grad, targets)
+    finally:
+        g[].autocast = autocast
+
+
+def _compute_gradients(
+    root: UOp, root_grad: UOp, targets: List[Int]
+) raises -> Dict[Int, UOp]:
     var g = graph()
     var order = g[].toposort([root.id])
     var n = len(order)

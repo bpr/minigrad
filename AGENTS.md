@@ -107,6 +107,7 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | `minigrad/runtime/arena.mojo` | Where each GPU tensor goes in the range of addresses; needs no GPU |
 | `minigrad/runtime/pool.mojo` | The persistent thread pool: `run_parallel[task](ctx, n)` |
 | `minigrad/tensor.mojo` | `Tensor`: the user API |
+| `minigrad/autocast.mojo` | `autocast`: mixed precision, chosen while the graph is built |
 | `minigrad/nn/` | Layers (`Linear`, `Embedding`, `Conv2d`, `BatchNorm`, `LayerNorm`) and optimizers (`SGD`, `Adam`, `AdamW`) |
 | `minigrad/datasets.mojo` | MNIST loader |
 | `minigrad/nn/__init__.mojo` (end) | `quantize_int8`: symmetric int8 with a scale per output |
@@ -231,11 +232,18 @@ Design points that span several files:
   root (`_breaks_zeros`), and the pad applies to its buffer. A new
   elementwise op with `f(0) != 0` must be added there.
 - **A contraction operand stays a cast only if `gemm` converts it**
-  (float16, bfloat16 or int8 into float32, one operand); any other cast
+  (float16, bfloat16 or int8 into float32); any other cast
   (uint8 images, say) is materialized first, or the product falls to
   the block executor at a tenth of the speed. `UOp.cast` converts
   below movements that keep every element (all but `SHRINK`), so that
   buffer is the images, not their broadcast windows.
+- **A kernel computes in one type and may store another**: `Kernel.dtype`
+  and `Kernel.stored`. Sums of 16-bit floats run in `float32`, and the cast
+  back is the kernel's root (`_store_narrow`). Use `stored` for sizes of
+  the output.
+- **`autocast` has a rule for each operation, in `tensor.mojo`**
+  (`_for_product`, `_in_full`), after PyTorch's lists. A new operation that
+  needs precision needs one, and a case in `tests/test_autocast.mojo`.
 - **Python bindings are two layers**: `_ext.mojo` converts and
   dispatches, the Python package does the API. Anything a tensor
   method needs that the engine lacks goes in Python when it composes

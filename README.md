@@ -57,6 +57,9 @@ Early. What works, on CPU:
 - **`set_float32_matmul_precision`**, as in PyTorch: large products and
   convolutions on a GPU round their operands to TF32 or `bfloat16` and run
   on its tensor cores.
+- **`autocast`**, as in PyTorch: `with autocast():` around the forward pass
+  keeps the results of products and convolutions, and most activations, in
+  `bfloat16`.
 - **`minigrad.linalg`**: `solve`, `det`, `inv`, `cholesky`, `eigh` on small
   dense matrices (eager, in float64, not differentiable), from
   [molina](https://github.com/bpr/molina), the linear algebra of

@@ -3,7 +3,7 @@ and, for `exp`, `log`, `sin`, and `pow`, against the C library's. Without
 a GPU nothing runs."""
 
 from std.ffi import external_call
-from std.math import isnan
+from std.math import isnan, nan
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.dtype import DT
@@ -649,6 +649,58 @@ def _batched_and_converted_products() raises:
     assert_equal(_staged(), staged)
 
 
+def test_products_in_16_bits() raises:
+    _in_each_kernel(_products_in_16_bits)
+
+
+def _products_in_16_bits() raises:
+    """Both operands narrow, and the output a 16-bit float."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    for s in [
+        [17, 9, 17],
+        [40, 1, 9],
+        [129, 127, 31],
+        [600, 300, 40],
+        [64, 64, 20000],
+        [4000, 16, 150],
+    ]:
+        for types in [
+            [DT.bfloat16, DT.bfloat16],
+            [DT.float16, DT.float16],
+            [DT.bfloat16, DT.float16],
+            [DT.int8, DT.bfloat16],
+        ]:
+            var a = _fractions([s[0], s[2]], types[0], 1)
+            var b = _fractions([s[2], s[1]], types[1], 5)
+            if types[0] == DT.bfloat16:
+                # Not a number, in every sum of a row.
+                a = (
+                    (Tensor.arange(s[0]).reshape(s[0], 1).eq(Tensor(3.0)))
+                    .where(Tensor(nan[DType.float64]()).cast(types[0]), a)
+                    .realize()
+                )
+            var x = a.to("CUDA").realize()
+            var y = b.to("CUDA").realize()
+            var results = List[Tensor]()
+            for on in [[a, b], [x, y]]:
+                var p = on[0].cast(DT.float32).dot(on[1].cast(DT.float32))
+                results.append(p.cast(DT.bfloat16))
+                results.append(p.cast(DT.float16))
+                if types[0] != DT.int8:
+                    results.append(on[0].dot(on[1]))
+            var n = len(results) // 2
+            for i in range(n):
+                # Each alone, so that a kernel ends in the conversion.
+                _check(
+                    results[n + i],
+                    results[i],
+                    String(t"product {s} of {types[0]} and {types[1]}, {i}"),
+                )
+    assert_equal(_staged(), staged)
+
+
 def test_convolutions() raises:
     _in_each_kernel(_convolutions)
 
@@ -668,18 +720,24 @@ def _convolutions() raises:
         [64, 64, 64, 18, 3, 1, 1, 1],
         [40, 16, 16, 21, 3, 1, 1, 1],
     ]:
-        var image = _fractions([c[0], c[1], c[3], c[3]], DT.float32, 1)
-        var filter = _fractions([c[2], c[1] // c[7], c[4], c[4]], DT.float32, 5)
-        var results = List[Tensor]()
-        for device in ["CPU", "CUDA"]:
-            var x = image.to(String(device)).realize().requires_grad_()
-            var w = filter.to(String(device)).realize().requires_grad_()
-            var y = x.conv2d(w, stride=c[5], padding=c[6], groups=c[7])
-            var up = _fractions(y.shape(), DT.float32, 3).to(String(device))
-            (y * up).sum().backward()
-            results += [y, x.grad(), w.grad()]
-        for i in range(3):
-            _check(results[3 + i], results[i], String(t"convolution {c}, {i}"))
+        for dt in [DT.float32, DT.bfloat16]:
+            var image = _fractions([c[0], c[1], c[3], c[3]], dt, 1)
+            var filter = _fractions([c[2], c[1] // c[7], c[4], c[4]], dt, 5)
+            var results = List[Tensor]()
+            for device in ["CPU", "CUDA"]:
+                var x = image.to(String(device)).realize().requires_grad_()
+                var w = filter.to(String(device)).realize().requires_grad_()
+                var y = x.conv2d(w, stride=c[5], padding=c[6], groups=c[7])
+                var up = _fractions(y.shape(), dt, 3).to(String(device))
+                (y * up).float().sum().backward()
+                results += [y, x.grad(), w.grad()]
+            for i in range(3):
+                assert_true(results[i].dtype() == dt)
+                _check(
+                    results[3 + i],
+                    results[i],
+                    String(t"{dt} convolution {c}, {i}"),
+                )
     assert_equal(_staged(), staged)
 
 

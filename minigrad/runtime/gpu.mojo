@@ -185,11 +185,12 @@ def _prepare_contraction(plan: Plan, rounding: Rounding) raises -> _Contraction:
     var tiles = choose_tiles(m, n, k, len(plan.cb), gpu[].processors, rounding)
     var a = plan.gemm_b if swap else plan.gemm_a
     var b = plan.gemm_a if swap else plan.gemm_b
-    var a_type = plan.gemm_bdt if swap else plan.dtype
-    var b_type = plan.dtype if swap else plan.gemm_bdt
+    var a_type = plan.gemm_bdt if swap else plan.gemm_adt
+    var b_type = plan.gemm_adt if swap else plan.gemm_bdt
     var divided = tiles.blocks_k > 1
     var key = String(
-        t"{tiles.tr} {tiles.tc} {divided} {a_type} {b_type} {tiles.rounding}"
+        t"{tiles.tr} {tiles.tc} {divided} {a_type} {b_type} {plan.stored}"
+        t" {tiles.rounding}"
     )
     var compiled = _COMPILED.get_or_create_ptr()
     if key not in compiled[].programs:
@@ -197,7 +198,7 @@ def _prepare_contraction(plan: Plan, rounding: Rounding) raises -> _Contraction:
         if divided:
             names.append("add_parts")
         compiled[].programs[key] = gpu[].compile(
-            contraction_ptx(tiles, a_type, b_type), names
+            contraction_ptx(tiles, a_type, b_type, plan.stored), names
         )
 
     # All tables in one allocation, as int32. It is kept, as the plan is.
@@ -246,7 +247,13 @@ def _run_contraction(plan_id: Int, out_buf: Int, in_bufs: List[Int]) raises:
     # The GPU's instructions for it came with Ampere (`sm_80`).
     var rounding = Rounding.NONE
     if gpu[].architecture >= 80:
-        rounding = Rounding(runtime()[].product_precision)
+        ref plan = runtime()[].plans[plan_id]
+        # Operands that fit in the bits tensor cores read lose nothing there.
+        var exact = min(
+            Rounding.exact_for(plan.gemm_adt).code,
+            Rounding.exact_for(plan.gemm_bdt).code,
+        )
+        rounding = Rounding(max(runtime()[].product_precision, exact))
     # A plan has a contraction for each precision it was run in.
     var id = 3 * plan_id + rounding.code
     if id not in compiled[].contractions:
