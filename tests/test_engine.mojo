@@ -410,6 +410,34 @@ def test_products_in_16_bits() raises:
         assert_close(y, wide.cast(dt).tolist(), 0.0)
 
 
+def test_product_with_padded_operand() raises:
+    """An operand padded with zeros is copied, for the product to run in
+    `gemm`; it was a plain reduction, tens of times slower."""
+    for dt in [DT.float32, DT.bfloat16]:
+        var g = _seq([40, 3, 50], dt).realize()
+        var w = _seq([50, 60], dt).realize()
+        var products = graph()[].stats.gemm_kernels
+        # What the gradient of `x.select(1, 0)` looks like.
+        var y = (g.pad([0, 0, 0, 14, 0, 0]) @ w).realize()
+        assert_equal(graph()[].stats.gemm_kernels, products + 1)
+        var want = (g @ w).pad([0, 0, 0, 14, 0, 0])
+        assert_close(y, want.tolist(), 0.0)
+
+
+def test_widened_values_are_not_stored() raises:
+    """Several kernels that read parts of a `bfloat16` tensor in `float32`
+    convert what they read, rather than have a copy stored."""
+    var x = _seq([3, 4096], DT.bfloat16).realize()
+    var part = x.select(0, 1).float()
+    var roots: List[Tensor] = [
+        part.sum(0, keepdim=True),
+        part.max(0, keepdim=True),
+    ]
+    var before = graph()[].stats.kernels_run
+    Tensor.realize_all(roots)
+    assert_equal(graph()[].stats.kernels_run - before, 2)
+
+
 def test_sums_in_16_bits() raises:
     """Sums of 16-bit floats add up in `float32` and end in 16 bits in one
     kernel, unless the `float32` sum is wanted too."""

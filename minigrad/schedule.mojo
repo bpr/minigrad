@@ -153,16 +153,26 @@ def _looks_through(op: Int) -> Bool:
     return is_movement(op) or op == OP_DETACH or is_marker(op)
 
 
+def _widens(node: Int) -> Bool:
+    """Whether `node` converts a 16-bit float to `float32`. Kernels do that
+    as they read it, rather than have the wider values stored for them."""
+    var g = graph()
+    return (
+        g[].nodes[node].op == OP_CAST
+        and g[].nodes[node].dtype == DT.float32
+        and g[].nodes[g[].nodes[node].s0].dtype.is_half()
+    )
+
+
 def _widens_or_narrows(node: Int) -> Bool:
     """Whether `node` converts between `float32` and a 16-bit float, which
     is part of reading or writing the latter."""
     var g = graph()
     if g[].nodes[node].op != OP_CAST:
         return False
-    var to = g[].nodes[node].dtype
-    var from_ = g[].nodes[g[].nodes[node].s0].dtype
-    return (to.is_half() and from_ == DT.float32) or (
-        from_.is_half() and to == DT.float32
+    return _widens(node) or (
+        g[].nodes[node].dtype.is_half()
+        and g[].nodes[g[].nodes[node].s0].dtype == DT.float32
     )
 
 
@@ -247,6 +257,8 @@ struct _Scheduler(Movable):
                 continue
             for j in range(2):
                 var s = g[].nodes[m].s0 if j == 0 else g[].nodes[m].s1
+                # `gemm` reads no masked view: what is padded is copied.
+                self._store_padded(s)
                 while is_movement(g[].nodes[s].op):
                     s = g[].nodes[s].s0
                 if g[].nodes[s].op == OP_CAST:
@@ -254,6 +266,7 @@ struct _Scheduler(Movable):
                     # is (bfloat16 weights, say) gets a buffer of that type
                     # (`_multiplies_loads` in the planner).
                     var t = g[].nodes[s].s0
+                    self._store_padded(t)
                     while is_movement(g[].nodes[t].op):
                         t = g[].nodes[t].s0
                     if (
@@ -291,6 +304,7 @@ struct _Scheduler(Movable):
                     self.owner[i] == _MULTI
                     and not is_movement(op)
                     and not is_marker(op)
+                    and not _widens(node)
                     and not self._recompute(node)
                 ):
                     self.is_root[i] = True
@@ -314,6 +328,17 @@ struct _Scheduler(Movable):
                     self.owner[p] = c
                 elif self.owner[p] != c:
                     self.owner[p] = _MULTI
+
+    def _store_padded(mut self, node: Int):
+        """Makes the first `PAD` among the movements from `node` down, if
+        there is one, a root."""
+        var g = graph()
+        var s = node
+        while is_movement(g[].nodes[s].op):
+            if g[].nodes[s].op == OP_PAD:
+                self.is_root[g[].pos[s]] = True
+                return
+            s = g[].nodes[s].s0
 
     def _store_narrow(mut self, roots: List[Int], forced: List[Int]):
         """Has reductions in `float32` that are only converted to a 16-bit

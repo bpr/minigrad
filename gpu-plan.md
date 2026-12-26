@@ -331,13 +331,15 @@ Each step ends with something that can be tested against the CPU.
 
    | Step, batch | highest | medium | `autocast` | held before | with it |
    |---|---:|---:|---:|---:|---:|
-   | `image_jepa`, ResNet-18, 256 | 557 | 410 | 380 | 2,974 | 1,862 |
-   | `ac_video_jepa`, 384 | 734 | 647 | 537 | 12,430 | 6,900 |
-   | `image_jepa`, ViT-S, 512 | | 664 | 698 | 5,610 | 4,886 |
+   | `image_jepa`, ResNet-18, 256 | 418 | 261 | 214 | 2,974 | 1,592 |
+   | `ac_video_jepa`, 384 | 700 | 603 | 488 | 12,430 | 6,892 |
+   | `image_jepa`, ViT-S, 512 | 491 | 364 | 355 | 5,634 | 4,412 |
+   | `video_jepa`, 16 | 1,018 | 744 | | 10,032 | |
 
-   The transformer gains little memory and is 5% slower than at "medium".
-   Its residual stream stays in `float32`, as in PyTorch, so there is more
-   converting; which kernels cost the time was not looked at.
+   The transformer gains less, as its residual stream stays in `float32`, as
+   in PyTorch. The times in the table before this one, and all others from
+   that cloud until 2026-12-26, are too long by up to 0.3 s: its sandbox made
+   allocating memory slow, which mojepa's `tools/gpu_cloud.py` now avoids.
 7. **What the measurements ask for.** Likely candidates: fusing the elementwise tail of a reduction (worth little on
    the CPU, more where each pass goes to memory); random numbers on the
    device.
