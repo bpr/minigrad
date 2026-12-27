@@ -861,8 +861,6 @@ struct _Scheduler(Movable):
         Returns:
             The schedule, for `_execute` and for the cache.
         """
-        var g = graph()
-        var rt = runtime()
         var schedule = List[CachedKernel]()
         for t in range(len(self.sequence)):
             if len(self.repeats) > 0:

@@ -65,7 +65,7 @@ from minigrad.view import prod
 
 
 def _read[dt: DType](p: BytePtr, i: Int) -> Float64:
-    return Float64(p.unsafe_bitcast[Scalar[dt]]()[unsafe_offset=i])
+    return Float64(p.unsafe_bitcast[Scalar[dt]]().unsafe_offset(i)[])
 
 
 def read_element(dt: DT, p: BytePtr, i: Int) -> Float64:
@@ -116,7 +116,7 @@ comptime _GELU_CUBIC = 0.044715
 comptime _JIT_STATE = _Global["minigrad_jit_state", _init_jit_state]
 
 
-def jit_state() -> Pointer[JitState, MutUntrackedOrigin]:
+def jit_state() -> Pointer[JitState, MutUnsafeUntrackedOrigin]:
     """The assignments of the current `MiniJit` capture."""
     try:
         return _JIT_STATE.get_or_create_ptr()
@@ -127,17 +127,17 @@ def jit_state() -> Pointer[JitState, MutUntrackedOrigin]:
 def _read_all[dt: DType](p: BytePtr, n: Int, mut out: List[Float64]):
     var q = p.unsafe_bitcast[Scalar[dt]]()
     for i in range(n):
-        out.append(Float64(q[unsafe_offset=i]))
+        out.append(Float64(q.unsafe_offset(i)[]))
 
 
 def _write[dt: DType](p: BytePtr, i: Int, v: Float64):
-    p.unsafe_bitcast[Scalar[dt]]()[unsafe_offset=i] = Scalar[dt](v)
+    p.unsafe_bitcast[Scalar[dt]]().unsafe_offset(i)[] = Scalar[dt](v)
 
 
 def write_element(dt: DT, p: BytePtr, i: Int, v: Float64):
     """Stores `v`, converted to `dt`, as element `i` of a buffer at `p`."""
     if dt.is_bool():
-        p[unsafe_offset=i] = 1 if v != 0 else 0
+        p.unsafe_offset(i)[] = 1 if v != 0 else 0
         return
     comptime for c in range(1, DT.COUNT):
         if dt.code == c:
@@ -330,7 +330,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var u = UOp.new_buffer(DT.default_int, [n])
         var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Int32]()
         for i in range(n):
-            p[unsafe_offset=i] = Int32(start + i * step)
+            p.unsafe_offset(i)[] = Int32(start + i * step)
         return Tensor(u)
 
     @staticmethod
@@ -360,7 +360,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Float32]()
         for i in range(prod(shape)):
             var x = Float64(_next_u64() >> 40) * (1.0 / 16777216.0)
-            p[unsafe_offset=i] = Float32(low + (high - low) * x)
+            p.unsafe_offset(i)[] = Float32(low + (high - low) * x)
         return Tensor(u)
 
     @staticmethod
@@ -380,9 +380,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             var u1 = 1.0 - _next_uniform()
             var u2 = _next_uniform()
             var r = sqrt(-2.0 * log(u1))
-            p[unsafe_offset=i] = Float32(r * cos(2.0 * pi * u2))
+            p.unsafe_offset(i)[] = Float32(r * cos(2.0 * pi * u2))
             if i + 1 < n:
-                p[unsafe_offset=i + 1] = Float32(
+                p.unsafe_offset(i + 1)[] = Float32(
                     r * cos(2.0 * pi * u2 - pi / 2.0)
                 )
             i += 2
@@ -395,7 +395,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Int32]()
         var span = UInt64(high - low)
         for i in range(prod(shape)):
-            p[unsafe_offset=i] = Int32(low + Int(_next_u64() % span))
+            p.unsafe_offset(i)[] = Int32(low + Int(_next_u64() % span))
         return Tensor(u)
 
     @staticmethod

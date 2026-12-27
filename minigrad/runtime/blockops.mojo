@@ -200,15 +200,15 @@ def _binary[dt: DType](op: Int, a: BytePtr, b: BytePtr, o: BytePtr, n: Int):
             # Truncating division, as in C; x / 0 is 0. Exactly n
             # elements: a stray lane must not divide by zero.
             while i < n:
-                var d = pb[unsafe_offset=i]
-                var x = pa[unsafe_offset=i]
+                var d = pb.unsafe_offset(i)[]
+                var x = pa.unsafe_offset(i)[]
                 if d == 0:
-                    po[unsafe_offset=i] = 0
+                    po.unsafe_offset(i)[] = 0
                 else:
                     var q = x // d
                     if (x % d != 0) and ((x < 0) != (d < 0)):
                         q += 1
-                    po[unsafe_offset=i] = q
+                    po.unsafe_offset(i)[] = q
                 i += 1
     elif op == OP_MOD:
         comptime if dt.is_floating_point():
@@ -220,15 +220,15 @@ def _binary[dt: DType](op: Int, a: BytePtr, b: BytePtr, o: BytePtr, n: Int):
         else:
             # The remainder of truncating division, as in C; x % 0 is 0.
             while i < n:
-                var d = pb[unsafe_offset=i]
-                var x = pa[unsafe_offset=i]
+                var d = pb.unsafe_offset(i)[]
+                var x = pa.unsafe_offset(i)[]
                 if d == 0:
-                    po[unsafe_offset=i] = 0
+                    po.unsafe_offset(i)[] = 0
                 else:
                     var q = x // d
                     if (x % d != 0) and ((x < 0) != (d < 0)):
                         q += 1
-                    po[unsafe_offset=i] = x - q * d
+                    po.unsafe_offset(i)[] = x - q * d
                 i += 1
     elif op == OP_POW:
         comptime if dt.is_floating_point():
@@ -444,7 +444,7 @@ def _gather[dt: DType](a: BytePtr, stride: Int, o: BytePtr, n: Int):
     var pa = a.unsafe_bitcast[Scalar[dt]]()
     var po = o.unsafe_bitcast[Scalar[dt]]()
     for i in range(n):
-        po[unsafe_offset=i] = pa[unsafe_offset=i * stride]
+        po.unsafe_offset(i)[] = pa.unsafe_offset(i * stride)[]
 
 
 def gather_block(dt: DT, a: BytePtr, stride: Int, o: BytePtr, n: Int):
@@ -458,21 +458,26 @@ def gather_block(dt: DT, a: BytePtr, stride: Int, o: BytePtr, n: Int):
 
 def _gather_table[
     dt: DType
-](a: BytePtr, table: Pointer[Int, MutUntrackedOrigin], o: BytePtr, n: Int):
+](
+    a: BytePtr,
+    table: Pointer[Int, MutUnsafeUntrackedOrigin],
+    o: BytePtr,
+    n: Int,
+):
     var pa = a.unsafe_bitcast[Scalar[dt]]()
     var po = o.unsafe_bitcast[Scalar[dt]]()
     for i in range(n):
-        var t = table[unsafe_offset=i]
+        var t = table.unsafe_offset(i)[]
         if t != MASKED:
-            po[unsafe_offset=i] = pa[unsafe_offset=t]
+            po.unsafe_offset(i)[] = pa.unsafe_offset(t)[]
         else:
-            po[unsafe_offset=i] = 0
+            po.unsafe_offset(i)[] = 0
 
 
 def gather_table_block(
     dt: DT,
     a: BytePtr,
-    table: Pointer[Int, MutUntrackedOrigin],
+    table: Pointer[Int, MutUnsafeUntrackedOrigin],
     o: BytePtr,
     n: Int,
 ):
@@ -497,8 +502,8 @@ def index_element(dt: DT, p: BytePtr, i: Int) -> Int:
         The index there.
     """
     if dt == DT.int32:
-        return Int(p.unsafe_bitcast[Int32]()[unsafe_offset=i])
-    return Int(p.unsafe_bitcast[Int64]()[unsafe_offset=i])
+        return Int(p.unsafe_bitcast[Int32]().unsafe_offset(i)[])
+    return Int(p.unsafe_bitcast[Int64]().unsafe_offset(i)[])
 
 
 def _gather_indexed[
@@ -517,11 +522,11 @@ def _gather_indexed[
     var po = o.unsafe_bitcast[Scalar[dt]]()
     var bad = -1
     for i in range(n):
-        var at = Int(pi[unsafe_offset=i])
+        var at = Int(pi.unsafe_offset(i)[])
         if at >= 0 and at < limit:
-            po[unsafe_offset=i] = pa[unsafe_offset=i * stride + at * scale]
+            po.unsafe_offset(i)[] = pa.unsafe_offset(i * stride + at * scale)[]
         else:
-            po[unsafe_offset=i] = 0
+            po.unsafe_offset(i)[] = 0
             if bad < 0:
                 bad = i
     return bad
@@ -587,9 +592,9 @@ def _scatter[
     var po = o.unsafe_bitcast[Scalar[dt]]()
     var bad = -1
     for i in range(n):
-        var at = Int(pi[unsafe_offset=i])
+        var at = Int(pi.unsafe_offset(i)[])
         if at >= 0 and at < limit:
-            po[unsafe_offset=i * stride + at * scale] += pa[unsafe_offset=i]
+            po.unsafe_offset(i * stride + at * scale)[] += pa.unsafe_offset(i)[]
         elif bad < 0:
             bad = i
     return bad
@@ -650,7 +655,7 @@ def _accumulate[dt: DType](rop: Int, a: BytePtr, o: BytePtr, n: Int):
             )
             i += W
         while i < n:
-            po[unsafe_offset=i] += pa[unsafe_offset=i]
+            po.unsafe_offset(i)[] += pa.unsafe_offset(i)[]
             i += 1
     else:
         while i + W <= n:
@@ -663,7 +668,9 @@ def _accumulate[dt: DType](rop: Int, a: BytePtr, o: BytePtr, n: Int):
             )
             i += W
         while i < n:
-            po[unsafe_offset=i] = max(po[unsafe_offset=i], pa[unsafe_offset=i])
+            po.unsafe_offset(i)[] = max(
+                po.unsafe_offset(i)[], pa.unsafe_offset(i)[]
+            )
             i += 1
 
 
@@ -694,11 +701,11 @@ def _add_compensated[dt: DType](a: BytePtr, o: BytePtr, carry: BytePtr, n: Int):
         po.unsafe_store(i, next)
         i += W
     while i < n:
-        var term = pa[unsafe_offset=i] - pc[unsafe_offset=i]
-        var next = po[unsafe_offset=i] + term
-        var lost = (next - po[unsafe_offset=i]) - term
-        pc[unsafe_offset=i] = lost if lost == lost else Scalar[dt](0)
-        po[unsafe_offset=i] = next
+        var term = pa.unsafe_offset(i)[] - pc.unsafe_offset(i)[]
+        var next = po.unsafe_offset(i)[] + term
+        var lost = (next - po.unsafe_offset(i)[]) - term
+        pc.unsafe_offset(i)[] = lost if lost == lost else Scalar[dt](0)
+        po.unsafe_offset(i)[] = next
         i += 1
 
 
@@ -737,7 +744,7 @@ def _reduce_into[dt: DType](rop: Int, a: BytePtr, o: BytePtr, n: Int):
             i += W
         acc += vacc.reduce_add()
         while i < n:
-            acc += pa[unsafe_offset=i]
+            acc += pa.unsafe_offset(i)[]
             i += 1
     else:
         if n >= W:
@@ -748,7 +755,7 @@ def _reduce_into[dt: DType](rop: Int, a: BytePtr, o: BytePtr, n: Int):
                 i += W
             acc = max(acc, vacc.reduce_max())
         while i < n:
-            acc = max(acc, pa[unsafe_offset=i])
+            acc = max(acc, pa.unsafe_offset(i)[])
             i += 1
     po[] = acc
 
@@ -769,18 +776,18 @@ def _segment_reduce[
     var po = o.unsafe_bitcast[Scalar[dt]]()
     if rop == REDUCE_SUM:
         for q in range(groups):
-            var acc = po[unsafe_offset=q]
+            var acc = po.unsafe_offset(q)[]
             var row = pa.unsafe_offset(q * group)
             for r in range(group):
-                acc += row[unsafe_offset=r]
-            po[unsafe_offset=q] = acc
+                acc += row.unsafe_offset(r)[]
+            po.unsafe_offset(q)[] = acc
     else:
         for q in range(groups):
-            var acc = po[unsafe_offset=q]
+            var acc = po.unsafe_offset(q)[]
             var row = pa.unsafe_offset(q * group)
             for r in range(group):
-                acc = max(acc, row[unsafe_offset=r])
-            po[unsafe_offset=q] = acc
+                acc = max(acc, row.unsafe_offset(r)[])
+            po.unsafe_offset(q)[] = acc
 
 
 def segment_reduce_block(
@@ -804,7 +811,7 @@ def _fill_identity[dt: DType](rop: Int, o: BytePtr, n: Int):
         else:
             v = min_finite[dt]()
     for i in range(n):
-        po[unsafe_offset=i] = v
+        po.unsafe_offset(i)[] = v
 
 
 def fill_identity(dt: DT, rop: Int, o: BytePtr, n: Int):

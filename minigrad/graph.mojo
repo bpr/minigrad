@@ -24,7 +24,7 @@ from minigrad.device import Device
 from minigrad.dtype import DT
 from minigrad.runtime.cuda import cuda
 
-comptime BytePtr = Pointer[Byte, MutUntrackedOrigin]
+comptime BytePtr = Pointer[Byte, MutUnsafeUntrackedOrigin]
 
 # ---- operation codes
 
@@ -857,7 +857,7 @@ comptime _GRAPH = _Global["minigrad_graph", _init_graph]
 
 
 @always_inline
-def graph() -> Pointer[Graph, MutUntrackedOrigin]:
+def graph() -> Pointer[Graph, MutUnsafeUntrackedOrigin]:
     """The process-wide graph. Not thread safe: build tensors on one
     thread."""
     try:

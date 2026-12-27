@@ -14,7 +14,9 @@ from minigrad.runtime.pool import (
 
 def _count(ctx: Int, i: Int):
     """Adds 1 to the number at `ctx` for task `i`."""
-    var counts = Pointer[Int64, MutUntrackedOrigin](unsafe_from_address=ctx)
+    var counts = Pointer[Int64, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=ctx
+    )
     _ = Atomic[Int64].fetch_add(counts.unsafe_offset(i), 1)
 
 
@@ -93,7 +95,9 @@ def _slice_ns() -> Int:
 def _store_slice(ctx: Int, i: Int):
     """Stores how long this thread may run at a time as number `i`."""
     sleep(0.001)  # So that other threads get tasks too.
-    var slices = Pointer[Int64, MutUntrackedOrigin](unsafe_from_address=ctx)
+    var slices = Pointer[Int64, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=ctx
+    )
     slices.unsafe_offset(i)[] = Int64(_slice_ns())
 
 

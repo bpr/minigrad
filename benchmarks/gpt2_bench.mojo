@@ -168,11 +168,11 @@ def main() raises:
             ids.append(nums[i])
         var t0 = perf_counter_ns()
         var logits = model.forward(ids, 0)
-        var tok = sample(logits.tolist(), 0.0, 0)
+        _ = sample(logits.tolist(), 0.0, 0)
         var t1 = perf_counter_ns()
         # Again: plans exist now (the cache is simply overwritten).
         logits = model.forward(ids, 0)
-        tok = sample(logits.tolist(), 0.0, 0)
+        var tok = sample(logits.tolist(), 0.0, 0)
         var t2 = perf_counter_ns()
         var pos = len(ids)
         var times = List[Int]()

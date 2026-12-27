@@ -73,10 +73,10 @@ struct Mnist(Movable):
             var row = src.unsafe_offset(indices[b] * 784)
             var dst = px.unsafe_offset(b * 784)
             for i in range(784):
-                dst[unsafe_offset=i] = Float32(row[unsafe_offset=i]) * (
+                dst.unsafe_offset(i)[] = Float32(row.unsafe_offset(i)[]) * (
                     1.0 / 255.0
                 )
-            py[unsafe_offset=b] = Int32(labels[indices[b]])
+            py.unsafe_offset(b)[] = Int32(labels[indices[b]])
         return Batch(x, y)
 
     def train_batch(self, indices: List[Int]) raises -> Batch:

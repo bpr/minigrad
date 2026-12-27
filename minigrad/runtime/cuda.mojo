@@ -570,7 +570,7 @@ def _init_cuda() -> _CudaState:
 comptime _CUDA = _Global["minigrad_cuda", _init_cuda]
 
 
-def cuda() raises -> Pointer[Cuda, MutUntrackedOrigin]:
+def cuda() raises -> Pointer[Cuda, MutUnsafeUntrackedOrigin]:
     """The process-wide GPU, opened on the first call.
 
     Raises:
@@ -579,6 +579,6 @@ def cuda() raises -> Pointer[Cuda, MutUntrackedOrigin]:
     var state = _CUDA.get_or_create_ptr()
     if not state[].gpu:
         raise Error(state[].error)
-    return Pointer[Cuda, MutUntrackedOrigin](
+    return Pointer[Cuda, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=state[].gpu.value()))
     )

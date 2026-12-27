@@ -71,10 +71,10 @@ comptime PARALLEL_WORK = 2_000_000
 def _micro[
     dt: DType
 ](
-    ap: Pointer[Scalar[dt], MutUntrackedOrigin],
-    bp: Pointer[Scalar[dt], MutUntrackedOrigin],
+    ap: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    bp: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     kc: Int,
-    tile: Pointer[Scalar[dt], MutUntrackedOrigin],
+    tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
 ):
     """`tile[r, :] = sum_k ap[k, r] * bp[k, :]` for an `MR` by `NV * W`
     tile; `ap` is `kc` by `MR`, `bp` is `kc` by `NV * W`."""
@@ -86,7 +86,7 @@ def _micro[
         comptime for v in range(NV):
             var bv = pb.unsafe_load[width=W, alignment=1](v * W)
             comptime for r in range(MR):
-                acc[r * NV + v] = SIMD[dt, W](pa[unsafe_offset=r]).fma(
+                acc[r * NV + v] = SIMD[dt, W](pa.unsafe_offset(r)[]).fma(
                     bv, acc[r * NV + v]
                 )
     comptime for i in range(MR * NV):
@@ -97,60 +97,60 @@ def _micro[
 def _micro_rows[
     dt: DType
 ](
-    a: Pointer[Scalar[dt], MutUntrackedOrigin],
-    rows: Pointer[Int, MutUntrackedOrigin],
-    bp: Pointer[Scalar[dt], MutUntrackedOrigin],
+    a: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    rows: Pointer[Int, MutUnsafeUntrackedOrigin],
+    bp: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     kc: Int,
-    tile: Pointer[Scalar[dt], MutUntrackedOrigin],
+    tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
 ):
     """`_micro` reading A in place: row `r` of the tile's A is the `kc`
     consecutive elements at `a + rows[r]`."""
     comptime W = simd_width_of[dt]()
     var acc = Array[SIMD[dt, W], MR * NV](fill=SIMD[dt, W](0))
-    var ptrs = Array[Pointer[Scalar[dt], MutUntrackedOrigin], MR](fill=a)
+    var ptrs = Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR](fill=a)
     comptime for r in range(MR):
-        ptrs[r] = a.unsafe_offset(rows[unsafe_offset=r])
+        ptrs[r] = a.unsafe_offset(rows.unsafe_offset(r)[])
     for k in range(kc):
         var pb = bp.unsafe_offset(k * NV * W)
         comptime for v in range(NV):
             var bv = pb.unsafe_load[width=W, alignment=1](v * W)
             comptime for r in range(MR):
-                acc[r * NV + v] = SIMD[dt, W](ptrs[r][unsafe_offset=k]).fma(
+                acc[r * NV + v] = SIMD[dt, W](ptrs[r].unsafe_offset(k)[]).fma(
                     bv, acc[r * NV + v]
                 )
     comptime for i in range(MR * NV):
         tile.unsafe_store(i * W, acc[i])
 
 
-comptime _IntPtr = Pointer[Int, MutUntrackedOrigin]
+comptime _IntPtr = Pointer[Int, MutUnsafeUntrackedOrigin]
 
 
 @always_inline
 def _micro_direct[
     dt: DType, bdt: DType
 ](
-    a: Pointer[Scalar[dt], MutUntrackedOrigin],
+    a: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     rows: _IntPtr,
-    b: Pointer[Scalar[bdt], MutUntrackedOrigin],
+    b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
     kc: Int,
-    tile: Pointer[Scalar[dt], MutUntrackedOrigin],
+    tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
 ):
     """`_micro_rows` reading B in place as well: row `k` of the tile's B
     is the `NV * W` consecutive elements at `b + bk[k]`, converted from
     `bdt` as they are loaded."""
     comptime W = simd_width_of[dt]()
     var acc = Array[SIMD[dt, W], MR * NV](fill=SIMD[dt, W](0))
-    var ptrs = Array[Pointer[Scalar[dt], MutUntrackedOrigin], MR](fill=a)
+    var ptrs = Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR](fill=a)
     comptime for r in range(MR):
-        ptrs[r] = a.unsafe_offset(rows[unsafe_offset=r])
+        ptrs[r] = a.unsafe_offset(rows.unsafe_offset(r)[])
     # The lines of the panel's row PREFETCH_ROWS ahead.
     comptime LINES = (NV * W * size_of[Scalar[bdt]]() + 63) // 64
     comptime STEP = 64 // size_of[Scalar[bdt]]()
     for k in range(kc):
-        var pb = b.unsafe_offset(bk[unsafe_offset=k])
+        var pb = b.unsafe_offset(bk.unsafe_offset(k)[])
         if k + PREFETCH_ROWS < kc:
-            var ahead = b.unsafe_offset(bk[unsafe_offset=k + PREFETCH_ROWS])
+            var ahead = b.unsafe_offset(bk.unsafe_offset(k + PREFETCH_ROWS)[])
             comptime for l in range(LINES):
                 prefetch[PrefetchOptions().for_read().high_locality()](
                     ahead.unsafe_offset(l * STEP)
@@ -158,7 +158,7 @@ def _micro_direct[
         comptime for v in range(NV):
             var bv = pb.unsafe_load[width=W, alignment=1](v * W).cast[dt]()
             comptime for r in range(MR):
-                acc[r * NV + v] = SIMD[dt, W](ptrs[r][unsafe_offset=k]).fma(
+                acc[r * NV + v] = SIMD[dt, W](ptrs[r].unsafe_offset(k)[]).fma(
                     bv, acc[r * NV + v]
                 )
     comptime for i in range(MR * NV):
@@ -169,7 +169,7 @@ def _micro_direct[
 def _is_unit(offsets: _IntPtr, n: Int) -> Bool:
     """Whether the `n` offsets are consecutive."""
     for i in range(1, n):
-        if offsets[unsafe_offset=i] != offsets[unsafe_offset=i - 1] + 1:
+        if offsets.unsafe_offset(i)[] != offsets.unsafe_offset(i - 1)[] + 1:
             return False
     return True
 
@@ -191,7 +191,8 @@ def _run_length(offsets: _IntPtr, n: Int) -> Int:
     """How many of the first `n` offsets are consecutive."""
     var i = 1
     while (
-        i < n and offsets[unsafe_offset=i] == offsets[unsafe_offset=i - 1] + 1
+        i < n
+        and offsets.unsafe_offset(i)[] == offsets.unsafe_offset(i - 1)[] + 1
     ):
         i += 1
     return i
@@ -208,7 +209,7 @@ def _block_terms(ak: _IntPtr, kp: Int, nk: Int, c_unit: Bool) -> Int:
         return kc
     # Inside a run a block already split, the run is longer than KC.
     var long = run >= LONG_RUN or (
-        kp > 0 and ak[unsafe_offset=kp] == ak[unsafe_offset=kp - 1] + 1
+        kp > 0 and ak.unsafe_offset(kp)[] == ak.unsafe_offset(kp - 1)[] + 1
     )
     return run if long or c_unit else kc
 
@@ -227,9 +228,9 @@ def _reads_a_in_place(ak: _IntPtr, nk: Int) -> Bool:
 
 def _max(offsets: _IntPtr, n: Int) -> Int:
     """The largest of the `n` offsets."""
-    var m = offsets[unsafe_offset=0]
+    var m = offsets.unsafe_offset(0)[]
     for i in range(1, n):
-        m = max(m, offsets[unsafe_offset=i])
+        m = max(m, offsets.unsafe_offset(i)[])
     return m
 
 
@@ -237,8 +238,8 @@ def _max(offsets: _IntPtr, n: Int) -> Int:
 def _pack_runs[
     dt: DType, bdt: DType, NR: Int
 ](
-    dst: Pointer[Scalar[dt], MutUntrackedOrigin],
-    b: Pointer[Scalar[bdt], MutUntrackedOrigin],
+    dst: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
     kc: Int,
     bj: _IntPtr,
@@ -264,27 +265,27 @@ def _pack_runs[
     var n = 0
     var j = 0
     while j < nr:
-        var first = bj[unsafe_offset=j]
+        var first = bj.unsafe_offset(j)[]
         var length = 1
         while (
-            j + length < nr and bj[unsafe_offset=j + length] == first + length
+            j + length < nr and bj.unsafe_offset(j + length)[] == first + length
         ):
             length += 1
-        runs[unsafe_offset=3 * n] = first
-        runs[unsafe_offset=3 * n + 1] = j
-        runs[unsafe_offset=3 * n + 2] = length
+        runs.unsafe_offset(3 * n)[] = first
+        runs.unsafe_offset(3 * n + 1)[] = j
+        runs.unsafe_offset(3 * n + 2)[] = length
         n += 1
         j += length
     if 2 * n > nr:
         return False
     for k in range(kc):
-        var row_offset = bk[unsafe_offset=k]
+        var row_offset = bk.unsafe_offset(k)[]
         var row = b.unsafe_offset(row_offset)
         var d = dst.unsafe_offset(k * NR)
         for q in range(n):
-            var first = runs[unsafe_offset=3 * q]
-            var at = runs[unsafe_offset=3 * q + 1]
-            var length = runs[unsafe_offset=3 * q + 2]
+            var first = runs.unsafe_offset(3 * q)[]
+            var at = runs.unsafe_offset(3 * q + 1)[]
+            var length = runs.unsafe_offset(3 * q + 2)[]
             var src = row.unsafe_offset(first)
             var to = d.unsafe_offset(at)
             if length >= W:
@@ -308,7 +309,7 @@ def _pack_runs[
                 )
             else:
                 for t in range(length):
-                    to[unsafe_offset=t] = src[unsafe_offset=t].cast[dt]()
+                    to.unsafe_offset(t)[] = src.unsafe_offset(t)[].cast[dt]()
     return True
 
 
@@ -316,8 +317,8 @@ def _pack_runs[
 def _pack_columns[
     dt: DType, bdt: DType, NR: Int
 ](
-    dst: Pointer[Scalar[dt], MutUntrackedOrigin],
-    b: Pointer[Scalar[bdt], MutUntrackedOrigin],
+    dst: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     kc: Int,
     bj: _IntPtr,
     nr: Int,
@@ -335,7 +336,7 @@ def _pack_columns[
             var v = Array[SIMD[dt, W], W](fill=SIMD[dt, W](0))
             comptime for i in range(W):
                 v[i] = (
-                    b.unsafe_offset(bj[unsafe_offset=j + i])
+                    b.unsafe_offset(bj.unsafe_offset(j + i)[])
                     .unsafe_load[width=W, alignment=1](k)
                     .cast[dt]()
                 )
@@ -353,16 +354,18 @@ def _pack_columns[
                 dst.unsafe_store((k + i) * NR + j, v[i])
             k += W
         for i in range(W):
-            var column = b.unsafe_offset(bj[unsafe_offset=j + i])
+            var column = b.unsafe_offset(bj.unsafe_offset(j + i)[])
             for t in range(k, kc):
-                dst[unsafe_offset=t * NR + j + i] = column[
-                    unsafe_offset=t
-                ].cast[dt]()
+                dst.unsafe_offset(t * NR + j + i)[] = column.unsafe_offset(
+                    t
+                )[].cast[dt]()
         j += W
     while j < nr:
-        var column = b.unsafe_offset(bj[unsafe_offset=j])
+        var column = b.unsafe_offset(bj.unsafe_offset(j)[])
         for t in range(kc):
-            dst[unsafe_offset=t * NR + j] = column[unsafe_offset=t].cast[dt]()
+            dst.unsafe_offset(t * NR + j)[] = column.unsafe_offset(t)[].cast[
+                dt
+            ]()
         j += 1
 
 
@@ -406,10 +409,10 @@ operands."""
 def _dot_tile[
     dt: DType, bdt: DType, NJ: Int
 ](
-    rows_a: Array[Pointer[Scalar[dt], MutUntrackedOrigin], MR],
-    cols_b: Array[Pointer[Scalar[bdt], MutUntrackedOrigin], NJ],
+    rows_a: Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR],
+    cols_b: Array[Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin], NJ],
     nk: Int,
-    out_tile: Pointer[Scalar[dt], MutUntrackedOrigin],
+    out_tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
 ):
     """`out_tile[r * NJ + q] = sum_k rows_a[r][k] * cols_b[q][k]`: `MR`
     by `NJ` dot products over `nk` consecutive terms, B converted from
@@ -431,18 +434,18 @@ def _dot_tile[
             var t = acc[r * NJ + q].reduce_add()
             for kk in range(k, nk):
                 t += (
-                    rows_a[r][unsafe_offset=kk]
-                    * cols_b[q][unsafe_offset=kk].cast[dt]()
+                    rows_a[r].unsafe_offset(kk)[]
+                    * cols_b[q].unsafe_offset(kk)[].cast[dt]()
                 )
-            out_tile[unsafe_offset=r * NJ + q] = t
+            out_tile.unsafe_offset(r * NJ + q)[] = t
 
 
 def _block_dots[dt: DType, bdt: DType](job: _Job):
     """`_block` for a few rows when the terms are consecutive in both A
     and B (B stored `(out, in)`, as in `x @ w.T`): tiles of dot products
     vectorized along the terms, both operands read in place."""
-    comptime P = Pointer[Scalar[dt], MutUntrackedOrigin]
-    comptime PB = Pointer[Scalar[bdt], MutUntrackedOrigin]
+    comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
+    comptime PB = Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin]
     var nk = job.nk
     var c = P(unsafe_from_address=job.c)
     var a = P(unsafe_from_address=job.a)
@@ -451,8 +454,8 @@ def _block_dots[dt: DType, bdt: DType](job: _Job):
     var cj = _IntPtr(unsafe_from_address=job.cj)
     var ai = _IntPtr(unsafe_from_address=job.ai)
     var bj = _IntPtr(unsafe_from_address=job.bj)
-    var ak0 = _IntPtr(unsafe_from_address=job.ak)[unsafe_offset=0]
-    var bk0 = _IntPtr(unsafe_from_address=job.bk)[unsafe_offset=0]
+    var ak0 = _IntPtr(unsafe_from_address=job.ak).unsafe_offset(0)[]
+    var bk0 = _IntPtr(unsafe_from_address=job.bk).unsafe_offset(0)[]
     # Missing rows of a short tile read zeros.
     var zeros = unsafe_alloc[Scalar[dt]](nk + 64, alignment=64)
     unsafe_memset_zero(zeros, nk + 64)
@@ -462,14 +465,14 @@ def _block_dots[dt: DType, bdt: DType](job: _Job):
         var rows = min(MR, job.i_hi - i)
         var ra = Array[P, MR](fill=zeros)
         for r in range(rows):
-            ra[r] = a.unsafe_offset(ai[unsafe_offset=i + r] + ak0)
+            ra[r] = a.unsafe_offset(ai.unsafe_offset(i + r)[] + ak0)
         var j = job.j_lo
         while j < job.j_hi:
             var nj = min(DOT_COLS, job.j_hi - j)
             if nj == DOT_COLS:
                 var cb = Array[PB, DOT_COLS](fill=b)
                 comptime for q in range(DOT_COLS):
-                    cb[q] = b.unsafe_offset(bk0 + bj[unsafe_offset=j + q])
+                    cb[q] = b.unsafe_offset(bk0 + bj.unsafe_offset(j + q)[])
                 _dot_tile[dt, bdt, DOT_COLS](ra, cb, nk, tile)
             else:
                 # Leftover columns one at a time, through the scratch
@@ -477,19 +480,19 @@ def _block_dots[dt: DType, bdt: DType](job: _Job):
                 var one = tile.unsafe_offset(MR * DOT_COLS)
                 for q in range(nj):
                     var cb = Array[PB, 1](
-                        fill=b.unsafe_offset(bk0 + bj[unsafe_offset=j + q])
+                        fill=b.unsafe_offset(bk0 + bj.unsafe_offset(j + q)[])
                     )
                     _dot_tile[dt, bdt, 1](ra, cb, nk, one)
                     for r in range(MR):
-                        tile[unsafe_offset=r * DOT_COLS + q] = one[
-                            unsafe_offset=r
-                        ]
+                        tile.unsafe_offset(
+                            r * DOT_COLS + q
+                        )[] = one.unsafe_offset(r)[]
             for r in range(rows):
-                var crow = c.unsafe_offset(ci[unsafe_offset=i + r])
+                var crow = c.unsafe_offset(ci.unsafe_offset(i + r)[])
                 for q in range(nj):
-                    crow[unsafe_offset=cj[unsafe_offset=j + q]] = tile[
-                        unsafe_offset=r * DOT_COLS + q
-                    ]
+                    crow.unsafe_offset(
+                        cj.unsafe_offset(j + q)[]
+                    )[] = tile.unsafe_offset(r * DOT_COLS + q)[]
             j += nj
         i += rows
     zeros.unsafe_free()
@@ -505,7 +508,7 @@ def _block[dt: DType, bdt: DType](job: _Job):
     comptime W = simd_width_of[dt]()
     comptime NR = NV * W
     comptime NC = NC_VECTORS * W
-    comptime P = Pointer[Scalar[dt], MutUntrackedOrigin]
+    comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
     var ni = job.i_hi - job.i_lo
     var nk = job.nk
     if (
@@ -517,7 +520,9 @@ def _block[dt: DType, bdt: DType](job: _Job):
         return
     var c = P(unsafe_from_address=job.c)
     var a = P(unsafe_from_address=job.a)
-    var b = Pointer[Scalar[bdt], MutUntrackedOrigin](unsafe_from_address=job.b)
+    var b = Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin](
+        unsafe_from_address=job.b
+    )
     var ci = _IntPtr(unsafe_from_address=job.ci)
     var cj = _IntPtr(unsafe_from_address=job.cj)
     var ai = _IntPtr(unsafe_from_address=job.ai)
@@ -572,9 +577,9 @@ def _block[dt: DType, bdt: DType](job: _Job):
                 if direct and unit:
                     continue
                 if unit:
-                    var first = bj[unsafe_offset=j0]
+                    var first = bj.unsafe_offset(j0)[]
                     for k in range(kc):
-                        var src = b.unsafe_offset(bk[unsafe_offset=k] + first)
+                        var src = b.unsafe_offset(bk.unsafe_offset(k)[] + first)
                         var d = dst.unsafe_offset(k * NR)
                         comptime for v in range(NV):
                             d.unsafe_store(
@@ -593,23 +598,23 @@ def _block[dt: DType, bdt: DType](job: _Job):
                     if bk_unit:
                         _pack_columns[dt, bdt, NR](
                             dst,
-                            b.unsafe_offset(bk[unsafe_offset=0]),
+                            b.unsafe_offset(bk.unsafe_offset(0)[]),
                             kc,
                             bj.unsafe_offset(j0),
                             nr,
                         )
                         continue
                     for k in range(kc):
-                        var row = b.unsafe_offset(bk[unsafe_offset=k])
+                        var row = b.unsafe_offset(bk.unsafe_offset(k)[])
                         var d = dst.unsafe_offset(k * NR)
                         for j in range(nr):
-                            d[unsafe_offset=j] = row[
-                                unsafe_offset=bj[unsafe_offset=j0 + j]
-                            ].cast[dt]()
+                            d.unsafe_offset(j)[] = row.unsafe_offset(
+                                bj.unsafe_offset(j0 + j)[]
+                            )[].cast[dt]()
             # When the terms are consecutive in A, its rows are read in
             # place; otherwise blocks of A are packed like B.
             var ak_unit = _is_unit(ak, kc)
-            var ak0 = ak[unsafe_offset=0]
+            var ak0 = ak.unsafe_offset(0)[]
             var ic = job.i_lo
             while ic < job.i_hi:
                 var mc = min(MC, job.i_hi - ic)
@@ -625,24 +630,24 @@ def _block[dt: DType, bdt: DType](job: _Job):
                         var i0 = ic + p * MR
                         var rows = min(MR, ic + mc - i0)
                         if rows == MR and _is_unit(ai.unsafe_offset(i0), MR):
-                            var src = a.unsafe_offset(ai[unsafe_offset=i0])
+                            var src = a.unsafe_offset(ai.unsafe_offset(i0)[])
                             for k in range(kc):
                                 dst.unsafe_store(
                                     k * MR,
                                     src.unsafe_load[width=MR, alignment=1](
-                                        ak[unsafe_offset=k]
+                                        ak.unsafe_offset(k)[]
                                     ),
                                 )
                         else:
                             if rows < MR:
                                 unsafe_memset_zero(dst, kc * MR)
                             for k in range(kc):
-                                var src = a.unsafe_offset(ak[unsafe_offset=k])
+                                var src = a.unsafe_offset(ak.unsafe_offset(k)[])
                                 var d = dst.unsafe_offset(k * MR)
                                 for r in range(rows):
-                                    d[unsafe_offset=r] = src[
-                                        unsafe_offset=ai[unsafe_offset=i0 + r]
-                                    ]
+                                    d.unsafe_offset(r)[] = src.unsafe_offset(
+                                        ai.unsafe_offset(i0 + r)[]
+                                    )[]
                 for jp in range(jpanels):
                     var j0 = jc + jp * NR
                     var nr = min(NR, jc + nc - j0)
@@ -664,15 +669,15 @@ def _block[dt: DType, bdt: DType](job: _Job):
                                 Scalar[dt]
                             ]()
                             for r in range(MR):
-                                edge[unsafe_offset=r] = (
-                                    ai[unsafe_offset=ic + p * MR + r]
+                                edge.unsafe_offset(r)[] = (
+                                    ai.unsafe_offset(ic + p * MR + r)[]
                                     + ak0
                                     + base
                                 ) if r < rows else 0
                             _micro_direct[dt, bdt](
                                 zeros,
                                 edge,
-                                b.unsafe_offset(bj[unsafe_offset=j0]),
+                                b.unsafe_offset(bj.unsafe_offset(j0)[]),
                                 bk,
                                 kc,
                                 tile,
@@ -694,25 +699,26 @@ def _block[dt: DType, bdt: DType](job: _Job):
                             )
                         else:
                             for r in range(MR):
-                                edge[unsafe_offset=r] = (
-                                    ai[unsafe_offset=ic + p * MR + r] + ak0 if r
+                                edge.unsafe_offset(r)[] = (
+                                    ai.unsafe_offset(ic + p * MR + r)[]
+                                    + ak0 if r
                                     < rows else 0
                                 )
                             # Offsets from `zeros`, so missing rows read it.
                             var base = Int(a) - Int(zeros)
                             for r in range(rows):
-                                edge[unsafe_offset=r] += (
+                                edge.unsafe_offset(r)[] += (
                                     base // size_of[Scalar[dt]]()
                                 )
                             _micro_rows[dt](zeros, edge, bpanel, kc, tile)
                         for r in range(rows):
                             var crow = c.unsafe_offset(
-                                ci[unsafe_offset=ic + p * MR + r]
+                                ci.unsafe_offset(ic + p * MR + r)[]
                             )
                             var trow = tile.unsafe_offset(r * NR)
                             if cj_unit:
                                 var dst = crow.unsafe_offset(
-                                    cj[unsafe_offset=j0]
+                                    cj.unsafe_offset(j0)[]
                                 )
                                 comptime for v in range(NV):
                                     var sum = trow.unsafe_load[
@@ -725,14 +731,14 @@ def _block[dt: DType, bdt: DType](job: _Job):
                                     dst.unsafe_store(v * W, sum)
                             elif kp == 0:
                                 for j in range(nr):
-                                    crow[
-                                        unsafe_offset=cj[unsafe_offset=j0 + j]
-                                    ] = trow[unsafe_offset=j]
+                                    crow.unsafe_offset(
+                                        cj.unsafe_offset(j0 + j)[]
+                                    )[] = trow.unsafe_offset(j)[]
                             else:
                                 for j in range(nr):
-                                    crow[
-                                        unsafe_offset=cj[unsafe_offset=j0 + j]
-                                    ] += trow[unsafe_offset=j]
+                                    crow.unsafe_offset(
+                                        cj.unsafe_offset(j0 + j)[]
+                                    )[] += trow.unsafe_offset(j)[]
                 ic += mc
             kp += kc
         jc += nc
@@ -746,8 +752,8 @@ def _block[dt: DType, bdt: DType](job: _Job):
 
 def _block_task[dt: DType, bdt: DType](ctx: Int, i: Int):
     """Pool task `i`: job `i` of the array at `ctx`."""
-    var jobs = Pointer[_Job, MutUntrackedOrigin](unsafe_from_address=ctx)
-    _block[dt, bdt](jobs[unsafe_offset=i])
+    var jobs = Pointer[_Job, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
+    _block[dt, bdt](jobs.unsafe_offset(i)[])
 
 
 comptime GEMV_PARALLEL_BYTES = 256 * 1024
@@ -770,8 +776,8 @@ comptime CHUNKS_PER_THREAD = 4
 def _dot[
     dt: DType, bdt: DType
 ](
-    x: Pointer[Scalar[dt], MutUntrackedOrigin],
-    y: Pointer[Scalar[bdt], MutUntrackedOrigin],
+    x: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    y: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     n: Int,
 ) -> Scalar[dt]:
     """`sum(x[k] * y[k])` over `n` contiguous elements, `y` converted
@@ -803,7 +809,7 @@ def _dot[
         k += W
     var s = ((a0 + a1) + (a2 + a3)).reduce_add()
     while k < n:
-        s += x[unsafe_offset=k] * y[unsafe_offset=k].cast[dt]()
+        s += x.unsafe_offset(k)[] * y.unsafe_offset(k)[].cast[dt]()
         k += 1
     return s
 
@@ -817,11 +823,11 @@ registers."""
 def _gemv_strip[
     dt: DType, bdt: DType, V: Int
 ](
-    arow: Pointer[Scalar[dt], MutUntrackedOrigin],
-    b: Pointer[Scalar[bdt], MutUntrackedOrigin],
+    arow: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
     nk: Int,
-    crow: Pointer[Scalar[dt], MutUntrackedOrigin],
+    crow: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     cj: _IntPtr,
     j: Int,
 ):
@@ -830,15 +836,15 @@ def _gemv_strip[
     comptime W = simd_width_of[dt]()
     var acc = Array[SIMD[dt, W], V](fill=SIMD[dt, W](0))
     for k in range(nk):
-        var s = SIMD[dt, W](arow[unsafe_offset=k])
-        var row = b.unsafe_offset(bk[unsafe_offset=k])
+        var s = SIMD[dt, W](arow.unsafe_offset(k)[])
+        var row = b.unsafe_offset(bk.unsafe_offset(k)[])
         comptime for v in range(V):
             acc[v] = s.fma(
                 row.unsafe_load[width=W, alignment=1](v * W).cast[dt](), acc[v]
             )
     comptime for v in range(V):
         comptime for l in range(W):
-            crow[unsafe_offset=cj[unsafe_offset=j + v * W + l]] = acc[v][l]
+            crow.unsafe_offset(cj.unsafe_offset(j + v * W + l)[])[] = acc[v][l]
 
 
 def _gemv[dt: DType, bdt: DType](job: _Job):
@@ -850,12 +856,14 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
     element by element otherwise.
     """
     comptime W = simd_width_of[dt]()
-    comptime P = Pointer[Scalar[dt], MutUntrackedOrigin]
+    comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
     var ni = job.i_hi - job.i_lo
     var nk = job.nk
     var c = P(unsafe_from_address=job.c)
     var a = P(unsafe_from_address=job.a)
-    var b = Pointer[Scalar[bdt], MutUntrackedOrigin](unsafe_from_address=job.b)
+    var b = Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin](
+        unsafe_from_address=job.b
+    )
     var ci = _IntPtr(unsafe_from_address=job.ci)
     var cj = _IntPtr(unsafe_from_address=job.cj)
     var bk = _IntPtr(unsafe_from_address=job.bk)
@@ -864,22 +872,22 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
     var bj_lo = bj.unsafe_offset(job.j_lo)
     var cj_lo = cj.unsafe_offset(job.j_lo)
     if _is_unit(bk, nk):
-        var k0 = bk[unsafe_offset=0]
+        var k0 = bk.unsafe_offset(0)[]
         for j in range(nj):
-            var col = b.unsafe_offset(k0 + bj_lo[unsafe_offset=j])
+            var col = b.unsafe_offset(k0 + bj_lo.unsafe_offset(j)[])
             for i in range(ni):
-                c[
-                    unsafe_offset=ci[unsafe_offset=i] + cj_lo[unsafe_offset=j]
-                ] = _dot[dt, bdt](a.unsafe_offset(i * nk), col, nk)
+                c.unsafe_offset(
+                    ci.unsafe_offset(i)[] + cj_lo.unsafe_offset(j)[]
+                )[] = _dot[dt, bdt](a.unsafe_offset(i * nk), col, nk)
         return
     if _is_unit(bj_lo, nj):
         # Strips of columns, their sums in registers across all the
         # terms: a running sum in memory would cost a load and a store
         # per vector of B, four times as many per byte for int8.
-        var j0 = bj_lo[unsafe_offset=0]
+        var j0 = bj_lo.unsafe_offset(0)[]
         for i in range(ni):
             var arow = a.unsafe_offset(i * nk)
-            var crow = c.unsafe_offset(ci[unsafe_offset=i])
+            var crow = c.unsafe_offset(ci.unsafe_offset(i)[])
             var j = 0
             comptime for e in range(4):
                 comptime V = STRIP >> e
@@ -893,30 +901,30 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
                 var col = b.unsafe_offset(j0 + j)
                 for k in range(nk):
                     sum += (
-                        arow[unsafe_offset=k]
-                        * col[unsafe_offset=bk[unsafe_offset=k]].cast[dt]()
+                        arow.unsafe_offset(k)[]
+                        * col.unsafe_offset(bk.unsafe_offset(k)[])[].cast[dt]()
                     )
-                crow[unsafe_offset=cj_lo[unsafe_offset=j]] = sum
+                crow.unsafe_offset(cj_lo.unsafe_offset(j)[])[] = sum
                 j += 1
         return
     for i in range(ni):
-        var crow = c.unsafe_offset(ci[unsafe_offset=i])
+        var crow = c.unsafe_offset(ci.unsafe_offset(i)[])
         var arow = a.unsafe_offset(i * nk)
         for j in range(nj):
             var s = Scalar[dt](0)
-            var base = b.unsafe_offset(bj_lo[unsafe_offset=j])
+            var base = b.unsafe_offset(bj_lo.unsafe_offset(j)[])
             for k in range(nk):
                 s += (
-                    arow[unsafe_offset=k]
-                    * base[unsafe_offset=bk[unsafe_offset=k]].cast[dt]()
+                    arow.unsafe_offset(k)[]
+                    * base.unsafe_offset(bk.unsafe_offset(k)[])[].cast[dt]()
                 )
-            crow[unsafe_offset=cj_lo[unsafe_offset=j]] = s
+            crow.unsafe_offset(cj_lo.unsafe_offset(j)[])[] = s
 
 
 def _gemv_task[dt: DType, bdt: DType](ctx: Int, i: Int):
     """Pool task `i`: job `i` of the array at `ctx`."""
-    var jobs = Pointer[_Job, MutUntrackedOrigin](unsafe_from_address=ctx)
-    _gemv[dt, bdt](jobs[unsafe_offset=i])
+    var jobs = Pointer[_Job, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
+    _gemv[dt, bdt](jobs.unsafe_offset(i)[])
 
 
 def _gemv_all[
@@ -944,7 +952,7 @@ def _gemv_all[
     for i in range(ni):
         var row = pa.unsafe_offset(ai[i])
         for k in range(nk):
-            apack[unsafe_offset=i * nk + k] = row[unsafe_offset=ak[k]]
+            apack.unsafe_offset(i * nk + k)[] = row.unsafe_offset(ak[k])[]
     # Column ranges in whole vectors of C and whole cache lines of B (64
     # int8 columns), so that no two threads read the same line of B.
     comptime UNIT = max(W, 64 // size_of[Scalar[bdt]]())
@@ -1044,7 +1052,7 @@ def gemm[
         var pc = c.unsafe_bitcast[Scalar[dt]]()
         for i in ci:
             for j in cj:
-                pc[unsafe_offset=i + j] = 0
+                pc.unsafe_offset(i + j)[] = 0
         return
     if ni <= GEMV_ROWS:
         _gemv_all[dt, bdt](c, ci, cj, a, ai, ak, b, bk, bj, threads)

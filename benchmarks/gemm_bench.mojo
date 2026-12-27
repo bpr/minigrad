@@ -38,9 +38,9 @@ def _time(
     var b = unsafe_alloc[Float32](k * m)
     var c = unsafe_alloc[Float32](n * m)
     for i in range(n * k):
-        a[unsafe_offset=i] = Float32(i % 7) * 0.1
+        a.unsafe_offset(i)[] = Float32(i % 7) * 0.1
     for i in range(k * m):
-        b[unsafe_offset=i] = Float32(i % 5) * 0.1
+        b.unsafe_offset(i)[] = Float32(i % 5) * 0.1
     var bk = _arange(k, 1) if transposed_b else _arange(k, m)
     var bj = _arange(m, k) if transposed_b else _arange(m, 1)
     var times = List[Int]()

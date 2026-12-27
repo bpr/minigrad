@@ -1045,9 +1045,9 @@ struct JitStep(Copyable):
 def read_index(p: BytePtr, dt: DT, i: Int) raises -> Int:
     """Element `i` of an integer index buffer."""
     if dt == DT.int32:
-        return Int(p.unsafe_bitcast[Int32]()[unsafe_offset=i])
+        return Int(p.unsafe_bitcast[Int32]().unsafe_offset(i)[])
     if dt == DT.int64:
-        return Int(p.unsafe_bitcast[Int64]()[unsafe_offset=i])
+        return Int(p.unsafe_bitcast[Int64]().unsafe_offset(i)[])
     raise Error(t"index of type {dt}: use int32 or int64")
 
 
@@ -1205,7 +1205,7 @@ comptime _RUNTIME = _Global["minigrad_runtime", _init_runtime]
 
 
 @always_inline
-def runtime() -> Pointer[Runtime, MutUntrackedOrigin]:
+def runtime() -> Pointer[Runtime, MutUnsafeUntrackedOrigin]:
     """The process-wide CPU runtime."""
     try:
         return _RUNTIME.get_or_create_ptr()
@@ -1232,14 +1232,16 @@ struct _Batch(Copyable):
 
 def _batch_task(ctx: Int, i: Int):
     """Contraction `i` of a batch, on one thread."""
-    var job = Pointer[_Batch, MutUntrackedOrigin](unsafe_from_address=ctx)
+    var job = Pointer[_Batch, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
     _contract(job[].plan, job[].c, job[].a, job[].b, i, job[].threads)
 
 
 def _contract(plan_addr: Int, c0: Int, a0: Int, b0: Int, i: Int, threads: Int):
     """Contraction `i` of the plan at `plan_addr`, on buffers at `c0`,
     `a0`, `b0`, using up to `threads` threads."""
-    var plan = Pointer[Plan, MutUntrackedOrigin](unsafe_from_address=plan_addr)
+    var plan = Pointer[Plan, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=plan_addr
+    )
     var isz = plan[].dtype.itemsize()
     var c = BytePtr(unsafe_from_address=c0 + plan[].cb[i] * isz)
     var a = BytePtr(unsafe_from_address=a0 + plan[].ab[i] * isz)
@@ -1264,7 +1266,7 @@ def _gemm[
     c: BytePtr,
     a: BytePtr,
     b: BytePtr,
-    plan: Pointer[Plan, MutUntrackedOrigin],
+    plan: Pointer[Plan, MutUnsafeUntrackedOrigin],
     threads: Int,
 ):
     gemm[dt, bdt](
@@ -1298,7 +1300,7 @@ struct _Conversion(Copyable):
 
 def _convert_task(ctx: Int, i: Int):
     """Converts part `i` of a `_Conversion`."""
-    ref job = Pointer[_Conversion, MutUntrackedOrigin](
+    ref job = Pointer[_Conversion, MutUnsafeUntrackedOrigin](
         unsafe_from_address=ctx
     )[]
     var isz = job.src_type.itemsize()
@@ -1474,14 +1476,14 @@ def _run_plan(
     var bad = List[_BadIndex](length=chunks, fill=_BadIndex(0, -1))
     if chunks == 1:
         _run_blocks(
-            Pointer[Plan, MutUntrackedOrigin](
+            Pointer[Plan, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=plan))
             ),
             out_ptr,
-            Pointer[BytePtr, MutUntrackedOrigin](
+            Pointer[BytePtr, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(ins.unsafe_ptr())
             ),
-            Pointer[Instr, MutUntrackedOrigin](
+            Pointer[Instr, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(instrs.unsafe_ptr())
             ),
             rt[].scratch,
@@ -1491,7 +1493,7 @@ def _run_plan(
             positions,
             0,
             length,
-            Pointer[_BadIndex, MutUntrackedOrigin](
+            Pointer[_BadIndex, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(bad.unsafe_ptr())
             ),
         )
@@ -1589,8 +1591,12 @@ struct _Blocks(Copyable):
 
 def _blocks_task(ctx: Int, i: Int):
     """Chunk `i` of a block kernel, with its own block temporaries."""
-    var job = Pointer[_Blocks, MutUntrackedOrigin](unsafe_from_address=ctx)
-    var plan = Pointer[Plan, MutUntrackedOrigin](unsafe_from_address=job[].plan)
+    var job = Pointer[_Blocks, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=ctx
+    )
+    var plan = Pointer[Plan, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=job[].plan
+    )
     var n = job[].chunks
     var length = plan[].sizes[len(plan[].sizes) - 1]
     var p_lo = 0
@@ -1607,8 +1613,12 @@ def _blocks_task(ctx: Int, i: Int):
     _run_blocks(
         plan,
         BytePtr(unsafe_from_address=job[].out_ptr),
-        Pointer[BytePtr, MutUntrackedOrigin](unsafe_from_address=job[].ins),
-        Pointer[Instr, MutUntrackedOrigin](unsafe_from_address=job[].instrs),
+        Pointer[BytePtr, MutUnsafeUntrackedOrigin](
+            unsafe_from_address=job[].ins
+        ),
+        Pointer[Instr, MutUnsafeUntrackedOrigin](
+            unsafe_from_address=job[].instrs
+        ),
         BytePtr(
             unsafe_from_address=job[].scratch + i * plan[].nslots * SLOT_BYTES
         ),
@@ -1618,17 +1628,17 @@ def _blocks_task(ctx: Int, i: Int):
         p_hi,
         j_lo,
         j_hi,
-        Pointer[_BadIndex, MutUntrackedOrigin](
+        Pointer[_BadIndex, MutUnsafeUntrackedOrigin](
             unsafe_from_address=job[].bad
         ).unsafe_offset(i),
     )
 
 
 def _run_blocks(
-    pp: Pointer[Plan, MutUntrackedOrigin],
+    pp: Pointer[Plan, MutUnsafeUntrackedOrigin],
     out_ptr: BytePtr,
-    ins: Pointer[BytePtr, MutUntrackedOrigin],
-    instrs: Pointer[Instr, MutUntrackedOrigin],
+    ins: Pointer[BytePtr, MutUnsafeUntrackedOrigin],
+    instrs: Pointer[Instr, MutUnsafeUntrackedOrigin],
     scratch: BytePtr,
     zeros: BytePtr,
     carry: Int,
@@ -1636,7 +1646,7 @@ def _run_blocks(
     p_hi: Int,
     j_lo: Int,
     j_hi: Int,
-    bad: Pointer[_BadIndex, MutUntrackedOrigin],
+    bad: Pointer[_BadIndex, MutUnsafeUntrackedOrigin],
 ):
     """Runs outer positions `p_lo .. p_hi` (in odometer order) of a
     block plan, over elements `j_lo .. j_hi` of the vector dimension.
@@ -1679,7 +1689,7 @@ def _run_blocks(
         if ins_i.op == K_CONST:
             var p = scratch.unsafe_offset(plan.slots[i] * SLOT_BYTES)
             fill_block(
-                ins_i.dtype, p, instrs[unsafe_offset=i].a, min(length, BLOCK)
+                ins_i.dtype, p, instrs.unsafe_offset(i)[].a, min(length, BLOCK)
             )
             regs[i] = p
 
@@ -1703,7 +1713,7 @@ def _run_blocks(
                     var p = scratch.unsafe_offset(plan.slots[i] * SLOT_BYTES)
                     splat_block(
                         ins_i.dtype,
-                        ins[unsafe_offset=l].unsafe_offset(
+                        ins.unsafe_offset(l)[].unsafe_offset(
                             cur[l] * ins_i.dtype.itemsize()
                         ),
                         p,
@@ -1740,8 +1750,8 @@ def _run_blocks(
                     if len(ld.table) > 0:
                         gather_table_block(
                             ins_i.dtype,
-                            ins[unsafe_offset=l].unsafe_offset(cur[l] * isz),
-                            Pointer[Int, MutUntrackedOrigin](
+                            ins.unsafe_offset(l)[].unsafe_offset(cur[l] * isz),
+                            Pointer[Int, MutUnsafeUntrackedOrigin](
                                 unsafe_from_address=Int(ld.table.unsafe_ptr())
                                 + 8 * j0
                             ),
@@ -1775,7 +1785,7 @@ def _run_blocks(
                             wrong = gather_indexed_block(
                                 ins_i.dtype,
                                 index_dt,
-                                ins[unsafe_offset=l].unsafe_offset(
+                                ins.unsafe_offset(l)[].unsafe_offset(
                                     (base + lo * vs) * isz
                                 ),
                                 vs,
@@ -1797,13 +1807,15 @@ def _run_blocks(
                             continue
                     if lo == 0 and hi == n:
                         if vs == 1:
-                            regs[i] = ins[unsafe_offset=l].unsafe_offset(
+                            regs[i] = ins.unsafe_offset(l)[].unsafe_offset(
                                 base * isz
                             )
                         else:
                             gather_block(
                                 ins_i.dtype,
-                                ins[unsafe_offset=l].unsafe_offset(base * isz),
+                                ins.unsafe_offset(l)[].unsafe_offset(
+                                    base * isz
+                                ),
                                 vs,
                                 dst,
                                 n,
@@ -1814,7 +1826,7 @@ def _run_blocks(
                         if hi > lo:
                             gather_block(
                                 ins_i.dtype,
-                                ins[unsafe_offset=l].unsafe_offset(
+                                ins.unsafe_offset(l)[].unsafe_offset(
                                     (base + lo * vs) * isz
                                 ),
                                 vs,

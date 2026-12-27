@@ -99,20 +99,20 @@ struct _State:
     var window: Int
     """The number of windows so far in which other programs were in the way;
     0 if they are not."""
-    var speeds: Pointer[Int, MutUntrackedOrigin]
+    var speeds: Pointer[Int, MutUnsafeUntrackedOrigin]
     """For each number of threads, the average work per time, in
     thousandths; 0 if not known."""
-    var judged: Pointer[Int, MutUntrackedOrigin]
+    var judged: Pointer[Int, MutUnsafeUntrackedOrigin]
     """For each number of threads, the last window on so many."""
     var best: Int
     """The number of threads that gets the most done."""
-    var tids: Pointer[UInt64, MutUntrackedOrigin]
+    var tids: Pointer[UInt64, MutUnsafeUntrackedOrigin]
 
 
-comptime _StatePtr = Pointer[_State, MutUntrackedOrigin]
+comptime _StatePtr = Pointer[_State, MutUnsafeUntrackedOrigin]
 
 
-def _futex(addr: Pointer[Int32, MutUntrackedOrigin], op: Int, val: Int):
+def _futex(addr: Pointer[Int32, MutUnsafeUntrackedOrigin], op: Int, val: Int):
     _ = external_call["syscall", Int, num_fixed_args=1](
         202, Int(addr), op, val, 0, 0, 0
     )
@@ -138,7 +138,7 @@ def _ask_short_slices():
         )  # sched_setattr
 
 
-def _done_word(s: _StatePtr) -> Pointer[Int32, MutUntrackedOrigin]:
+def _done_word(s: _StatePtr) -> Pointer[Int32, MutUnsafeUntrackedOrigin]:
     """The low half of `done`, which a futex can wait for."""
     return Pointer(to=s[].done).unsafe_bitcast[Int32]()
 
@@ -231,11 +231,11 @@ def _account(s: _StatePtr, busy: Int, work: Int, lost: Int):
     if s[].window == 0:
         # The start of a disturbance: forget the last one.
         for t in range(most + 1):
-            s[].speeds[unsafe_offset=t] = 0
+            s[].speeds.unsafe_offset(t)[] = 0
         s[].best = most
     s[].window += 1
-    ref average = s[].speeds[unsafe_offset=limit]
-    ref judged = s[].judged[unsafe_offset=limit]
+    ref average = s[].speeds.unsafe_offset(limit)[]
+    ref judged = s[].judged.unsafe_offset(limit)[]
     if average == 0:
         average = speed
     elif s[].window - judged > _STALE:
@@ -244,20 +244,23 @@ def _account(s: _StatePtr, busy: Int, work: Int, lost: Int):
         average = (3 * average + speed) // 4
     judged = s[].window
     for t in range(1, most + 1):
-        if s[].speeds[unsafe_offset=t] > s[].speeds[unsafe_offset=s[].best]:
+        if s[].speeds.unsafe_offset(t)[] > s[].speeds.unsafe_offset(s[].best)[]:
             s[].best = t
     var next = s[].best
     if s[].window % _TRY_EVERY == 0 or s[].window < _TRY_EVERY:
         # The neighbor of the best not tried for longest.
         var below = max(1, next - max(1, next // 4))
         var above = min(most, next + max(1, next // 3))
-        var known_below = s[].speeds[unsafe_offset=below] > 0
-        var known_above = s[].speeds[unsafe_offset=above] > 0
+        var known_below = s[].speeds.unsafe_offset(below)[] > 0
+        var known_above = s[].speeds.unsafe_offset(above)[] > 0
         if below == next or (known_below and not known_above):
             next = above
         elif above == next or (known_above and not known_below):
             next = below
-        elif s[].judged[unsafe_offset=above] < s[].judged[unsafe_offset=below]:
+        elif (
+            s[].judged.unsafe_offset(above)[]
+            < s[].judged.unsafe_offset(below)[]
+        ):
             next = above
         else:
             next = below
@@ -321,7 +324,7 @@ def _worker(arg: OpaquePointer[MutAnyOrigin]) -> OpaquePointer[MutAnyOrigin]:
         _ = _run_tasks(s, Int64(g))
 
 
-comptime _Opaque = Optional[Pointer[NoneType, UntrackedOrigin[mut=True]]]
+comptime _Opaque = Optional[Pointer[NoneType, MutUnsafeUntrackedOrigin]]
 
 
 def _threads() -> Int:
@@ -360,8 +363,8 @@ def _pool_init() -> _Opaque:
     s[].speeds = unsafe_alloc[Int](workers + 2)
     s[].judged = unsafe_alloc[Int](workers + 2)
     for t in range(workers + 2):
-        s[].speeds[unsafe_offset=t] = 0
-        s[].judged[unsafe_offset=t] = 0
+        s[].speeds.unsafe_offset(t)[] = 0
+        s[].judged.unsafe_offset(t)[] = 0
     s[].best = workers + 1
     s[].tids = unsafe_alloc[UInt64](max(1, workers))
     if workers > 0:
@@ -389,7 +392,7 @@ def _pool_destroy(p: _Opaque):
         _futex(Pointer(to=s[].limit), 129, 1 << 30)
         for w in range(s[].workers):
             _ = external_call["pthread_join", Int32](
-                s[].tids[unsafe_offset=w], Int(0)
+                s[].tids.unsafe_offset(w)[], Int(0)
             )
 
 

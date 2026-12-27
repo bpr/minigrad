@@ -99,7 +99,7 @@ def safe_load(
                 var done = 0
                 while done < nbytes:
                     var got = f.read(
-                        Span[Byte, MutUntrackedOrigin](
+                        Span[Byte, MutUnsafeUntrackedOrigin](
                             unsafe_ptr=p.unsafe_offset(done),
                             length=nbytes - done,
                         )

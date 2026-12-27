@@ -60,12 +60,12 @@ def test_safetensors_roundtrip() raises:
     var wt = Tensor.from_list(w, [2, 3])
     var p = wt.data_ptr()
     for i in range(24):
-        data.append(p[unsafe_offset=i])
+        data.append(p.unsafe_offset(i)[])
     var iv: List[Float64] = [7, -9]
     var it = Tensor.from_list(iv, [2], DT.int64)
     var q = it.data_ptr()
     for i in range(16):
-        data.append(q[unsafe_offset=i])
+        data.append(q.unsafe_offset(i)[])
     with open(path, "w") as f:
         f.write_bytes(Span(data))
     var t = safe_load(path)
@@ -182,8 +182,8 @@ def test_attention() raises:
 
 
 def _square(ctx: Int, i: Int):
-    var p = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=ctx)
-    p[unsafe_offset=i] = i * i
+    var p = Pointer[Int, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
+    p.unsafe_offset(i)[] = i * i
 
 
 def test_pool() raises:

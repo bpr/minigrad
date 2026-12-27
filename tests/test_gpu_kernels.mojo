@@ -76,7 +76,7 @@ def _check(got: Tensor, want: Tensor, what: String, ulps: Float64 = 0) raises:
         var pg = g.data_ptr()
         var pw = w.data_ptr()
         for i in range(n * dt.itemsize()):
-            if pg[unsafe_offset=i] != pw[unsafe_offset=i]:
+            if pg.unsafe_offset(i)[] != pw.unsafe_offset(i)[]:
                 var at = i // dt.itemsize()
                 raise Error(
                     t"{what} of {dt}, element {at}: GPU {g.tolist()[at]}, CPU"
