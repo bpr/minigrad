@@ -17,12 +17,13 @@ a warp the parts of 8 x 8 pieces that `mma` wants from each, and transposes
 the pieces of an operand whose lines are adjacent.
 """
 
+from std.math import align_up, ceildiv
+
 from minigrad.dtype import DT
 from minigrad.runtime.contraction import (
     PART_BYTES,
     START_TERMS,
     add_parts_ptx,
-    ceildiv,
 )
 
 comptime SIDE = 128
@@ -55,16 +56,23 @@ struct DenseProduct(Copyable):
     var swapped: Bool
     """Whether A here is the contraction's B."""
     var a: DenseOperand
+    """The operand whose lines are the rows of C."""
     var b: DenseOperand
+    """The operand whose lines are the columns of C."""
     var c_offset: Int
     """The element of the output's buffer that is C's first."""
     var c_stride: Int
     """The elements from a row of C to the next."""
     var m: Int
+    """The rows of C."""
     var n: Int
+    """The columns of C."""
     var k: Int
+    """The terms of each sum."""
     var blocks_m: Int
+    """The number of tiles down C."""
     var blocks_n: Int
+    """The number of tiles across C."""
     var blocks_k: Int
     """The number of parts the terms are divided into."""
     var chunk: Int
@@ -80,6 +88,18 @@ struct DenseProduct(Copyable):
         sizes: List[Int],
         processors: Int,
     ):
+        """Divides a product into tiles, and its terms into the number of
+        parts that takes the least time by a simple model.
+
+        Args:
+            swapped: Whether A here is the contraction's B.
+            a: The operand whose lines are the rows of C.
+            b: The operand whose lines are the columns of C.
+            c_offset: The element of the output's buffer that is C's first.
+            c_stride: The elements from a row of C to the next.
+            sizes: The rows of C, its columns, and the terms of each sum.
+            processors: The processors of the GPU.
+        """
         self.swapped = swapped
         self.a = a^
         self.b = b^
@@ -91,7 +111,7 @@ struct DenseProduct(Copyable):
         self.blocks_m = ceildiv(self.m, SIDE)
         self.blocks_n = ceildiv(self.n, SIDE)
         self.blocks_k = 1
-        self.chunk = ceildiv(self.k, TERMS) * TERMS
+        self.chunk = align_up(self.k, TERMS)
         # The number of parts that takes the least time, if a processor works
         # on two blocks at once (`choose_tiles`).
         var tiles = self.blocks_m * self.blocks_n
@@ -99,7 +119,7 @@ struct DenseProduct(Copyable):
         for parts in range(1, max(1, self.k // 256) + 1):
             if parts > 1 and 4 * parts * tiles * SIDE * SIDE > PART_BYTES:
                 break
-            var chunk = ceildiv(ceildiv(self.k, parts), TERMS) * TERMS
+            var chunk = align_up(ceildiv(self.k, parts), TERMS)
             var blocks = tiles * ceildiv(self.k, chunk)
             var cost = ceildiv(blocks, 2 * processors) * (chunk + START_TERMS)
             if parts > 1:
@@ -110,10 +130,20 @@ struct DenseProduct(Copyable):
                 self.blocks_k = ceildiv(self.k, chunk)
 
     def blocks(self) -> Int:
+        """The blocks of threads to launch.
+
+        Returns:
+            One for each tile and part of the terms.
+        """
         return self.blocks_m * self.blocks_n * self.blocks_k
 
     def part_elements(self) -> Int:
-        """The partial sums to add up; 0 if the terms are not divided."""
+        """The partial sums to add up; 0 if the terms are not divided.
+
+        Returns:
+            The number of `float32` elements that the parts take: whole
+            tiles, also at the edges of C.
+        """
         return 0 if self.blocks_k == 1 else self.blocks() * SIDE * SIDE
 
 
@@ -207,7 +237,18 @@ def dense_ptx(
 
     `contract` takes the addresses of the first elements of C (or of the
     parts), A, and B; m, n, k, the terms in a part, and the blocks along m and
-    n; and the bytes of the strides of A, B, and C."""
+    n; and the bytes of the strides of A, B, and C.
+
+    Args:
+        a_by_term: Whether the terms of a line of A are adjacent, as in
+            `DenseOperand.by_term`.
+        b_by_term: The same for B.
+        split: Whether the terms are divided into parts.
+        c_type: The type to write C in.
+
+    Returns:
+        A PTX module for `sm_80` and later.
+    """
     var s = String(".version 7.0\n.target sm_80\n.address_size 64\n")
     s += ".visible .entry contract("
     for i in range(12):

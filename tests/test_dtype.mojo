@@ -1,4 +1,4 @@
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from minigrad.dtype import DT, parse_dtype, promote, sum_acc_dtype
 

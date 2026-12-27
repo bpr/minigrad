@@ -1,6 +1,6 @@
 """Tensor operations against hand-computed values."""
 
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from minigrad.dtype import DT
 from minigrad.tensor import Tensor

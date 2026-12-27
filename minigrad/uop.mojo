@@ -15,8 +15,6 @@ from std.memory import bitcast
 from minigrad.device import Device
 from minigrad.dtype import DT
 from minigrad.graph import (
-    graph,
-    is_movement,
     OP_ADD,
     OP_AND,
     OP_BUFFER,
@@ -26,8 +24,8 @@ from minigrad.graph import (
     OP_CMPNE,
     OP_CONST,
     OP_CONTIGUOUS,
-    OP_COPY,
     OP_CONV,
+    OP_COPY,
     OP_DETACH,
     OP_DIV,
     OP_EXP,
@@ -35,20 +33,18 @@ from minigrad.graph import (
     OP_FLIP,
     OP_GATHER,
     OP_GELU,
-    OP_MAX_POOL,
-    OP_ROUND_GRAD,
     OP_LOG,
     OP_MAX,
-    OP_MOD,
+    OP_MAX_POOL,
     OP_MUL,
     OP_NEG,
     OP_OR,
     OP_PAD,
     OP_PERMUTE,
-    OP_POW,
     OP_RECIP,
     OP_REDUCE,
     OP_RESHAPE,
+    OP_ROUND_GRAD,
     OP_SCATTER_ADD,
     OP_SHRINK,
     OP_SIN,
@@ -58,27 +54,49 @@ from minigrad.graph import (
     OP_WHERE,
     OP_WINDOW,
     OP_XOR,
-    REDUCE_MAX,
     REDUCE_SUM,
+    graph,
+    is_movement,
 )
 from minigrad.view import prod
 
 
 def float_bits(v: Float64) -> Int:
-    """The bit pattern of `v` as an `Int`."""
-    return Int(bitcast[DType.int64](v))
+    """Reinterprets the bits of a float as an integer.
+
+    Args:
+        v: The float.
+
+    Returns:
+        The bit pattern of `v`, which `bits_float` turns back into it.
+    """
+    return Int(bitcast[.int64](v))
 
 
 def bits_float(b: Int) -> Float64:
-    """The `Float64` whose bit pattern is `b`."""
-    return bitcast[DType.float64](Int64(b))
+    """Reinterprets the bits of an integer as a float.
+
+    Args:
+        b: The bit pattern, from `float_bits`.
+
+    Returns:
+        The `Float64` with that bit pattern.
+    """
+    return bitcast[.float64](Int64(b))
 
 
 def const_bits(dt: DT, v: Float64) -> Int:
-    """The canonical argument of a `CONST` node of type `dt` and value `v`.
+    """Encodes a value as the canonical argument of a `CONST` node.
 
     Floats are stored as `Float64` bits (after rounding to `float32` for
     that type), integers as their value, and booleans as 0 or 1.
+
+    Args:
+        dt: The element type of the node.
+        v: The value. For an integer type, its fraction is dropped.
+
+    Returns:
+        The argument, which `bits_value` decodes.
     """
     if dt == DT.float32:
         return float_bits(Float64(Float32(v)))
@@ -90,14 +108,22 @@ def const_bits(dt: DT, v: Float64) -> Int:
 
 
 def bits_value(dt: DT, b: Int) -> Float64:
-    """The value of a `CONST` argument, as a `Float64`."""
+    """Decodes the argument of a `CONST` node, as `const_bits` encodes it.
+
+    Args:
+        dt: The element type of the node.
+        b: The argument.
+
+    Returns:
+        The value, whatever `dt` is.
+    """
     if dt.is_float():
         return bits_float(b)
     return Float64(b)
 
 
 def broadcast_shapes(a: List[Int], b: List[Int]) raises -> List[Int]:
-    """The shape two shapes broadcast to, by NumPy's rules.
+    """Returns the shape two shapes broadcast to, by NumPy's rules.
 
     Args:
         a: A shape.
@@ -107,7 +133,7 @@ def broadcast_shapes(a: List[Int], b: List[Int]) raises -> List[Int]:
         The common shape.
 
     Raises:
-        If a pair of dimensions differ and neither is 1.
+        Error: If a pair of dimensions differ and neither is 1.
     """
     var n = max(len(a), len(b))
     var out = List[Int](length=n, fill=1)
@@ -124,7 +150,7 @@ def _common_device(a: UOp, b: UOp) raises -> Device:
     """Where an operation on `a` and `b` runs.
 
     Raises:
-        If they are on different devices.
+        Error: If they are on different devices.
     """
     var da = a.device()
     var db = b.device()
@@ -142,66 +168,133 @@ struct UOp(Equatable, ImplicitlyCopyable):
     """The node's index in the graph."""
 
     def __init__(out self, *, id: Int):
-        """Takes a new reference to node `id`."""
+        """Takes a new reference to a node.
+
+        Args:
+            id: The id of the node, which must be alive.
+        """
         self.id = id
         graph()[].nodes[id].rc += 1
 
     def __init__(out self, *, copy: Self):
+        """Takes another reference to the node `copy` refers to.
+
+        Args:
+            copy: The handle to copy.
+        """
         self.id = copy.id
         graph()[].nodes[copy.id].rc += 1
 
     def __deinit__(deinit self):
+        """Drops the reference. The last one frees the node."""
         graph()[].decref(self.id)
 
     def __eq__(self, other: Self) -> Bool:
-        """Whether both refer to the same node."""
+        """Tells whether both refer to the same node.
+
+        Args:
+            other: The handle to compare with.
+
+        Returns:
+            True for the same node. Nodes of equal value may be different:
+            nothing is computed.
+        """
         return self.id == other.id
 
     def __ne__(self, other: Self) -> Bool:
+        """Tells whether the two refer to different nodes.
+
+        Args:
+            other: The handle to compare with.
+
+        Returns:
+            The opposite of `self == other`.
+        """
         return self.id != other.id
 
     # ---- accessors
 
     def op(self) -> Int:
-        """The node's operation code."""
+        """Returns the node's operation code.
+
+        Returns:
+            An `OP_*` code. It changes to `OP_BUFFER` when the node is
+            realized.
+        """
         return graph()[].nodes[self.id].op
 
     def dtype(self) -> DT:
-        """The element type."""
+        """Returns the element type.
+
+        Returns:
+            The type of the elements the node computes or holds.
+        """
         return graph()[].nodes[self.id].dtype
 
     def device(self) -> Device:
-        """Where the array is."""
+        """Returns where the array is.
+
+        Returns:
+            The device, or `ANY` if it depends on constants alone.
+        """
         return graph()[].nodes[self.id].device
 
     def shape(self) -> List[Int]:
-        """A copy of the shape."""
+        """Returns the shape.
+
+        Returns:
+            A copy, which stays valid when nodes are added.
+        """
         return graph()[].nodes[self.id].shape.copy()
 
     def ndim(self) -> Int:
-        """The number of dimensions."""
+        """Returns the number of dimensions.
+
+        Returns:
+            The length of the shape: 0 for a scalar.
+        """
         return len(graph()[].nodes[self.id].shape)
 
     def size(self) -> Int:
-        """The number of elements."""
+        """Returns the number of elements.
+
+        Returns:
+            The product of the shape: 1 for a scalar.
+        """
         return prod(graph()[].nodes[self.id].shape)
 
     def arg(self) -> List[Int]:
-        """A copy of the node's argument."""
+        """Returns the node's argument.
+
+        Returns:
+            A copy of its integers. The `OP_*` constants say what they mean.
+        """
         return graph()[].nodes[self.id].arg.copy()
 
     def src(self, i: Int) -> UOp:
-        """Input `i` (0, 1, or 2) of the node."""
+        """Returns an input of the node.
+
+        Args:
+            i: Which input: 0, 1, or 2. The node must have it.
+
+        Returns:
+            A new handle to the input.
+        """
         var g = graph()
-        if i == 0:
-            return UOp(id=g[].nodes[self.id].s0)
-        if i == 1:
-            return UOp(id=g[].nodes[self.id].s1)
-        return UOp(id=g[].nodes[self.id].s2)
+        match i:
+            case 0:
+                return UOp(id=g[].nodes[self.id].s0)
+            case 1:
+                return UOp(id=g[].nodes[self.id].s1)
+            case _:
+                return UOp(id=g[].nodes[self.id].s2)
 
     def is_realized(self) -> Bool:
-        """Whether the node is a buffer, or movement operations over one:
-        its elements exist in memory."""
+        """Tells whether the node's elements exist in memory.
+
+        Returns:
+            True for a buffer, or movement operations over one.
+        """
         var g = graph()
         var n = self.id
         while is_movement(g[].nodes[n].op):
@@ -209,8 +302,12 @@ struct UOp(Equatable, ImplicitlyCopyable):
         return g[].nodes[n].op == OP_BUFFER
 
     def const_value(self) -> Optional[Float64]:
-        """The value, if every element is the same constant: a `CONST`
-        under movement operations other than padding."""
+        """Returns the value, if every element is the same constant.
+
+        Returns:
+            The value of a `CONST` under movement operations other than
+            padding, or `None` for any other node.
+        """
         var g = graph()
         var n = self.id
         while True:
@@ -267,7 +364,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
     def const(
         dt: DT, v: Float64, shape: List[Int], device: Device = Device.ANY
     ) -> UOp:
-        """An array of `shape` whose elements all equal `v`.
+        """Creates an array of `shape` whose elements all equal `v`.
 
         Args:
             dt: The element type.
@@ -292,12 +389,19 @@ struct UOp(Equatable, ImplicitlyCopyable):
         return UOp._make1(OP_EXPAND, dt, shape.copy(), shape.copy(), r)
 
     def const_like(self, v: Float64) -> UOp:
-        """A constant with this node's shape, element type, and device."""
+        """Creates a constant with this node's shape, element type, and device.
+
+        Args:
+            v: The value, converted to the element type.
+
+        Returns:
+            An array whose elements all equal `v`.
+        """
         return UOp.const(self.dtype(), v, self.shape(), self.device())
 
     @staticmethod
     def new_buffer(dt: DT, shape: List[Int]) -> UOp:
-        """A realized array of uninitialized memory.
+        """Creates a realized array of uninitialized memory on the CPU.
 
         Args:
             dt: The element type.
@@ -313,15 +417,34 @@ struct UOp(Equatable, ImplicitlyCopyable):
 
     @staticmethod
     def on_buffer(buffer: Int, dt: DT, shape: List[Int]) -> UOp:
-        """A `BUFFER` node for the existing buffer `buffer`, sharing its
-        memory."""
+        """Creates a `BUFFER` node that shares the memory of a buffer.
+
+        Args:
+            buffer: The buffer's id.
+            dt: The element type to read it as.
+            shape: The shape. The buffer must be large enough for it.
+
+        Returns:
+            The node, which keeps the buffer alive.
+        """
         graph()[].buffers[buffer].rc += 1
         return UOp._make0(OP_BUFFER, dt, shape.copy(), [buffer])
 
     # ---- movement
 
     def reshape(self, new_shape: List[Int]) raises -> UOp:
-        """Reinterprets the elements, in row-major order, as `new_shape`."""
+        """Reinterprets the elements, in row-major order, as `new_shape`.
+
+        Args:
+            new_shape: The shape of the result.
+
+        Returns:
+            The reshaped array. Reshapes in a row become one.
+
+        Raises:
+            Error: If `new_shape` has a negative dimension or another number of
+                elements.
+        """
         var g = graph()
         if g[].nodes[self.id].shape == new_shape:
             return self
@@ -332,9 +455,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
             raise Error(
                 t"cannot reshape {self.shape()} to {new_shape}: sizes differ"
             )
-        var c = self.const_value()
-        if c:
-            return UOp.const(self.dtype(), c.value(), new_shape, self.device())
+        if case .some(v) = self.const_value():
+            return UOp.const(self.dtype(), v, new_shape, self.device())
         var base = self
         if g[].nodes[self.id].op == OP_RESHAPE:
             base = self.src(0)
@@ -345,7 +467,17 @@ struct UOp(Equatable, ImplicitlyCopyable):
         )
 
     def permute(self, axes: List[Int]) raises -> UOp:
-        """Reorders dimensions: dimension `i` of the result is `axes[i]`."""
+        """Reorders dimensions: dimension `i` of the result is `axes[i]`.
+
+        Args:
+            axes: Every dimension of this array, once each.
+
+        Returns:
+            The permuted array.
+
+        Raises:
+            Error: If `axes` is not a permutation of the dimensions.
+        """
         var n = self.ndim()
         if len(axes) != n:
             raise Error(t"permute {axes} of a {n}-dimensional array")
@@ -363,13 +495,24 @@ struct UOp(Equatable, ImplicitlyCopyable):
         var shape = List[Int](capacity=n)
         for a in axes:
             shape.append(graph()[].nodes[self.id].shape[a])
-        var c = self.const_value()
-        if c:
-            return UOp.const(self.dtype(), c.value(), shape, self.device())
+        if case .some(v) = self.const_value():
+            return UOp.const(self.dtype(), v, shape, self.device())
         return UOp._make1(OP_PERMUTE, self.dtype(), shape^, axes.copy(), self)
 
     def expand(self, new_shape: List[Int]) raises -> UOp:
-        """Broadcasts size-1 dimensions to the sizes in `new_shape`."""
+        """Broadcasts size-1 dimensions to the sizes in `new_shape`.
+
+        Args:
+            new_shape: The shape of the result, with as many dimensions as
+                this array.
+
+        Returns:
+            The expanded array.
+
+        Raises:
+            Error: If the number of dimensions differs, or a size does for a
+                dimension that is not of size 1.
+        """
         var g = graph()
         if g[].nodes[self.id].shape == new_shape:
             return self
@@ -380,15 +523,25 @@ struct UOp(Equatable, ImplicitlyCopyable):
             var s = g[].nodes[self.id].shape[d]
             if s != new_shape[d] and s != 1:
                 raise Error(t"cannot expand {self.shape()} to {new_shape}")
-        var c = self.const_value()
-        if c:
-            return UOp.const(self.dtype(), c.value(), new_shape, self.device())
+        if case .some(v) = self.const_value():
+            return UOp.const(self.dtype(), v, new_shape, self.device())
         return UOp._make1(
             OP_EXPAND, self.dtype(), new_shape.copy(), new_shape.copy(), self
         )
 
     def broadcast_to(self, shape: List[Int]) raises -> UOp:
-        """Broadcasts to `shape`, adding leading dimensions as needed."""
+        """Broadcasts to `shape`, adding leading dimensions as needed.
+
+        Args:
+            shape: The shape of the result.
+
+        Returns:
+            The broadcast array.
+
+        Raises:
+            Error: If `shape` has fewer dimensions than this array, or, aligned
+                at the last dimension, a size differs from one that is not 1.
+        """
         var g = graph()
         if g[].nodes[self.id].shape == shape:
             return self
@@ -402,7 +555,18 @@ struct UOp(Equatable, ImplicitlyCopyable):
 
     def pad(self, arg: List[Int]) raises -> UOp:
         """Pads with zeros: `arg[2d]` before and `arg[2d+1]` after
-        dimension `d`."""
+        dimension `d`.
+
+        Args:
+            arg: The padding, two entries for each dimension.
+
+        Returns:
+            The padded array.
+
+        Raises:
+            Error: If `arg` does not have two entries for each dimension, or one
+                is negative.
+        """
         var n = self.ndim()
         if len(arg) != 2 * n:
             raise Error(t"pad {arg} of a {n}-dimensional array")
@@ -421,7 +585,18 @@ struct UOp(Equatable, ImplicitlyCopyable):
         return UOp._make1(OP_PAD, self.dtype(), shape^, arg.copy(), self)
 
     def shrink(self, arg: List[Int]) raises -> UOp:
-        """Keeps indices `[arg[2d], arg[2d+1])` of each dimension `d`."""
+        """Keeps indices `[arg[2d], arg[2d+1])` of each dimension `d`.
+
+        Args:
+            arg: The ranges, two entries for each dimension.
+
+        Returns:
+            The part of the array inside the ranges.
+
+        Raises:
+            Error: If `arg` does not have two entries for each dimension, or a
+                range ends before it starts or leaves its dimension.
+        """
         var n = self.ndim()
         if len(arg) != 2 * n:
             raise Error(t"shrink {arg} of a {n}-dimensional array")
@@ -438,13 +613,22 @@ struct UOp(Equatable, ImplicitlyCopyable):
             shape.append(hi - lo)
         if full:
             return self
-        var c = self.const_value()
-        if c:
-            return UOp.const(self.dtype(), c.value(), shape, self.device())
+        if case .some(v) = self.const_value():
+            return UOp.const(self.dtype(), v, shape, self.device())
         return UOp._make1(OP_SHRINK, self.dtype(), shape^, arg.copy(), self)
 
     def flip(self, axes: List[Int]) raises -> UOp:
-        """Reverses each dimension `d` with `axes[d] != 0`."""
+        """Reverses each dimension `d` with `axes[d] != 0`.
+
+        Args:
+            axes: One flag for each dimension, not a list of dimensions.
+
+        Returns:
+            The reversed array.
+
+        Raises:
+            Error: If `axes` does not have one entry for each dimension.
+        """
         var n = self.ndim()
         if len(axes) != n:
             raise Error(t"flip {axes} of a {n}-dimensional array")
@@ -461,9 +645,24 @@ struct UOp(Equatable, ImplicitlyCopyable):
     def window(
         self, kernel: List[Int], stride: List[Int], dilation: List[Int]
     ) raises -> UOp:
-        """Sliding windows over the last `len(kernel)` dimensions; see
-        `View.window`. The result has the leading dimensions, then the
-        window positions, then the offsets within a window."""
+        """Slides windows over the last `len(kernel)` dimensions.
+
+        See `View.window()` for the formulas.
+
+        Args:
+            kernel: The window size for each of these dimensions.
+            stride: The step between windows for each of them.
+            dilation: The step between window elements for each of them.
+
+        Returns:
+            An array of the leading dimensions, then the window positions,
+            then the offsets within a window.
+
+        Raises:
+            Error: If the three lists differ in length or are longer than the
+                shape, an entry is less than 1, or a window is larger than its
+                dimension.
+        """
         var nk = len(kernel)
         var n = self.ndim()
         if nk > n or len(stride) != nk or len(dilation) != nk:
@@ -492,20 +691,25 @@ struct UOp(Equatable, ImplicitlyCopyable):
             arg.append(stride[j])
         for j in range(nk):
             arg.append(dilation[j])
-        var c = self.const_value()
-        if c:
-            return UOp.const(self.dtype(), c.value(), shape, self.device())
+        if case .some(v) = self.const_value():
+            return UOp.const(self.dtype(), v, shape, self.device())
         return UOp._make1(OP_WINDOW, self.dtype(), shape^, arg^, self)
 
     # ---- elementwise
 
     def cast(self, dt: DT) -> UOp:
-        """Converts the elements to `dt`."""
+        """Converts the elements to `dt`.
+
+        Args:
+            dt: The element type of the result. Floats become integers by
+                dropping the fraction.
+
+        Returns:
+            The converted array: this one if it has that type already.
+        """
         if self.dtype() == dt:
             return self
-        var c = self.const_value()
-        if c:
-            var v = c.value()
+        if case .some(var v) = self.const_value():
             if not dt.is_float() and self.dtype().is_float():
                 v = trunc(v)
             return UOp.const(dt, v, self.shape(), self.device())
@@ -535,30 +739,42 @@ struct UOp(Equatable, ImplicitlyCopyable):
         return UOp._make1(OP_CAST, dt, self.shape(), List[Int](), self)
 
     def alu1(self, op: Int) raises -> UOp:
-        """Applies the unary operation `op` to every element."""
+        """Applies the unary operation `op` to every element.
+
+        Args:
+            op: An `OP_NEG` ... `OP_TRUNC` code. For `OP_CAST` see `cast()`.
+
+        Returns:
+            The result, of the same shape and element type.
+
+        Raises:
+            Error: If the elements are not floats. `OP_NEG` takes integers too,
+                but not `bool`s.
+        """
         var dt = self.dtype()
         if op != OP_NEG and not dt.is_float():
             raise Error(t"unary op {op} needs a float input, got {dt}")
         if op == OP_NEG and dt.is_bool():
             raise Error("cannot negate a bool array")
-        var c = self.const_value()
-        if c:
-            var v = c.value()
+        if case .some(v) = self.const_value():
             var r = v
-            if op == OP_NEG:
-                r = -v
-            elif op == OP_EXP:
-                r = exp(v)
-            elif op == OP_LOG:
-                r = log(v)
-            elif op == OP_SIN:
-                r = sin(v)
-            elif op == OP_SQRT:
-                r = sqrt(v)
-            elif op == OP_RECIP:
-                r = 1.0 / v
-            elif op == OP_TRUNC:
-                r = trunc(v)
+            match op:
+                case == OP_NEG:
+                    r = -v
+                case == OP_EXP:
+                    r = exp(v)
+                case == OP_LOG:
+                    r = log(v)
+                case == OP_SIN:
+                    r = sin(v)
+                case == OP_SQRT:
+                    r = sqrt(v)
+                case == OP_RECIP:
+                    r = 1.0 / v
+                case == OP_TRUNC:
+                    r = trunc(v)
+                case _:
+                    pass
             return self.const_like(r)
         var g = graph()
         if op == OP_NEG and g[].nodes[self.id].op == OP_NEG:
@@ -576,8 +792,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The result; of type `bool` for comparisons.
 
         Raises:
-            If the shapes or element types differ, or the operation is
-            not defined for the element type.
+            Error: If the shapes, element types, or devices differ, or the
+                operation is not defined for the element type.
         """
         var g = graph()
         var dt = self.dtype()
@@ -604,43 +820,41 @@ struct UOp(Equatable, ImplicitlyCopyable):
 
         var cx = self.const_value()
         var cy = other.const_value()
-        if cx and cy and (dt.is_float() or dt.is_int()):
-            var a = cx.value()
-            var b = cy.value()
-            var folded = True
-            var r = 0.0
-            if op == OP_ADD:
-                r = a + b
-            elif op == OP_SUB:
-                r = a - b
-            elif op == OP_MUL:
-                r = a * b
-            elif op == OP_DIV and dt.is_float():
-                r = a / b
-            elif op == OP_MAX:
-                r = max(a, b)
-            elif op == OP_CMPLT:
-                r = 1.0 if a < b else 0.0
-            elif op == OP_CMPNE:
-                r = 1.0 if a != b else 0.0
-            elif op == OP_CMPEQ:
-                r = 1.0 if a == b else 0.0
-            else:
-                folded = False
-            if folded:
-                return UOp.const(
-                    out_dt, r, self.shape(), _common_device(self, other)
-                )
-        if cy:
-            var b = cy.value()
+        if dt.is_float() or dt.is_int():
+            if case (.some(a), .some(b)) = (cx, cy):
+                var folded = True
+                var r = 0.0
+                match op:
+                    case == OP_ADD:
+                        r = a + b
+                    case == OP_SUB:
+                        r = a - b
+                    case == OP_MUL:
+                        r = a * b
+                    case == OP_DIV if dt.is_float():
+                        r = a / b
+                    case == OP_MAX:
+                        r = max(a, b)
+                    case == OP_CMPLT:
+                        r = 1.0 if a < b else 0.0
+                    case == OP_CMPNE:
+                        r = 1.0 if a != b else 0.0
+                    case == OP_CMPEQ:
+                        r = 1.0 if a == b else 0.0
+                    case _:
+                        folded = False
+                if folded:
+                    return UOp.const(
+                        out_dt, r, self.shape(), _common_device(self, other)
+                    )
+        if case .some(b) = cy:
             if b == 0 and (op == OP_ADD or op == OP_SUB):
                 return self
             if b == 1 and (op == OP_MUL or op == OP_DIV):
                 return self
             if b == 0 and op == OP_MUL:
                 return other
-        if cx:
-            var a = cx.value()
+        if case .some(a) = cx:
             if a == 0 and op == OP_ADD:
                 return other
             if a == 1 and op == OP_MUL:
@@ -650,7 +864,19 @@ struct UOp(Equatable, ImplicitlyCopyable):
         return UOp._make2(op, out_dt, self.shape(), List[Int](), self, other)
 
     def where(self, a: UOp, b: UOp) raises -> UOp:
-        """Selects `a` where this (boolean) array is true, else `b`."""
+        """Selects `a` where this (boolean) array is true, else `b`.
+
+        Args:
+            a: The values to take where it is true, of this array's shape.
+            b: The values to take elsewhere, of the shape and type of `a`.
+
+        Returns:
+            The selected values, of the element type of `a`.
+
+        Raises:
+            Error: If this array is not `bool`, `a` and `b` differ in element
+                type, or any two of the three differ in shape or device.
+        """
         var g = graph()
         if not self.dtype().is_bool():
             raise Error("where condition must be bool")
@@ -668,9 +894,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
         _ = _common_device(self, a)
         _ = _common_device(self, b)
         _ = _common_device(a, b)
-        var c = self.const_value()
-        if c:
-            return a if c.value() != 0 else b
+        if case .some(c) = self.const_value():
+            return a if c != 0 else b
         if a == b:
             return a
         return UOp._make3(
@@ -706,8 +931,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
             error if an index is out of range.
 
         Raises:
-            If the shapes do not fit, the indices are not integers, or
-            the arrays are on different devices.
+            Error: If the shapes do not fit, the indices are not integers, or
+                the arrays are on different devices.
         """
         var shape = self.shape()
         var index_shape = index.shape()
@@ -763,8 +988,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
             an error if an index is out of range.
 
         Raises:
-            If the shapes differ, the indices are not integers, this array
-            is boolean, or the two are on different devices.
+            Error: If the shapes differ, the indices are not integers, this
+                array is boolean, or the two are on different devices.
         """
         var shape = self.shape()
         if shape != index.shape() or dim >= len(shape):
@@ -800,6 +1025,10 @@ struct UOp(Equatable, ImplicitlyCopyable):
         Returns:
             The reduced array, of the same element type. 16-bit floats are
             added up in `float32`.
+
+        Raises:
+            Error: If an axis is out of range, or a dimension to reduce is
+                empty.
         """
         if rop == REDUCE_SUM and self.dtype().is_half():
             return self.cast(DT.float32).reduce(rop, axes).cast(self.dtype())
@@ -818,9 +1047,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return self
         if count == 0:
             raise Error("reduce over an empty dimension")
-        var c = self.const_value()
-        if c:
-            var v = c.value()
+        if case .some(var v) = self.const_value():
             if rop == REDUCE_SUM:
                 v *= Float64(count)
             return UOp.const(self.dtype(), v, shape, self.device())
@@ -833,33 +1060,46 @@ struct UOp(Equatable, ImplicitlyCopyable):
     # ---- other
 
     def contiguous(self) -> UOp:
-        """Marks the array to be materialized in its own memory. The
-        result is a new node every time, unless this already is a
-        buffer or the result of `contiguous`."""
+        """Marks the array to be materialized in its own memory.
+
+        Returns:
+            A new node every time, unless this already is a buffer or the
+            result of `contiguous()`: then it is this node.
+        """
         var op = self.op()
         if op == OP_BUFFER or op == OP_CONTIGUOUS:
             return self
         return self.fresh()
 
     def fresh(self) -> UOp:
-        """A node with this node's value that no other handle refers to:
-        a copy, when realized."""
+        """Creates a node with this node's value and memory of its own.
+
+        Returns:
+            A node that no other handle refers to: a copy, when realized.
+        """
         return UOp._make1(
             OP_CONTIGUOUS, self.dtype(), self.shape(), List[Int](), self
         )
 
     def to(self, device: Device) -> UOp:
-        """This array on `device`: itself if it is there or can be
-        anywhere, else a copy, made when realized."""
+        """Returns this array on `device`.
+
+        Args:
+            device: Where the result is to be.
+
+        Returns:
+            This array if it is there, or constants made there, or a copy,
+            which is made when realized. Anything is on `ANY` already, and
+            what is on `ANY` is on the CPU too.
+        """
         var here = self.device()
         if here == device or device == Device.ANY:
             return self
         if here == Device.ANY:
             if device == Device.CPU:
                 return self
-            var c = self.const_value()
-            if c:
-                return UOp.const(self.dtype(), c.value(), self.shape(), device)
+            if case .some(v) = self.const_value():
+                return UOp.const(self.dtype(), v, self.shape(), device)
         # The source is computed where it is, in order, and only then
         # copied: no kernel then reads one device and writes another.
         return UOp._make1(
@@ -934,7 +1174,12 @@ struct UOp(Equatable, ImplicitlyCopyable):
         )
 
     def detach(self) -> UOp:
-        """The same values, treated as a constant by `gradient`."""
+        """Stops `gradient` at this node.
+
+        Returns:
+            A node with the same values, which `gradient` treats as a
+            constant.
+        """
         var op = self.op()
         if op == OP_BUFFER or op == OP_DETACH or op == OP_CONST:
             return self

@@ -37,11 +37,6 @@ from minigrad.dtype import DT
 from minigrad.graph import (
     BytePtr,
     NodeKey,
-    graph,
-    is_binary,
-    is_elementwise,
-    is_marker,
-    is_movement,
     OP_BUFFER,
     OP_CAST,
     OP_CMPEQ,
@@ -68,26 +63,28 @@ from minigrad.graph import (
     OP_SHRINK,
     OP_SIN,
     OP_SQRT,
-    OP_WHERE,
     OP_WINDOW,
     REDUCE_SUM,
+    graph,
+    is_elementwise,
+    is_marker,
+    is_movement,
 )
 from minigrad.runtime.blockops import fill_block
 from minigrad.runtime.cuda import cuda
 from minigrad.runtime.gpu import can_run, run_on_gpu
 from minigrad.runtime.kernel import (
+    CachedKernel,
     Instr,
+    JitStep,
     K_CONST,
     K_GATHER,
     K_LOAD,
     K_SCATTER,
     Kernel,
-    CachedKernel,
-    JitStep,
     Load,
-    STEP_KERNEL,
-    Plan,
     SCHEDULE_CACHE_LIMIT,
+    STEP_KERNEL,
     make_plan,
     run_plan,
     runtime,
@@ -477,9 +474,8 @@ struct _Scheduler(Movable):
     def _chain(mut self, parent: Int, node: Int) -> Int:
         """The chain that applies movement `node`, then chain `parent`."""
         var key = (parent << 32) | node
-        var found = self.chain_index.get(key)
-        if found:
-            return found.value()
+        if case .some(found) = self.chain_index.get(key):
+            return found
         self.chain_parent.append(parent)
         self.chain_node.append(node)
         self.chain_padded.append(
@@ -502,37 +498,41 @@ struct _Scheduler(Movable):
         var c = chain
         while c != 0:
             var m = self.chain_node[c]
-            var op = g[].nodes[m].op
-            if op == OP_RESHAPE:
-                var r = v.reshape(g[].nodes[m].shape)
-                if not r:
-                    self.fail_node = g[].nodes[m].s0
-                    return None
-                v = r.value().copy()
-            elif op == OP_PERMUTE:
-                v = v.permute(g[].nodes[m].arg)
-            elif op == OP_EXPAND:
-                v = v.expand(g[].nodes[m].shape)
-            elif op == OP_PAD:
-                v = v.pad(g[].nodes[m].arg)
-            elif op == OP_SHRINK:
-                v = v.shrink(g[].nodes[m].arg)
-            elif op == OP_FLIP:
-                v = v.flip(g[].nodes[m].arg)
-            elif op == OP_WINDOW:
-                var nk = g[].nodes[m].arg[0]
-                var kernel = List[Int]()
-                var stride = List[Int]()
-                var dilation = List[Int]()
-                for j in range(nk):
-                    kernel.append(g[].nodes[m].arg[1 + j])
-                    stride.append(g[].nodes[m].arg[1 + nk + j])
-                    dilation.append(g[].nodes[m].arg[1 + 2 * nk + j])
-                var r = v.window(kernel, stride, dilation)
-                if not r:
-                    self.fail_node = g[].nodes[m].s0
-                    return None
-                v = r.value().copy()
+            match g[].nodes[m].op:
+                case == OP_RESHAPE:
+                    guard case .some(var r) = v.reshape(
+                        g[].nodes[m].shape
+                    ) else:
+                        self.fail_node = g[].nodes[m].s0
+                        return None
+                    v = r^
+                case == OP_PERMUTE:
+                    v = v.permute(g[].nodes[m].arg)
+                case == OP_EXPAND:
+                    v = v.expand(g[].nodes[m].shape)
+                case == OP_PAD:
+                    v = v.pad(g[].nodes[m].arg)
+                case == OP_SHRINK:
+                    v = v.shrink(g[].nodes[m].arg)
+                case == OP_FLIP:
+                    v = v.flip(g[].nodes[m].arg)
+                case == OP_WINDOW:
+                    var nk = g[].nodes[m].arg[0]
+                    var kernel = List[Int]()
+                    var stride = List[Int]()
+                    var dilation = List[Int]()
+                    for j in range(nk):
+                        kernel.append(g[].nodes[m].arg[1 + j])
+                        stride.append(g[].nodes[m].arg[1 + nk + j])
+                        dilation.append(g[].nodes[m].arg[1 + 2 * nk + j])
+                    guard case .some(var r) = v.window(
+                        kernel, stride, dilation
+                    ) else:
+                        self.fail_node = g[].nodes[m].s0
+                        return None
+                    v = r^
+                case _:
+                    pass
             c = self.chain_parent[c]
         return v^
 
@@ -570,10 +570,9 @@ struct _Scheduler(Movable):
             if is_movement(g[].nodes[leaf].op):
                 below = self._chain(below, leaf)
             leaf = g[].nodes[leaf].s0
-        var source = self._leaf_view(leaf, below)
-        if not source:
+        guard case .some(source) = self._leaf_view(leaf, below) else:
             return -1
-        if source.value().has_mask():
+        if source.has_mask():
             # A load has one mask, and this one's belongs to the pads in
             # `chain`, where the index means nothing. Pad a buffer.
             self.fail_node = x
@@ -582,11 +581,10 @@ struct _Scheduler(Movable):
         for i in range(len(g[].nodes[x].shape)):
             first.append(0)
             first.append(1 if i == d else g[].nodes[x].shape[i])
-        var scale = source.value().strides[d]
-        var view = self._through(
-            source.value().shrink(first).expand(g[].nodes[index].shape), chain
-        )
-        if not view:
+        var scale = source.strides[d]
+        guard case .some(var view) = self._through(
+            source.shrink(first).expand(g[].nodes[index].shape), chain
+        ) else:
             return -1
         var limit = g[].nodes[x].shape[d]
         var dt = g[].nodes[node].dtype
@@ -594,7 +592,7 @@ struct _Scheduler(Movable):
         var at = self._emit(k, index, chain, False)
         if at < 0:
             return -1
-        k.loads.append(Load(leaf, view.value().copy(), dt, scale, limit))
+        k.loads.append(Load(leaf, view^, dt, scale, limit))
         k.instrs.append(Instr(K_GATHER, dt, index_dt, at, len(k.loads) - 1, -1))
         return len(k.instrs) - 1
 
@@ -605,28 +603,25 @@ struct _Scheduler(Movable):
         var g = graph()
         var key = (node << 24) | chain
         if not top:
-            var found = self.memo.get(key)
-            if found:
-                return found.value()
+            if case .some(found) = self.memo.get(key):
+                return found
         var op = g[].nodes[node].op
         var dt = g[].nodes[node].dtype
         var idx = -1
         if op == OP_BUFFER or (not top and self.is_root[g[].pos[node]]):
-            var v = self._leaf_view(node, chain)
-            if not v:
+            guard case .some(var v) = self._leaf_view(node, chain) else:
                 return -1
-            idx = self._load(k, node, v.value().copy(), dt)
+            idx = self._load(k, node, v^, dt)
         elif op == OP_CONST:
-            var v = self._leaf_view(node, chain)
-            if not v:
+            guard case .some(var v) = self._leaf_view(node, chain) else:
                 return -1
             var bits = g[].nodes[node].arg[0]
-            if v.value().has_mask():
+            if v.has_mask():
                 # A padded constant: read it from a one-element buffer
                 # through the masked view.
                 var buf = UOp.new_buffer(dt, List[Int]())
                 fill_block(dt, graph()[].buffer_ptr(buf.id), bits, 1)
-                idx = self._load(k, buf.id, v.value().copy(), dt)
+                idx = self._load(k, buf.id, v^, dt)
                 self.keep.append(buf)
             else:
                 for i in range(len(k.instrs)):
@@ -1107,6 +1102,12 @@ def run_kernel(
         out_buf: The buffer to fill.
         in_bufs: The buffer each of the plan's loads reads.
         instrs: The kernel's program, for the values of its constants.
+
+    Raises:
+        Error: If the kernel gathers or scatters by an index that is out of
+            range, or the GPU runs out of memory or its driver refuses. For a
+            kernel run by the GPU, a bad index is raised by the next copy from
+            the GPU.
     """
     var g = graph()
     ref plan = runtime()[].plans[plan_id]
@@ -1366,6 +1367,10 @@ def realize(roots: List[UOp]) raises:
     Args:
         roots: The nodes to realize.
 
+    Raises:
+        Error: If a kernel fails (see `run_kernel()`) or there is no memory for
+            its output, or if a value `roots` depend on was lost when that
+            happened before.
     """
     var g = graph()
     var ids = List[Int]()
@@ -1419,7 +1424,7 @@ def realize(roots: List[UOp]) raises:
             _drop_marks(s.order, s.is_root)
             _execute(s.order, cached)
             g[].stats.ns_execute += Int(perf_counter_ns() - t3)
-            if key:
+            if case .some(k) = key:
                 if len(rt[].schedules) >= SCHEDULE_CACHE_LIMIT:
                     for buf in rt[].schedule_constants:
                         g[].unhold(buf)
@@ -1431,9 +1436,7 @@ def realize(roots: List[UOp]) raises:
                     g[].hold(buf)
                     rt[].schedule_constants.append(buf)
                 rt[].schedules.append(cached^)
-                rt[].schedule_index[key.value().copy()] = (
-                    len(rt[].schedules) - 1
-                )
+                rt[].schedule_index[k.copy()] = len(rt[].schedules) - 1
             return
         forced.append(s.fail_node)
         t0 = t1

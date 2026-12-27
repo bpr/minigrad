@@ -44,10 +44,16 @@ struct SGD(Movable):
     decay."""
 
     var params: List[Tensor]
+    """The tensors to train: those not marked `requires_grad_(False)`."""
     var lr: Float64
+    """The learning rate. It can be changed between steps."""
     var momentum: Float64
+    """The momentum coefficient; 0 for none. The buffers exist only if it was
+    nonzero at the start."""
     var weight_decay: Float64
+    """The L2 penalty coefficient."""
     var nesterov: Bool
+    """Whether momentum is Nesterov's."""
     var b: List[Tensor]
     """The momentum buffer of each parameter (empty without momentum)."""
     var buffers: List[Tensor]
@@ -61,15 +67,17 @@ struct SGD(Movable):
         weight_decay: Float64 = 0.0,
         nesterov: Bool = False,
     ) raises:
-        """Turns on gradients for `params` and allocates momentum
-        buffers.
+        """Turns on gradients for `params` and allocates momentum buffers.
 
         Args:
             params: The tensors to train.
-            lr: The learning rate.
-            momentum: The momentum coefficient; 0 disables it.
-            weight_decay: The L2 penalty coefficient.
-            nesterov: Whether to use Nesterov momentum.
+            lr: The learning rate (defaults to 0.001).
+            momentum: The momentum coefficient; 0 (the default) disables it.
+            weight_decay: The L2 penalty coefficient (defaults to 0).
+            nesterov: Whether to use Nesterov momentum (defaults to false).
+
+        Raises:
+            Error: If the GPU has no memory for the momentum buffers.
         """
         self.params = _trainable(params)
         self.buffers = _buffers(params)
@@ -88,13 +96,31 @@ struct SGD(Movable):
             p.zero_grad()
 
     def step(self) raises:
-        """Updates the parameters from their gradients and realizes
-        them."""
+        """Updates the parameters from their gradients and realizes them.
+
+        Parameters without a gradient stay as they are.
+
+        Raises:
+            Error: If a value cannot be computed (see `Tensor.realize()`), or a
+                parameter is on another device than the optimizer's state for
+                it.
+        """
         self.step(List[Tensor]())
 
     def step(self, also: List[Tensor]) raises:
-        """Updates the parameters and realizes them together with the
-        tensors in `also` (the loss, typically)."""
+        """Updates the parameters from their gradients and realizes them, with
+        other tensors.
+
+        Parameters without a gradient stay as they are.
+
+        Args:
+            also: Tensors to compute in the same schedule (the loss, typically).
+
+        Raises:
+            Error: If a value cannot be computed (see `Tensor.realize()`), or a
+                parameter is on another device than the optimizer's state for
+                it.
+        """
         var out = also.copy()
         for b in self.buffers:
             out.append(b)
@@ -121,16 +147,23 @@ struct Adam(Movable):
     decoupled from the gradient)."""
 
     var params: List[Tensor]
+    """The tensors to train: those not marked `requires_grad_(False)`."""
     var lr: Float64
+    """The learning rate. It can be changed between steps."""
     var b1: Float64
+    """The decay of the gradient mean."""
     var b2: Float64
+    """The decay of the squared-gradient mean."""
     var eps: Float64
+    """What is added to the denominator for stability."""
     var weight_decay: Float64
+    """The decoupled weight decay coefficient."""
     var b1_t: Tensor
     """`b1` to the power of the number of steps taken. A tensor, not a
     number, as in tinygrad: every step then builds a graph of the same
     structure, which the schedule cache recognizes."""
     var b2_t: Tensor
+    """`b2` to the power of the number of steps taken, a tensor as `b1_t` is."""
     var m: List[Tensor]
     """The running mean of each parameter's gradient."""
     var v: List[Tensor]
@@ -151,11 +184,15 @@ struct Adam(Movable):
 
         Args:
             params: The tensors to train.
-            lr: The learning rate.
-            b1: The decay of the gradient mean.
-            b2: The decay of the squared-gradient mean.
-            eps: Added to the denominator for stability.
-            weight_decay: The decoupled weight decay coefficient.
+            lr: The learning rate (defaults to 0.001).
+            b1: The decay of the gradient mean (defaults to 0.9).
+            b2: The decay of the squared-gradient mean (defaults to 0.999).
+            eps: Added to the denominator for stability (defaults to 1e-8).
+            weight_decay: The decoupled weight decay coefficient (defaults to
+                0).
+
+        Raises:
+            Error: If the GPU has no memory for the moment buffers.
         """
         self.params = _trainable(params)
         self.buffers = _buffers(params)
@@ -182,13 +219,31 @@ struct Adam(Movable):
             p.zero_grad()
 
     def step(mut self) raises:
-        """Updates the parameters from their gradients and realizes
-        them."""
+        """Updates the parameters from their gradients and realizes them.
+
+        Parameters without a gradient stay as they are.
+
+        Raises:
+            Error: If a value cannot be computed (see `Tensor.realize()`), or a
+                parameter is on another device than the optimizer's state for
+                it.
+        """
         self.step(List[Tensor]())
 
     def step(mut self, also: List[Tensor]) raises:
-        """Updates the parameters and realizes them together with the
-        tensors in `also` (the loss, typically)."""
+        """Updates the parameters from their gradients and realizes them, with
+        other tensors.
+
+        Parameters without a gradient stay as they are.
+
+        Args:
+            also: Tensors to compute in the same schedule (the loss, typically).
+
+        Raises:
+            Error: If a value cannot be computed (see `Tensor.realize()`), or a
+                parameter is on another device than the optimizer's state for
+                it.
+        """
         _ = self.b1_t.assign(self.b1_t * self.b1)
         _ = self.b2_t.assign(self.b2_t * self.b2)
         var out = also.copy()
@@ -225,5 +280,20 @@ def AdamW(
     eps: Float64 = 1e-8,
     weight_decay: Float64 = 0.01,
 ) raises -> Adam:
-    """Adam with decoupled weight decay; see `Adam`."""
+    """Creates an `Adam` whose weight decay is on by default.
+
+    Args:
+        params: The tensors to train.
+        lr: The learning rate (defaults to 0.001).
+        b1: The decay of the gradient mean (defaults to 0.9).
+        b2: The decay of the squared-gradient mean (defaults to 0.999).
+        eps: Added to the denominator for stability (defaults to 1e-8).
+        weight_decay: The decoupled weight decay coefficient (defaults to 0.01).
+
+    Returns:
+        The optimizer.
+
+    Raises:
+        Error: If the GPU has no memory for the moment buffers.
+    """
     return Adam(params, lr, b1, b2, eps, weight_decay)

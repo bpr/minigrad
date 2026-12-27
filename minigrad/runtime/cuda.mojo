@@ -9,13 +9,14 @@ The driver ties its state to a thread: use it from the thread that called
 `cuda()` first, the one that builds the tensors.
 """
 
-from std.ffi import _Global, OwnedDLHandle
+from std.ffi import OwnedDLHandle, _Global
 from std.os import abort, getenv
 
 from minigrad.graph import BytePtr
 from minigrad.runtime.arena import Arena
 
 comptime MIB = 1 << 20
+"""The bytes in a mebibyte."""
 
 comptime CUDA_PAGE_BYTES = 2 * MIB
 """The memory requested from the driver at a time. It allows no less."""
@@ -35,6 +36,7 @@ struct Cuda(Movable):
     """The first GPU: its memory, and kernels compiled from PTX."""
 
     var lib: OwnedDLHandle
+    """`libcuda.so.1`, whose functions are the driver's interface."""
     var arena: Arena
     """Where each allocation is, counted from `base`."""
     var base: UInt64
@@ -67,7 +69,8 @@ struct Cuda(Movable):
         """Opens the driver and makes a context on the first GPU.
 
         Raises:
-            If there is no driver or no GPU.
+            Error: If there is no driver or no GPU, if the driver refuses, or if
+                `MINIGRAD_CUDA_MEMORY` is set and is not an integer.
         """
         try:
             self.lib = OwnedDLHandle("libcuda.so.1")
@@ -84,6 +87,8 @@ struct Cuda(Movable):
         self.bad_index = 0
         self.indexed = False
         self._check(self.lib.call["cuInit", Int32](UInt32(0)), "cuInit")
+        # SAFETY: `device` and `context` have the one element that each call
+        # writes, and are read after it.
         var device = List[Int32](length=1, fill=0)
         self._check(
             self.lib.call["cuDeviceGet", Int32](device.unsafe_ptr(), Int32(0)),
@@ -121,6 +126,8 @@ struct Cuda(Movable):
 
     def _attribute(self, which: Int32, device: Int32) raises -> Int:
         """A property of a device, by its number in `CUdevice_attribute`."""
+        # SAFETY: `value` has the one element that the call writes, and is
+        # read after it.
         var value = List[Int32](length=1, fill=0)
         self._check(
             self.lib.call["cuDeviceGetAttribute", Int32](
@@ -136,6 +143,8 @@ struct Cuda(Movable):
         """Reserves addresses for allocations: several times the memory
         there is, since free space between blocks takes addresses too."""
         var size = 4 * self._memory()[1] // CUDA_PAGE_BYTES * CUDA_PAGE_BYTES
+        # SAFETY: `base` has the one element that the call writes, and is read
+        # after it.
         var base = List[UInt64](length=1, fill=0)
         self._check(
             self.lib.call["cuMemAddressReserve", Int32](
@@ -152,6 +161,8 @@ struct Cuda(Movable):
 
     def _memory(self) raises -> List[Int]:
         """The bytes of GPU memory no program holds, and all there are."""
+        # SAFETY: the call writes two numbers of 8 bytes, the elements of
+        # `sizes`, which lives until it is returned.
         var sizes = List[Int](length=2, fill=0)
         var p = Int(sizes.unsafe_ptr())
         self._check(
@@ -160,7 +171,14 @@ struct Cuda(Movable):
         return sizes^
 
     def free_memory(self) raises -> Int:
-        """The bytes of GPU memory no program holds."""
+        """The bytes of GPU memory no program holds.
+
+        Returns:
+            The number the driver gives, for all programs together.
+
+        Raises:
+            Error: If the driver refuses.
+        """
         return self._memory()[0]
 
     def _room(self) raises -> Int:
@@ -183,7 +201,8 @@ struct Cuda(Movable):
             Its address, which only the GPU can read.
 
         Raises:
-            If there is not enough memory, counting what is held and idle.
+            Error: If there is not enough memory, counting what is held and
+                idle, or the driver refuses.
         """
         if self.base == 0:
             return self._alloc_apart(size)
@@ -207,7 +226,7 @@ struct Cuda(Movable):
             size: The size it was given.
 
         Raises:
-            If the driver refuses.
+            Error: If the driver refuses.
         """
         if self.base == 0:
             self._check(
@@ -218,7 +237,14 @@ struct Cuda(Movable):
         self.arena.give(Int(address - self.base), size)
 
     def empty_pool(mut self) raises:
-        """Gives the memory that no tensor uses back to the driver."""
+        """Gives the memory that no tensor uses back to the driver.
+
+        It waits for the kernels already started if there is any such memory.
+        For a driver that cannot move pages there never is.
+
+        Raises:
+            Error: If the driver refuses, or one of those kernels failed.
+        """
         var idle = self.arena.idle(len(self.arena.pages))
         if len(idle) == 0:
             return
@@ -235,6 +261,8 @@ struct Cuda(Movable):
         driver waits for the GPU when memory is freed."""
         if size > self._room():
             raise self._out_of_memory(size)
+        # SAFETY: `address` has the one element that the call writes, and is
+        # read after it.
         var address = List[UInt64](length=1, fill=0)
         var code = self.lib.call["cuMemAlloc_v2", Int32](
             address.unsafe_ptr(), UInt64(size)
@@ -270,7 +298,7 @@ struct Cuda(Movable):
             size: The size of the allocation they are for.
 
         Raises:
-            If there is not enough of both.
+            Error: If there is not enough of both.
         """
         var new = min(len(missing), self._room() // CUDA_PAGE_BYTES)
         if len(self.arena.idle(len(missing) - new)) < len(missing) - new:
@@ -301,6 +329,8 @@ struct Cuda(Movable):
         Returns:
             The driver's handle for it, or 0 if there is no memory left.
         """
+        # SAFETY: `handle` has the one element that the call writes, and
+        # `properties` the 32 bytes of the struct it reads.
         # `CUmemAllocationProp`: pinned memory, not shared, on device 0.
         var properties: List[Int32] = [1, 0, 1, 0, 0, 0, 0, 0]
         var handle = List[UInt64](length=1, fill=0)
@@ -353,6 +383,8 @@ struct Cuda(Movable):
     def _allow(self, pages: List[Int], count: Int) raises:
         """Lets kernels read and write the first `count` of `pages`, with
         one call for each run of consecutive ones."""
+        # SAFETY: `access` has the 12 bytes of the one struct that each call
+        # reads.
         # `CUmemAccessDesc`: device 0, to read and write.
         var access: List[Int32] = [1, 0, 3]
         var first = 0
@@ -373,7 +405,17 @@ struct Cuda(Movable):
     # ---- copies
 
     def upload(self, dst: UInt64, src: BytePtr, count: Int) raises:
-        """Copies `count` bytes from the CPU's memory to the GPU's."""
+        """Copies `count` bytes from the CPU's memory to the GPU's.
+
+        Args:
+            dst: The address to write to, on the GPU.
+            src: The memory to read, on the CPU. It may be changed or freed
+                as soon as this returns.
+            count: The number of bytes.
+
+        Raises:
+            Error: If the driver refuses.
+        """
         if count == 0:
             return
         self._check(
@@ -393,8 +435,8 @@ struct Cuda(Movable):
             count: The number of bytes.
 
         Raises:
-            If the driver refuses, or a kernel started since the last
-            download met an index out of range.
+            Error: If the driver refuses, or a kernel started since the last
+                download met an index out of range.
         """
         if count == 0:
             return
@@ -408,7 +450,17 @@ struct Cuda(Movable):
         )
 
     def copy(self, dst: UInt64, src: UInt64, count: Int) raises:
-        """Copies `count` bytes within the GPU's memory."""
+        """Copies `count` bytes within the GPU's memory, after the work
+        already started there.
+
+        Args:
+            dst: The address to write to.
+            src: The address to read. The two ranges must not overlap.
+            count: The number of bytes.
+
+        Raises:
+            Error: If the driver refuses.
+        """
         if count == 0:
             return
         self._check(
@@ -425,7 +477,7 @@ struct Cuda(Movable):
             count: The number of bytes.
 
         Raises:
-            If the driver refuses.
+            Error: If the driver refuses.
         """
         if count == 0:
             return
@@ -445,7 +497,7 @@ struct Cuda(Movable):
             The address for the note, an argument of such a kernel.
 
         Raises:
-            If there is no memory for it.
+            Error: If there is no memory for it, or the driver refuses.
         """
         if self.bad_index == 0:
             var address = self.alloc(16)
@@ -460,6 +512,8 @@ struct Cuda(Movable):
         if not self.indexed:
             return
         self.indexed = False
+        # SAFETY: `note` has the 16 bytes that are copied, and is kept until
+        # they are read.
         var note = List[Int](length=2, fill=0)
         self._download(Int(note.unsafe_ptr()), self.bad_index, 16)
         var limit = note[0] - 1
@@ -486,7 +540,13 @@ struct Cuda(Movable):
 
         Returns:
             A handle for `launch` for each.
+
+        Raises:
+            Error: If the driver rejects the program or finds no entry point of
+                one of the names.
         """
+        # SAFETY: `module` and `function` have the one element that a call
+        # writes, and are read after it.
         var module = List[UInt64](length=1, fill=0)
         self._check(
             self.lib.call["cuModuleLoadData", Int32](
@@ -520,7 +580,13 @@ struct Cuda(Movable):
             blocks: The number of thread blocks.
             threads: The threads in each.
             args: The arguments, each declared in the kernel as 64 bits.
+
+        Raises:
+            Error: If the driver refuses. An error inside the kernel is raised
+                later: see `wait`.
         """
+        # SAFETY: the driver copies the arguments, of 8 bytes each, before the
+        # call returns. `args` outlives it, and `addresses` is kept.
         var addresses = List[Int](capacity=len(args))
         for i in range(len(args)):
             addresses.append(Int(args.unsafe_ptr()) + 8 * i)
@@ -544,7 +610,11 @@ struct Cuda(Movable):
 
     def wait(self) raises:
         """Waits for every kernel started. Errors inside kernels, such as
-        a bad address, are raised here."""
+        a bad address, are raised here.
+
+        Raises:
+            Error: If a kernel failed, or the driver refuses.
+        """
         self._check(self.lib.call["cuCtxSynchronize", Int32](), "a kernel")
 
 
@@ -573,12 +643,17 @@ comptime _CUDA = _Global["minigrad_cuda", _init_cuda]
 def cuda() raises -> Pointer[Cuda, MutUnsafeUntrackedOrigin]:
     """The process-wide GPU, opened on the first call.
 
+    Returns:
+        A pointer that stays valid until the process ends.
+
     Raises:
-        If this machine has no usable NVIDIA GPU.
+        Error: If this machine has no usable NVIDIA GPU.
     """
     var state = _CUDA.get_or_create_ptr()
-    if not state[].gpu:
+    guard case .some(ref gpu) = state[].gpu else:
         raise Error(state[].error)
+    # SAFETY: `gpu` refers to the global's field, not a copy. The global is
+    # neither moved nor changed, and lives until the process ends.
     return Pointer[Cuda, MutUnsafeUntrackedOrigin](
-        unsafe_from_address=Int(Pointer(to=state[].gpu.value()))
+        unsafe_from_address=Int(Pointer(to=gpu))
     )

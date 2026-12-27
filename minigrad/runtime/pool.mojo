@@ -125,6 +125,8 @@ def _ask_short_slices():
     # A `sched_attr`: its size, the policy, the flags (8 bytes), the nice
     # value, the priority, the turn's length (8 bytes), then two more
     # numbers of 8 bytes.
+    # SAFETY: `attr` has the 48 bytes the first call may fill and the second
+    # reads, and lives until after both.
     var attr = List[UInt32](length=12, fill=0)
     var got = external_call["syscall", Int, num_fixed_args=1](
         315, 0, attr.unsafe_ptr(), 48, 0
@@ -140,6 +142,8 @@ def _ask_short_slices():
 
 def _done_word(s: _StatePtr) -> Pointer[Int32, MutUnsafeUntrackedOrigin]:
     """The low half of `done`, which a futex can wait for."""
+    # SAFETY: the first 4 of the 8 bytes of `done` are its low half on the
+    # little-endian machines this runs on, and are aligned for an `Int32`.
     return Pointer(to=s[].done).unsafe_bitcast[Int32]()
 
 
@@ -230,10 +234,15 @@ def _account(s: _StatePtr, busy: Int, work: Int, lost: Int):
         return
     if s[].window == 0:
         # The start of a disturbance: forget the last one.
+        # SAFETY: `speeds` has `workers + 2` entries, one more than `most`.
         for t in range(most + 1):
             s[].speeds.unsafe_offset(t)[] = 0
         s[].best = most
     s[].window += 1
+    # SAFETY: for all that follows, `speeds` and `judged` have `workers + 2`
+    # entries. `limit`, `best`, and `t` are from 1 to `most`, which is
+    # `workers + 1`, and so are the neighbors `below` and `above`. Only the
+    # caller of `run_parallel` uses them.
     ref average = s[].speeds.unsafe_offset(limit)[]
     ref judged = s[].judged.unsafe_offset(limit)[]
     if average == 0:
@@ -291,6 +300,8 @@ def _run_tasks(s: _StatePtr, gen: Int64) -> Int:
 
 
 def _worker(arg: OpaquePointer[MutAnyOrigin]) -> OpaquePointer[MutAnyOrigin]:
+    # SAFETY: `_pool_init` passes the address of the `_State`, which is
+    # initialized before the thread starts and never freed.
     var s = _StatePtr(unsafe_from_address=Int(arg))
     # The caller is thread 0.
     var me = Atomic[Int32].fetch_add(Pointer(to=s[].started), 1) + 1
@@ -343,6 +354,10 @@ def _threads() -> Int:
 def _pool_init() -> _Opaque:
     """Starts the threads; the global's value is the `_State`."""
     var workers = max(0, _threads() - 1)
+    # SAFETY: no size is 0. Every field but the padding is written before a
+    # thread starts, and none has a value to destroy first. `t` and `w` are
+    # inside the arrays of `workers + 2` and `workers` entries. The memory is
+    # never freed, so the pointer returned, and the threads', stay valid.
     var s = unsafe_alloc[_State](1, alignment=64)
     s[].gen = 0
     s[].sleepers = 0
@@ -382,8 +397,12 @@ def _pool_init() -> _Opaque:
 
 def _pool_destroy(p: _Opaque):
     """Stops and joins the threads. The `_State` is left allocated."""
-    if p:
-        var s = _StatePtr(unsafe_from_address=Int(p.value()))
+    if case .some(state) = p:
+        # SAFETY: `state` is what `_pool_init` returned, and `w` is inside
+        # `tids`.
+        # Not shown: that `tids[w]` is a thread. It is uninitialized if
+        # `pthread_create` failed, which `_pool_init` does not check.
+        var s = _StatePtr(unsafe_from_address=Int(state))
         Atomic[Int32].store(Pointer(to=s[].stop), 1)
         _ = Atomic[Int32].fetch_add(Pointer(to=s[].gen), 1)
         _futex(Pointer(to=s[].gen), 129, 1 << 30)  # FUTEX_WAKE_PRIVATE
@@ -396,16 +415,24 @@ def _pool_destroy(p: _Opaque):
             )
 
 
-@always_inline
+@inline(.always)
 def _state() -> _StatePtr:
-    var p = _get_global["minigrad_pool", _pool_init, _pool_destroy]()
-    if not p:
+    guard case .some(p) = _get_global[
+        "minigrad_pool", _pool_init, _pool_destroy
+    ]() else:
         abort("minigrad: cannot start the thread pool")
-    return _StatePtr(unsafe_from_address=Int(p.value()))
+    # SAFETY: `p` is what `_pool_init` returned: a `_State` never freed.
+    return _StatePtr(unsafe_from_address=Int(p))
 
 
 def pool_threads() -> Int:
-    """The threads a job runs on, the caller included."""
+    """The threads a job runs on, the caller included.
+
+    Returns:
+        The size of the pool and 1 more: the physical cores, unless
+        `MINIGRAD_THREADS` says otherwise. A job may use fewer
+        (`threads_in_use`).
+    """
     return _state()[].workers + 1
 
 

@@ -2,13 +2,7 @@
 gradients and training across devices, and the memory they take. Without a
 GPU only the first test runs."""
 
-from std.testing import (
-    TestSuite,
-    assert_equal,
-    assert_false,
-    assert_raises,
-    assert_true,
-)
+from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.device import Device
 from minigrad.dtype import DT
@@ -16,9 +10,8 @@ from minigrad.graph import graph
 from minigrad.jit import MiniJit
 from minigrad.nn import Adam, BatchNorm, Conv2d, Linear, SGD, collect
 from minigrad.runtime.cuda import MIB, cuda
-from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
-from helpers import assert_close, assert_shape
+from helpers import assert_close
 
 
 def _has_gpu() -> Bool:

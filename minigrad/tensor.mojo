@@ -12,9 +12,9 @@ overwrites memory another tensor reads. The API follows tinygrad's names
 and semantics.
 """
 
-from std.math import cos, log, pi, sqrt
 from std.ffi import _Global
-from std.memory import ArcPointer, unsafe_memcpy
+from std.math import cos, log, pi, sqrt
+from std.memory import ArcPointer
 from std.os import abort
 from std.utils.numerics import inf
 
@@ -23,7 +23,6 @@ from minigrad.dtype import DT, promote, sum_acc_dtype
 from minigrad.gradient import compute_gradients
 from minigrad.graph import (
     BytePtr,
-    graph,
     OP_ADD,
     OP_AND,
     OP_BUFFER,
@@ -47,8 +46,10 @@ from minigrad.graph import (
     OP_XOR,
     REDUCE_MAX,
     REDUCE_SUM,
+    graph,
 )
 from minigrad.runtime.blockops import mojo_dtype
+from minigrad.runtime.cuda import cuda
 from minigrad.runtime.kernel import (
     Instr,
     JitStep,
@@ -58,18 +59,33 @@ from minigrad.runtime.kernel import (
     run_scatter,
     runtime,
 )
-from minigrad.runtime.cuda import cuda
 from minigrad.schedule import realize
 from minigrad.uop import UOp, broadcast_shapes
 from minigrad.view import prod
 
 
-def _read[dt: DType](p: BytePtr, i: Int) -> Float64:
+def _read[dt: DType](p: ImmPointer[Byte, _], i: Int) -> Float64:
+    # SAFETY: The caller passes a buffer of `dt`, aligned for it, with more
+    # than `i` elements.
     return Float64(p.unsafe_bitcast[Scalar[dt]]().unsafe_offset(i)[])
 
 
-def read_element(dt: DT, p: BytePtr, i: Int) -> Float64:
-    """Element `i` of a buffer of `dt` at `p`, as a `Float64`."""
+def read_element(dt: DT, p: ImmPointer[Byte, _], i: Int) -> Float64:
+    """Returns element `i` of a buffer of `dt` at `p`, as a `Float64`.
+
+    Args:
+        dt: The type of the buffer's elements.
+        p: The start of the buffer, in the CPU's memory.
+        i: The element's index.
+
+    Returns:
+        The element, rounded if `Float64` does not hold it, as large 64-bit
+        integers.
+
+    Safety:
+        The buffer must have more than `i` elements of type `dt`; `i` must not
+        be negative.
+    """
     comptime for c in range(DT.COUNT):
         if dt.code == c:
             return _read[mojo_dtype(c)](p, i)
@@ -98,9 +114,12 @@ struct JitState(Movable):
     values before the step."""
 
     var tensors: List[Tensor]
+    """The tensors assigned so far, each of them once."""
     var before: List[UOp]
+    """For each of `tensors`, its node before the first assignment."""
 
     def __init__(out self):
+        """Creates the state of a capture that has seen nothing assigned."""
         self.tensors = List[Tensor]()
         self.before = List[UOp]()
 
@@ -117,26 +136,49 @@ comptime _JIT_STATE = _Global["minigrad_jit_state", _init_jit_state]
 
 
 def jit_state() -> Pointer[JitState, MutUnsafeUntrackedOrigin]:
-    """The assignments of the current `MiniJit` capture."""
+    """Returns the assignments of the current `MiniJit` capture.
+
+    Returns:
+        A pointer to the process-wide state, which is never freed. It is
+        emptied when a capture begins and ends.
+    """
     try:
         return _JIT_STATE.get_or_create_ptr()
     except:
         abort("minigrad: cannot create the jit state")
 
 
-def _read_all[dt: DType](p: BytePtr, n: Int, mut out: List[Float64]):
+def _read_all[
+    dt: DType
+](p: ImmPointer[Byte, _], n: Int, mut out: List[Float64]):
+    # SAFETY: The caller passes a buffer of `dt`, aligned for it, with at
+    # least `n` elements.
     var q = p.unsafe_bitcast[Scalar[dt]]()
     for i in range(n):
         out.append(Float64(q.unsafe_offset(i)[]))
 
 
-def _write[dt: DType](p: BytePtr, i: Int, v: Float64):
+def _write[dt: DType](p: MutPointer[Byte, _], i: Int, v: Float64):
+    # SAFETY: The caller passes a buffer of `dt`, aligned for it, with more
+    # than `i` elements.
     p.unsafe_bitcast[Scalar[dt]]().unsafe_offset(i)[] = Scalar[dt](v)
 
 
-def write_element(dt: DT, p: BytePtr, i: Int, v: Float64):
-    """Stores `v`, converted to `dt`, as element `i` of a buffer at `p`."""
+def write_element(dt: DT, p: MutPointer[Byte, _], i: Int, v: Float64):
+    """Stores `v`, converted to `dt`, as element `i` of a buffer at `p`.
+
+    Args:
+        dt: The type of the buffer's elements.
+        p: The start of the buffer, in the CPU's memory.
+        i: The element's index.
+        v: The value. As a `bool` it is whether it is nonzero.
+
+    Safety:
+        The buffer must have more than `i` elements of type `dt`; `i` must not
+        be negative.
+    """
     if dt.is_bool():
+        # SAFETY: The buffer has more than `i` elements, of a byte each.
         p.unsafe_offset(i)[] = 1 if v != 0 else 0
         return
     comptime for c in range(1, DT.COUNT):
@@ -161,24 +203,25 @@ def _next_uniform() -> Float64:
 
 
 def set_float32_matmul_precision(precision: String) raises:
-    """Lets the GPU round the operands of `float32` matrix products and
-    convolutions, which its tensor cores then multiply several times faster.
-    The results stay `float32`, and are added up in it. As in PyTorch, with
-    its names.
+    """Lets the GPU round the operands of `float32` products.
+
+    Its tensor cores then multiply matrices, and convolve, several times faster.
+    The results stay `float32`, and are added up in it. As in PyTorch, with its
+    names.
 
     It holds for every product computed from now on, gradients included, and
     also for the kernels a `MiniJit` replays. The CPU and GPUs older than
-    NVIDIA's Ampere do not round, and neither do products that are small or
-    have 16 or fewer rows or columns, which would gain nothing. The
-    environment variable `MINIGRAD_MATMUL_PRECISION` sets it at the start.
+    NVIDIA's Ampere do not round, and neither do products that are small or have
+    16 or fewer rows or columns, which would gain nothing. The environment
+    variable `MINIGRAD_MATMUL_PRECISION` sets it at the start.
 
     Args:
         precision: "highest" for no rounding, the default; "high" for TF32,
-            which keeps 10 bits after the point; "medium" for `bfloat16`,
-            which keeps 7.
+            which keeps 10 bits after the point; "medium" for `bfloat16`, which
+            keeps 7.
 
     Raises:
-        If `precision` is none of these.
+        Error: If `precision` is none of these.
     """
     runtime()[].set_precision(precision)
 
@@ -195,11 +238,17 @@ struct TensorCell(Movable):
     """The tensor's gradient slot in the graph, or -1."""
 
     def __init__(out self, uop: UOp):
+        """Creates the state of a new tensor, which has no gradient.
+
+        Args:
+            uop: The node holding the tensor's value.
+        """
         self.uop = uop
         self.requires_grad = -1
         self.slot = -1
 
     def __deinit__(deinit self):
+        """Drops the tensor's gradient, if it takes one."""
         if self.slot >= 0:
             graph()[].free_grad_slot(self.slot)
 
@@ -208,6 +257,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
     """A lazy n-dimensional array with automatic differentiation."""
 
     var cell: ArcPointer[TensorCell]
+    """The state this tensor shares with its copies."""
 
     # ---- autocast
 
@@ -231,21 +281,40 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- construction
 
     def __init__(out self, uop: UOp):
-        """Wraps a graph node."""
+        """Wraps a graph node.
+
+        Args:
+            uop: The node holding the tensor's value.
+        """
         self.cell = ArcPointer(TensorCell(uop))
 
     def __init__(out self, value: Float64):
-        """A scalar `float32` tensor."""
+        """Creates a scalar `float32` tensor.
+
+        Args:
+            value: The tensor's one element.
+        """
         self.cell = ArcPointer(
             TensorCell(UOp.const(DT.default_float, value, List[Int]()))
         )
 
     def __init__(out self, data: List[Float64]):
-        """A 1-dimensional `float32` tensor holding `data`."""
+        """Creates a 1-dimensional `float32` tensor.
+
+        Args:
+            data: The elements.
+        """
         self = Tensor.from_list(data, [len(data)], DT.default_float)
 
     def __init__(out self, data: List[List[Float64]]) raises:
-        """A 2-dimensional `float32` tensor; `data` holds its rows."""
+        """Creates a 2-dimensional `float32` tensor.
+
+        Args:
+            data: The rows, all of the same length.
+
+        Raises:
+            Error: If the rows have different lengths.
+        """
         var flat = List[Float64]()
         var cols = len(data[0]) if len(data) > 0 else 0
         for row in data:
@@ -256,7 +325,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
         self = Tensor.from_list(flat, [len(data), cols], DT.default_float)
 
     def __init__(out self, data: List[Int]):
-        """A 1-dimensional `int32` tensor holding `data`."""
+        """Creates a 1-dimensional `int32` tensor.
+
+        Args:
+            data: The elements.
+        """
         var flat = List[Float64](capacity=len(data))
         for v in data:
             flat.append(Float64(v))
@@ -266,15 +339,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def from_list(
         data: List[Float64], shape: List[Int], dtype: DT = DT.default_float
     ) -> Tensor:
-        """A realized tensor of `shape` holding `data` in row-major order.
+        """Creates a realized tensor from its elements in row-major order.
 
         Args:
-            data: The elements; `prod(shape)` of them are read.
-            shape: The shape.
-            dtype: The element type the values are converted to.
+            data: The elements. Those past `prod(shape)` are ignored; if there
+                are fewer, the rest of the tensor is uninitialized.
+            shape: The size of each dimension.
+            dtype: The element type the values are converted to (defaults to
+                `float32`).
 
         Returns:
-            The tensor.
+            A tensor on the CPU, in memory of its own.
         """
         var u = UOp.new_buffer(dtype, shape)
         var p = graph()[].buffer_ptr(u.id)
@@ -284,50 +359,122 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def empty(shape: List[Int], dtype: DT = DT.default_float) -> Tensor:
-        """A realized tensor of uninitialized memory; fill it through
-        `data_ptr()`."""
+        """Creates a realized tensor of uninitialized memory.
+
+        Fill it through `data_ptr()`, `write_()`, or `put_rows_()`.
+
+        Args:
+            shape: The size of each dimension.
+            dtype: The element type (defaults to `float32`).
+
+        Returns:
+            A tensor on the CPU, in memory of its own.
+        """
         return Tensor(UOp.new_buffer(dtype, shape))
 
     @staticmethod
     def full(
         shape: List[Int], value: Float64, dtype: DT = DT.default_float
     ) -> Tensor:
-        """A tensor of `shape` whose elements all equal `value`."""
+        """Creates a tensor whose elements are all equal.
+
+        Args:
+            shape: The size of each dimension.
+            value: The value of every element, converted to `dtype`.
+            dtype: The element type (defaults to `float32`).
+
+        Returns:
+            A constant, which has no memory and combines with tensors on any
+            device.
+        """
         return Tensor(UOp.const(dtype, value, shape))
 
     @staticmethod
     def zeros(*shape: Int, dtype: DT = DT.default_float) -> Tensor:
-        """A tensor of zeros."""
+        """Creates a tensor of zeros.
+
+        Args:
+            shape: The size of each dimension.
+            dtype: The element type (defaults to `float32`).
+
+        Returns:
+            A constant, which has no memory and combines with tensors on any
+            device.
+        """
         return Tensor(UOp.const(dtype, 0.0, _list(shape)))
 
     @staticmethod
     def ones(*shape: Int, dtype: DT = DT.default_float) -> Tensor:
-        """A tensor of ones."""
+        """Creates a tensor of ones.
+
+        Args:
+            shape: The size of each dimension.
+            dtype: The element type (defaults to `float32`).
+
+        Returns:
+            A constant, which has no memory and combines with tensors on any
+            device.
+        """
         return Tensor(UOp.const(dtype, 1.0, _list(shape)))
 
     def zeros_like(self) -> Tensor:
-        """Zeros with this tensor's shape and element type."""
+        """Creates zeros in the form of this tensor.
+
+        Returns:
+            A constant of this tensor's shape, element type, and device.
+        """
         return Tensor(self.uop().const_like(0.0))
 
     def ones_like(self) -> Tensor:
-        """Ones with this tensor's shape and element type."""
+        """Creates ones in the form of this tensor.
+
+        Returns:
+            A constant of this tensor's shape, element type, and device.
+        """
         return Tensor(self.uop().const_like(1.0))
 
     def full_like(self, value: Float64) -> Tensor:
-        """A constant with this tensor's shape and element type."""
+        """Creates a tensor of equal elements in the form of this one.
+
+        Args:
+            value: The value of every element, converted to this tensor's type.
+
+        Returns:
+            A constant of this tensor's shape, element type, and device.
+        """
         return Tensor(self.uop().const_like(value))
 
     @staticmethod
     def arange(stop: Int) -> Tensor:
-        """The `int32` values `0, 1, ..., stop - 1`."""
+        """Creates the integers from 0 up to `stop`.
+
+        Args:
+            stop: The end of the range, which is not included.
+
+        Returns:
+            A realized 1-dimensional `int32` tensor, empty if `stop` is not
+            positive.
+        """
         return Tensor.arange(0, stop, 1)
 
     @staticmethod
     def arange(start: Int, stop: Int, step: Int = 1) -> Tensor:
-        """The `int32` values from `start` up to (not including) `stop`,
-        `step` apart."""
+        """Creates evenly spaced integers.
+
+        Args:
+            start: The first value.
+            stop: The end of the range, which is not included.
+            step: The distance between values, negative to count down but not 0
+                (defaults to 1).
+
+        Returns:
+            A realized 1-dimensional `int32` tensor, empty if `stop` is not past
+            `start` in the direction of `step`.
+        """
         var n = max(0, (stop - start + step - (1 if step > 0 else -1)) // step)
         var u = UOp.new_buffer(DT.default_int, [n])
+        # SAFETY: `u`, returned below, is a new `int32` buffer of `n`
+        # elements, and `i < n`.
         var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Int32]()
         for i in range(n):
             p.unsafe_offset(i)[] = Int32(start + i * step)
@@ -335,7 +482,18 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def eye(n: Int, dtype: DT = DT.default_float) raises -> Tensor:
-        """The `n` by `n` identity matrix."""
+        """Creates an identity matrix.
+
+        Args:
+            n: The number of rows, and of columns.
+            dtype: The element type (defaults to `float32`).
+
+        Returns:
+            An `n` by `n` tensor with ones on the diagonal and zeros elsewhere.
+
+        Raises:
+            Error: Only if `n` is negative.
+        """
         var r = Tensor.arange(n)
         return (r.reshape(n, 1).eq(r.reshape(1, n))).cast(dtype)
 
@@ -343,20 +501,48 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def manual_seed(seed: Int):
-        """Seeds the generator behind `rand`, `randn`, and the others."""
+        """Seeds the random numbers of `rand()`, `randn()`, and the others.
+
+        They come from one generator for the whole process. Its numbers are not
+        tinygrad's for the same seed.
+
+        Args:
+            seed: The seed. The same one gives the same numbers again.
+        """
         graph()[].rng_state = UInt64(seed) * 0x9E3779B97F4A7C15 + 1
 
     @staticmethod
     def rand(*shape: Int) -> Tensor:
-        """Uniform `float32` samples in [0, 1)."""
+        """Draws uniform samples from [0, 1).
+
+        Args:
+            shape: The size of each dimension.
+
+        Returns:
+            A realized `float32` tensor.
+        """
         return Tensor.uniform(_list(shape), 0.0, 1.0)
 
     @staticmethod
     def uniform(
         shape: List[Int], low: Float64 = 0.0, high: Float64 = 1.0
     ) -> Tensor:
-        """Uniform `float32` samples in [`low`, `high`)."""
+        """Draws uniform samples from [`low`, `high`).
+
+        Rounding to `float32` can make a sample equal `high` if the interval
+        does not start at 0.
+
+        Args:
+            shape: The size of each dimension.
+            low: The lower bound (defaults to 0).
+            high: The upper bound (defaults to 1).
+
+        Returns:
+            A realized `float32` tensor.
+        """
         var u = UOp.new_buffer(DT.float32, shape)
+        # SAFETY: `u`, returned below, is a new `float32` buffer of
+        # `prod(shape)` elements, and `i` is less than that.
         var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Float32]()
         for i in range(prod(shape)):
             var x = Float64(_next_u64() >> 40) * (1.0 / 16777216.0)
@@ -365,15 +551,31 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def randn(*shape: Int) -> Tensor:
-        """Standard normal `float32` samples."""
+        """Draws samples from the standard normal distribution.
+
+        Args:
+            shape: The size of each dimension.
+
+        Returns:
+            A realized `float32` tensor.
+        """
         return Tensor.randn(_list(shape))
 
     @staticmethod
     def randn(sh: List[Int]) -> Tensor:
-        """Standard normal `float32` samples of shape `sh`."""
+        """Draws samples from the standard normal distribution.
+
+        Args:
+            sh: The size of each dimension.
+
+        Returns:
+            A realized `float32` tensor.
+        """
         var u = UOp.new_buffer(DT.float32, sh)
-        var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Float32]()
         var n = prod(sh)
+        # SAFETY: `u`, returned below, is a new `float32` buffer of `n`
+        # elements, and only indices less than `n` are written.
+        var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Float32]()
         var i = 0
         while i < n:
             # Box-Muller: two normals from two uniforms.
@@ -390,8 +592,20 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def randint(shape: List[Int], low: Int, high: Int) -> Tensor:
-        """Uniform `int32` samples in [`low`, `high`)."""
+        """Draws uniform integers from [`low`, `high`).
+
+        Args:
+            shape: The size of each dimension.
+            low: The least value.
+            high: The end of the range, which is not included. It must be
+                greater than `low`.
+
+        Returns:
+            A realized `int32` tensor.
+        """
         var u = UOp.new_buffer(DT.int32, shape)
+        # SAFETY: `u`, returned below, is a new `int32` buffer of
+        # `prod(shape)` elements, and `i` is less than that.
         var p = graph()[].buffer_ptr(u.id).unsafe_bitcast[Int32]()
         var span = UInt64(high - low)
         for i in range(prod(shape)):
@@ -400,8 +614,21 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def kaiming_uniform(shape: List[Int], a: Float64 = 0.01) -> Tensor:
-        """Uniform samples scaled for layers followed by a leaky ReLU of
-        slope `a` (He initialization)."""
+        """Draws uniform samples scaled for layers followed by a leaky ReLU (He
+        initialization).
+
+        They lie within `sqrt(6 / ((1 + a**2) * fan_in))` of 0, where `fan_in`
+        is the product of all dimensions but the first.
+
+        Args:
+            shape: The size of each dimension, that of the layer's outputs
+                first.
+            a: The slope of the leaky ReLU for negative inputs (defaults to
+                0.01).
+
+        Returns:
+            A realized `float32` tensor.
+        """
         var fan_in = 1
         for i in range(1, len(shape)):
             fan_in *= shape[i]
@@ -412,8 +639,19 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def glorot_uniform(shape: List[Int]) -> Tensor:
-        """Uniform samples scaled by fan-in plus fan-out (Xavier
-        initialization)."""
+        """Draws uniform samples scaled by fan-in plus fan-out (Xavier
+        initialization).
+
+        They lie within `sqrt(6 / (fan_in + fan_out))` of 0, where `fan_out` is
+        the first dimension and `fan_in` the product of the others.
+
+        Args:
+            shape: The size of each dimension, of which there must be at least
+                one.
+
+        Returns:
+            A realized `float32` tensor.
+        """
         var fan = shape[0]
         var rest = 1
         for i in range(1, len(shape)):
@@ -424,39 +662,67 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- properties
 
     def uop(self) -> UOp:
-        """The graph node holding the tensor's value."""
+        """Returns the graph node holding the tensor's value.
+
+        Returns:
+            A counted handle. `assign()` gives the tensor another node.
+        """
         return self.cell[].uop
 
     def shape(self) -> List[Int]:
-        """The size of each dimension."""
+        """Returns the size of each dimension.
+
+        Returns:
+            A new list, empty for a scalar.
+        """
         return self.cell[].uop.shape()
 
     def dtype(self) -> DT:
-        """The element type."""
+        """Returns the element type.
+
+        Returns:
+            The type of every element.
+        """
         return self.cell[].uop.dtype()
 
     def device(self) -> Device:
-        """Where the tensor's memory is, or will be."""
+        """Returns where the tensor's memory is, or will be.
+
+        Returns:
+            The device. For constants, which combine with tensors on any, it is
+            the CPU.
+        """
         return self.cell[].uop.device().or_cpu()
 
     def ndim(self) -> Int:
-        """The number of dimensions."""
+        """Returns the number of dimensions.
+
+        Returns:
+            The length of `shape()`: 0 for a scalar.
+        """
         return self.cell[].uop.ndim()
 
     def numel(self) -> Int:
-        """The number of elements."""
+        """Returns the number of elements.
+
+        Returns:
+            The product of `shape()`: 1 for a scalar.
+        """
         return self.cell[].uop.size()
 
     def write_to(self, mut writer: Some[Writer]):
+        """Writes the shape, type, and device, and whether the tensor is
+        realized.
+
+        This does not realize the tensor. For its elements, use `to_string()`.
+
+        Args:
+            writer: Where to write.
+        """
+        var state = "realized" if self.uop().is_realized() else "lazy"
         writer.write(
-            "<Tensor shape=",
-            self.shape(),
-            " dtype=",
-            self.dtype(),
-            " device=",
-            self.device(),
-            " realized" if self.uop().is_realized() else " lazy",
-            ">",
+            t"<Tensor shape={self.shape()} dtype={self.dtype()}"
+            t" device={self.device()} {state}>"
         )
 
     def _replace(self, u: UOp):
@@ -468,18 +734,28 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- devices
 
     def to(self, device: Device) raises -> Tensor:
-        """This tensor on `device`: the tensor itself if it is there, else
-        a lazy copy. Gradients flow back through the copy.
+        """Returns this tensor on `device`.
 
-        ```mojo
-        var x = Tensor.rand(256, 512).to(Device.CUDA)
-        ```
+        A tensor that is there already is returned itself; otherwise the result
+        is a lazy copy, through which gradients flow back.
 
         The operands of an operation must be on one device, except that
         constants (`zeros`, `full`, numbers) go with either.
 
+        Args:
+            device: The device the result is on.
+
+        Returns:
+            This tensor or its copy.
+
         Raises:
-            If the device is a GPU and there is none.
+            Error: If the device is a GPU and there is none.
+
+        Examples:
+
+        ```mojo
+        var x = Tensor.rand(256, 512).to(Device.CUDA)
+        ```
         """
         if device == Device.CUDA:
             _ = cuda()
@@ -488,27 +764,46 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().to(device))
 
     def to(self, device: String) raises -> Tensor:
-        """This tensor on the device called "CPU" or "CUDA"; see the
-        overload taking a `Device`."""
+        """Returns this tensor on the device of a name.
+
+        See the overload taking a `Device`.
+
+        Args:
+            device: The device's name, "CPU" or "CUDA", in any case.
+
+        Returns:
+            This tensor or its copy.
+
+        Raises:
+            Error: If there is no device of that name, or it is a GPU and there
+                is none.
+        """
         return self.to(Device.named(device))
 
     def to_(self, device: Device) raises -> Tensor:
-        """Moves this tensor (every copy of it) and its gradient to
-        `device`, now. Move a model's parameters before making its
-        optimizer, which keeps its state beside them:
+        """Moves this tensor (every copy of it) and its gradient to `device`,
+        now.
+
+        Move a model's parameters before making its optimizer, which keeps its
+        state beside them.
+
+        Args:
+            device: The device to move to.
+
+        Returns:
+            This tensor, realized.
+
+        Raises:
+            Error: If the device is a GPU and there is none, or it is out of
+                memory, or the value cannot be computed; see `realize()`.
+
+        Examples:
 
         ```mojo
         for p in model.parameters():
             _ = p.to_(Device.CUDA)
         var opt = SGD(model.parameters())
         ```
-
-        Returns:
-            This tensor, realized.
-
-        Raises:
-            If the device is a GPU and there is none, or it is out of
-            memory.
         """
         var g = graph()
         var moved = self.to(device).uop().contiguous()
@@ -527,8 +822,22 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return self
 
     def to_(self, device: String) raises -> Tensor:
-        """Moves this tensor to the device called "CPU" or "CUDA"; see the
-        overload taking a `Device`."""
+        """Moves this tensor (every copy of it) and its gradient to the device
+        of a name, now.
+
+        See the overload taking a `Device`.
+
+        Args:
+            device: The device's name, "CPU" or "CUDA", in any case.
+
+        Returns:
+            This tensor, realized.
+
+        Raises:
+            Error: If there is no device of that name, it is a GPU and there is
+                none, or it is out of memory, or the value cannot be computed;
+                see `realize()`.
+        """
         return self.to_(Device.named(device))
 
     # ---- realization and data
@@ -536,16 +845,34 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def realize(self) raises -> Tensor:
         """Computes the tensor's value now.
 
+        A realized tensor has no record of how it was computed: call
+        `backward()` first.
+
         Returns:
             This tensor.
+
+        Raises:
+            Error: If the value cannot be computed: an index of a `gather()` or
+                `scatter_reduce()` is out of range, the GPU fails or runs out of
+                memory, or a value needed was lost to such an error before. An
+                index that is out of range on the GPU raises only when memory is
+                next copied to the CPU.
         """
         realize([self.uop()])
         return self
 
     @staticmethod
     def realize_all(tensors: List[Tensor]) raises:
-        """Computes the values of several tensors in one schedule, so
-        work they share is done once."""
+        """Computes the values of several tensors in one schedule.
+
+        Work they share is done once.
+
+        Args:
+            tensors: The tensors to realize.
+
+        Raises:
+            Error: If a value cannot be computed; see `realize()`.
+        """
         var uops = List[UOp](capacity=len(tensors))
         for t in tensors:
             uops.append(t.uop())
@@ -576,10 +903,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return u
 
     def tolist(self) raises -> List[Float64]:
-        """The elements in row-major order, realizing the tensor.
+        """Returns the elements in row-major order, realizing the tensor.
 
         Returns:
             Every element converted to `Float64`.
+
+        Raises:
+            Error: If the value cannot be computed (see `realize()`), or copying
+                it from the GPU fails.
         """
         var u = self._host_uop()
         var p = graph()[].buffer_ptr(u.id)
@@ -593,10 +924,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return out^
 
     def item(self) raises -> Float64:
-        """The single element of a one-element tensor.
+        """Returns the single element of a one-element tensor, realizing it.
+
+        Returns:
+            The element converted to `Float64`.
 
         Raises:
-            If the tensor does not have exactly one element.
+            Error: If the tensor does not have exactly one element, its value
+                cannot be computed (see `realize()`), or copying it from the GPU
+                fails.
         """
         if self.numel() != 1:
             raise Error(
@@ -608,16 +944,19 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return v
 
     def data_ptr(self) raises -> BytePtr:
-        """The tensor's memory, realizing it in place.
+        """Returns the tensor's memory, realizing it in place.
 
-        The pointer is valid while this tensor is alive and not
-        reassigned. Write through it only to fill a tensor made by
-        `Tensor.empty`: any other tensor's memory may be shared with
-        tensors that have the same value.
+        The pointer is valid while this tensor is alive and not reassigned.
+        Write through it only to fill a tensor made by `Tensor.empty`: any other
+        tensor's memory may be shared with tensors that have the same value.
+
+        Returns:
+            A pointer to the first of the elements, which are in row-major
+            order.
 
         Raises:
-            If the tensor is a view that is not its own buffer, or is on
-            the GPU.
+            Error: If the tensor is a view that is not its own buffer, is on the
+                GPU, or cannot be computed (see `realize()`).
         """
         var u = self.uop()
         if u.op() != OP_BUFFER:
@@ -630,14 +969,22 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- eager operations (outside the lazy graph)
 
     def write_(self, dim: Int, start: Int, value: Tensor) raises:
-        """Overwrites indices `[start, start + n)` of dimension `dim` with
-        `value`, now. See the overload taking `start` as a tensor, which a
-        `MiniJit` can replay at new positions; this one cannot be
-        captured.
+        """Overwrites a range of indices of dimension `dim` with `value`, now.
+
+        See the overload taking `start` as a tensor, which a `MiniJit` can
+        replay at new positions; this one cannot be captured.
+
+        Args:
+            dim: The dimension to write along; negative counts from the end.
+            start: The first index written.
+            value: The new elements: this tensor's shape, but for dimension
+                `dim`. It is realized and converted to this tensor's element
+                type.
 
         Raises:
-            If the shapes do not fit, the tensor does not own its buffer,
-            or a `MiniJit` is capturing.
+            Error: If the shapes or the range do not fit, `dim` is out of range,
+                the tensor does not own its buffer or is on the GPU, `value` is
+                on the GPU or cannot be computed, or a `MiniJit` is capturing.
         """
         if runtime()[].recording:
             raise Error(
@@ -648,28 +995,31 @@ struct Tensor(ImplicitlyCopyable, Writable):
         self.write_(dim, Tensor.from_list(at, [1], DT.int32), value)
 
     def write_(self, dim: Int, start: Tensor, value: Tensor) raises:
-        """Overwrites indices `[start, start + n)` of dimension `dim` with
-        `value`, now.
+        """Overwrites a range of indices of dimension `dim` with `value`, now.
 
-        This is the one operation that changes memory in place, for
-        state such as a key-value cache. The tensor must own its buffer:
-        make it with `Tensor.empty` (or `zeros(...).contiguous()` and
-        `realize()`). Views of it (slices, reshapes, ...) share its
-        memory and see the new values; so do lazy tensors computed from
-        it that are realized afterwards. Take a copy with
-        `contiguous().realize()` to keep the old values.
+        The range is `[start, start + n)`, for `n` the size of `value` in that
+        dimension.
+
+        Only this and `put_rows_()` change memory in place, for state such as a
+        key-value cache. The tensor must own its buffer: make it with
+        `Tensor.empty` (or `zeros(...).contiguous()` and `realize()`). Views of
+        it (slices, reshapes, ...) share its memory and see the new values; so
+        do lazy tensors computed from it that are realized afterwards. Take a
+        copy with `contiguous().realize()` to keep the old values.
 
         Args:
-            dim: The dimension to write along.
-            start: The first index written: an `int32` or `int64` tensor
-                of one element.
-            value: The new elements: this tensor's shape, with `n` in
-                dimension `dim`. It is realized and converted to this
-                tensor's element type.
+            dim: The dimension to write along; negative counts from the end.
+            start: The first index written: an `int32` or `int64` tensor of one
+                element.
+            value: The new elements: this tensor's shape, with `n` in dimension
+                `dim`. It is realized and converted to this tensor's element
+                type.
 
         Raises:
-            If the tensor does not own a buffer, or the shapes do not
-            fit.
+            Error: If the tensor does not own a buffer, the shapes or the range
+                do not fit, `dim` is out of range, `start` is not one `int32` or
+                `int64`, or any of the three is on the GPU or cannot be
+                computed.
         """
         var g = graph()
         var u = self.uop()
@@ -721,21 +1071,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
         _ = at^
 
     def put_rows_(self, rows: Tensor, value: Tensor) raises:
-        """Overwrites the given indices of dimension 0 with the rows of
-        `value`, now: the inverse of `take_rows`, in place.
+        """Overwrites the given indices of dimension 0 with the rows of `value`,
+        now.
 
-        Like `write_`, this changes memory in place, and the tensor must
-        own its buffer; a `MiniJit` replays it with new indices.
+        It is the inverse of `take_rows()`, in place. Like `write_()`, it
+        changes memory in place, and the tensor must own its buffer; a `MiniJit`
+        replays it with new indices.
 
         Args:
-            rows: A 1-dimensional `int32` or `int64` tensor of `n`
-                distinct indices into dimension 0.
-            value: `n` rows: this tensor's shape with `n` in dimension 0.
-                It is realized and converted to this tensor's type.
+            rows: A 1-dimensional `int32` or `int64` tensor of `n` distinct
+                indices into dimension 0.
+            value: `n` rows: this tensor's shape with `n` in dimension 0. It is
+                realized and converted to this tensor's type.
 
         Raises:
-            If the tensor does not own a buffer, the shapes do not fit,
-            or an index is out of range.
+            Error: If the tensor does not own a buffer, the shapes do not fit,
+                an index is out of range or not an `int32` or `int64`, or any of
+                the three tensors is on the GPU or cannot be computed. The rows
+                before an index that is out of range are written all the same.
         """
         var g = graph()
         var u = self.uop()
@@ -784,7 +1137,16 @@ struct Tensor(ImplicitlyCopyable, Writable):
         _ = idx^
 
     def to_string(self) raises -> String:
-        """The elements as nested brackets, realizing the tensor."""
+        """Returns the elements as nested brackets, realizing the tensor.
+
+        Returns:
+            The elements, such as `[[1.0, 2.0], [3.0, 4.0]]`; a scalar has no
+            brackets, and `bool` elements are 0 or 1.
+
+        Raises:
+            Error: If the value cannot be computed (see `realize()`), or copying
+                it from the GPU fails.
+        """
         var data = self.tolist()
         var shape = self.shape()
         var out = String("")
@@ -795,7 +1157,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- gradients
 
     def requires_grad_(self, value: Bool = True) -> Tensor:
-        """Sets whether `backward` computes a gradient for this tensor.
+        """Sets whether `backward()` computes a gradient for this tensor.
+
+        Args:
+            value: Whether it does (defaults to true). False also discards a
+                gradient the tensor has.
 
         Returns:
             This tensor.
@@ -823,20 +1189,27 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return self
 
     def requires_grad(self) -> Bool:
-        """Whether `backward` computes a gradient for this tensor."""
+        """Returns whether `backward()` computes a gradient for this tensor.
+
+        Returns:
+            True after `requires_grad_()`; false after `requires_grad_(False)`,
+            and if neither was called.
+        """
         return self.cell[].requires_grad == 1
 
     def backward(self) raises:
-        """Differentiates this scalar with respect to every tensor that
-        requires a gradient, adding the results to their gradients.
+        """Differentiates this scalar with respect to every tensor that requires
+        a gradient, adding the results to their gradients.
 
-        Gradients are lazy: they are computed when realized (for example
-        by an optimizer's `step`).
+        Gradients are lazy: they are computed when realized (for example by an
+        optimizer's `step()`). Tensors this one does not depend on keep the
+        gradients they have.
 
         Raises:
-            If the tensor is not a scalar, or is already realized: a
-            realized tensor is a buffer, with no record of how it was
-            computed.
+            Error: If the tensor does not have exactly one element, or is
+                already realized: a realized tensor is a buffer, with no record
+                of how it was computed. Also if computing a value it depends on
+                failed before.
         """
         var g = graph()
         var root = self.uop()
@@ -869,10 +1242,13 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 g[].decref(old)
 
     def grad(self) raises -> Tensor:
-        """The gradient accumulated by `backward`.
+        """Returns the gradient accumulated by `backward()`.
+
+        Returns:
+            A tensor of this one's shape, lazy unless it was realized.
 
         Raises:
-            If the tensor has no gradient.
+            Error: If the tensor has no gradient.
         """
         var slot = self.cell[].slot
         if slot < 0 or graph()[].grad_slots[slot].grad < 0:
@@ -880,7 +1256,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(UOp(id=graph()[].grad_slots[slot].grad))
 
     def has_grad(self) -> Bool:
-        """Whether `backward` has stored a gradient in this tensor."""
+        """Returns whether `backward()` has stored a gradient in this tensor.
+
+        Returns:
+            True if `grad()` would return one.
+        """
         var slot = self.cell[].slot
         return slot >= 0 and graph()[].grad_slots[slot].grad >= 0
 
@@ -894,7 +1274,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
             g[].decref(old)
 
     def detach(self) -> Tensor:
-        """The same values, treated as a constant by `backward`."""
+        """Returns the same values, treated as a constant by `backward()`.
+
+        Returns:
+            A tensor through which no gradient flows back.
+        """
         return Tensor(self.uop().detach())
 
     def gradient(self, targets: List[Tensor]) raises -> List[Tensor]:
@@ -905,10 +1289,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             targets: The tensors to differentiate with respect to.
 
         Returns:
-            One gradient per target.
+            One gradient per target, lazy.
 
         Raises:
-            If this tensor does not depend on some target.
+            Error: If this tensor does not have exactly one element, it does not
+                depend on some target (as when it is realized), or computing a
+                value it depends on failed before.
         """
         var root = self.uop()
         if root.size() != 1:
@@ -933,16 +1319,20 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def assign(self, value: Tensor) raises -> Tensor:
         """Gives this tensor (every copy of it) a new value.
 
-        The tensor is pointed at `value`'s node; no memory is
-        overwritten, so tensors computed from the old value, realized or
-        not, are unaffected. (tinygrad writes into a realized tensor's
-        buffer instead; the values every tensor reads are the same.)
+        The tensor is pointed at `value`'s node; no memory is overwritten, so
+        tensors computed from the old value, realized or not, are unaffected.
+        (tinygrad writes into a realized tensor's buffer instead; the values
+        every tensor reads are the same.)
 
         Args:
             value: The new value, of the same shape and element type.
 
         Returns:
             This tensor.
+
+        Raises:
+            Error: If the shapes, element types, or devices differ. Constants go
+                to the device of this tensor.
         """
         var u = self.uop()
         var v = value.uop()
@@ -1004,19 +1394,66 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- arithmetic
 
     def add(self, other: Tensor) raises -> Tensor:
-        """Elementwise sum, with broadcasting."""
+        """Returns the elementwise sum, with broadcasting.
+
+        Args:
+            other: What to add.
+
+        Returns:
+            The sum in the promoted type of the two; of two `bool` tensors,
+            their logical or.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_ADD, other)
 
     def sub(self, other: Tensor) raises -> Tensor:
-        """Elementwise difference, with broadcasting."""
+        """Returns the elementwise difference, with broadcasting.
+
+        Args:
+            other: What to subtract.
+
+        Returns:
+            The difference in the promoted type of the two.
+
+        Raises:
+            Error: If the shapes do not broadcast together, both tensors are
+                `bool`, or they are on different devices.
+        """
         return self._binary(OP_SUB, other)
 
     def mul(self, other: Tensor) raises -> Tensor:
-        """Elementwise product, with broadcasting."""
+        """Returns the elementwise product, with broadcasting.
+
+        Args:
+            other: What to multiply by.
+
+        Returns:
+            The product in the promoted type of the two; of two `bool` tensors,
+            their logical and.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_MUL, other)
 
     def div(self, other: Tensor) raises -> Tensor:
-        """Elementwise true division; integers divide as `float32`."""
+        """Returns the elementwise true quotient, with broadcasting.
+
+        Args:
+            other: The divisor.
+
+        Returns:
+            The quotient in the promoted type of the two, or `float32` if that
+            is not a float.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         var a = self
         var b = other
         if not promote(a.dtype(), b.dtype()).is_float():
@@ -1025,165 +1462,692 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return a._binary(OP_DIV, b)
 
     def idiv(self, other: Tensor) raises -> Tensor:
-        """Elementwise integer division, truncating toward zero."""
+        """Returns the elementwise quotient truncated toward zero, with
+        broadcasting.
+
+        Args:
+            other: The divisor.
+
+        Returns:
+            The quotient in the promoted type of the two. An integer divided by
+            0 is 0.
+
+        Raises:
+            Error: If the shapes do not broadcast together, both tensors are
+                `bool`, or they are on different devices.
+        """
         if promote(self.dtype(), other.dtype()).is_float():
             return self._binary(OP_DIV, other).trunc()
         return self._binary(OP_DIV, other)
 
     def mod(self, other: Tensor) raises -> Tensor:
-        """Elementwise remainder of truncating division."""
+        """Returns the elementwise remainder of truncating division, with
+        broadcasting.
+
+        Args:
+            other: The divisor.
+
+        Returns:
+            The remainder in the promoted type of the two, with the sign of this
+            tensor's element. For integers, that of dividing by 0 is 0.
+
+        Raises:
+            Error: If the shapes do not broadcast together, both tensors are
+                `bool`, or they are on different devices.
+        """
         return self._binary(OP_MOD, other)
 
     def maximum(self, other: Tensor) raises -> Tensor:
-        """Elementwise maximum, with broadcasting."""
+        """Returns the elementwise maximum, with broadcasting.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            The larger elements, in the promoted type of the two.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_MAX, other)
 
     def minimum(self, other: Tensor) raises -> Tensor:
-        """Elementwise minimum, with broadcasting."""
+        """Returns the elementwise minimum, with broadcasting.
+
+        It is computed as `-max(-x, -y)`, so it is wrong where negation is: for
+        0 in an unsigned type, the least value of a signed one, and a `bool`
+        tensor with one of numbers.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            The smaller elements, in the promoted type of the two.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self.neg().maximum(other.neg()).neg()
 
     def neg(self) raises -> Tensor:
-        """Elementwise negation."""
+        """Returns the elementwise negation.
+
+        Returns:
+            A tensor of the same type: unsigned integers wrap around, and `bool`
+            elements are inverted.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var u = self.uop()
         if u.dtype().is_bool():
             return self.logical_not()
         return Tensor(u.alu1(OP_NEG))
 
     def __add__(self, rhs: Tensor) raises -> Tensor:
+        """Returns the elementwise sum; see `add()`.
+
+        Args:
+            rhs: What to add.
+
+        Returns:
+            The sum in the promoted type of the two.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_ADD, rhs)
 
     def __add__(self, rhs: Float64) raises -> Tensor:
+        """Adds a number to every element.
+
+        Args:
+            rhs: What to add.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._binary(OP_ADD, self._scalar(rhs, False))
 
     def __add__(self, rhs: Int) raises -> Tensor:
+        """Adds an integer to every element.
+
+        Args:
+            rhs: What to add.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._binary(OP_ADD, self._scalar(Float64(rhs), True))
 
     def __radd__(self, lhs: Float64) raises -> Tensor:
+        """Adds a number to every element.
+
+        Args:
+            lhs: What to add.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(lhs, False)._binary(OP_ADD, self)
 
     def __radd__(self, lhs: Int) raises -> Tensor:
+        """Adds an integer to every element.
+
+        Args:
+            lhs: What to add.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(Float64(lhs), True)._binary(OP_ADD, self)
 
     def __sub__(self, rhs: Tensor) raises -> Tensor:
+        """Returns the elementwise difference; see `sub()`.
+
+        Args:
+            rhs: What to subtract.
+
+        Returns:
+            The difference in the promoted type of the two.
+
+        Raises:
+            Error: If the shapes do not broadcast together, both tensors are
+                `bool`, or they are on different devices.
+        """
         return self._binary(OP_SUB, rhs)
 
     def __sub__(self, rhs: Float64) raises -> Tensor:
+        """Subtracts a number from every element.
+
+        Args:
+            rhs: What to subtract.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._binary(OP_SUB, self._scalar(rhs, False))
 
     def __sub__(self, rhs: Int) raises -> Tensor:
+        """Subtracts an integer from every element.
+
+        Args:
+            rhs: What to subtract.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._binary(OP_SUB, self._scalar(Float64(rhs), True))
 
     def __rsub__(self, lhs: Float64) raises -> Tensor:
+        """Subtracts every element from a number.
+
+        Args:
+            lhs: What to subtract from.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(lhs, False)._binary(OP_SUB, self)
 
     def __rsub__(self, lhs: Int) raises -> Tensor:
+        """Subtracts every element from an integer.
+
+        Args:
+            lhs: What to subtract from.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(Float64(lhs), True)._binary(OP_SUB, self)
 
     def __mul__(self, rhs: Tensor) raises -> Tensor:
+        """Returns the elementwise product; see `mul()`.
+
+        Args:
+            rhs: What to multiply by.
+
+        Returns:
+            The product in the promoted type of the two.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_MUL, rhs)
 
     def __mul__(self, rhs: Float64) raises -> Tensor:
+        """Multiplies every element by a number.
+
+        Args:
+            rhs: The factor.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._binary(OP_MUL, self._scalar(rhs, False))
 
     def __mul__(self, rhs: Int) raises -> Tensor:
+        """Multiplies every element by an integer.
+
+        Args:
+            rhs: The factor.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._binary(OP_MUL, self._scalar(Float64(rhs), True))
 
     def __rmul__(self, lhs: Float64) raises -> Tensor:
+        """Multiplies every element by a number.
+
+        Args:
+            lhs: The factor.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(lhs, False)._binary(OP_MUL, self)
 
     def __rmul__(self, lhs: Int) raises -> Tensor:
+        """Multiplies every element by an integer.
+
+        Args:
+            lhs: The factor.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(Float64(lhs), True)._binary(OP_MUL, self)
 
     def __truediv__(self, rhs: Tensor) raises -> Tensor:
+        """Returns the elementwise true quotient; see `div()`.
+
+        Args:
+            rhs: The divisor.
+
+        Returns:
+            The quotient in the promoted type of the two, or `float32` if that
+            is not a float.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self.div(rhs)
 
     def __truediv__(self, rhs: Float64) raises -> Tensor:
+        """Divides every element by a number.
+
+        Args:
+            rhs: The divisor.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.div(self._scalar(rhs, False))
 
     def __truediv__(self, rhs: Int) raises -> Tensor:
+        """Divides every element by an integer, without rounding.
+
+        Args:
+            rhs: The divisor.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.div(self._scalar(Float64(rhs), True))
 
     def __rtruediv__(self, lhs: Float64) raises -> Tensor:
+        """Divides a number by every element.
+
+        Args:
+            lhs: The dividend.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(lhs, False).div(self._in_full())
 
     def __rtruediv__(self, lhs: Int) raises -> Tensor:
+        """Divides an integer by every element, without rounding.
+
+        Args:
+            lhs: The dividend.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._scalar(Float64(lhs), True).div(self._in_full())
 
     def __floordiv__(self, rhs: Tensor) raises -> Tensor:
+        """Returns the elementwise quotient truncated toward zero; see `idiv()`.
+
+        Unlike Python's `//`, it does not round down: -7 by 2 gives -3.
+
+        Args:
+            rhs: The divisor.
+
+        Returns:
+            The quotient in the promoted type of the two.
+
+        Raises:
+            Error: If the shapes do not broadcast together, both tensors are
+                `bool`, or they are on different devices.
+        """
         return self.idiv(rhs)
 
     def __floordiv__(self, rhs: Int) raises -> Tensor:
+        """Divides every element by an integer, truncating toward zero.
+
+        Unlike Python's `//`, it does not round down: -7 by 2 gives -3.
+
+        Args:
+            rhs: The divisor. Integers divided by 0 are 0.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.idiv(self._scalar(Float64(rhs), True))
 
     def __mod__(self, rhs: Tensor) raises -> Tensor:
+        """Returns the elementwise remainder of truncating division; see
+        `mod()`.
+
+        Args:
+            rhs: The divisor.
+
+        Returns:
+            The remainder in the promoted type of the two, with the sign of this
+            tensor's element.
+
+        Raises:
+            Error: If the shapes do not broadcast together, both tensors are
+                `bool`, or they are on different devices.
+        """
         return self.mod(rhs)
 
     def __mod__(self, rhs: Int) raises -> Tensor:
+        """Returns the remainder of dividing every element by an integer,
+        truncating.
+
+        Args:
+            rhs: The divisor. For integers, the remainder of dividing by 0 is 0.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`. The
+            remainder has the sign of this tensor's element.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.mod(self._scalar(Float64(rhs), True))
 
     def __neg__(self) raises -> Tensor:
+        """Returns the elementwise negation; see `neg()`.
+
+        Returns:
+            A tensor of the same type: unsigned integers wrap around, and `bool`
+            elements are inverted.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.neg()
 
     def __matmul__(self, rhs: Tensor) raises -> Tensor:
+        """Returns the matrix product; see `dot()`.
+
+        Args:
+            rhs: The right operand.
+
+        Returns:
+            The product of the last dimension of this tensor and the
+            second-to-last of `rhs`.
+
+        Raises:
+            Error: If either tensor is a scalar, the shapes do not fit, or the
+                tensors are on different devices.
+        """
         return self.dot(rhs)
 
     def __iadd__(mut self, rhs: Tensor) raises:
+        """Points this tensor at its sum with `rhs`.
+
+        Every copy of this tensor sees the new value, and no memory is
+        overwritten. A `MiniJit` replay does not carry the new value over to the
+        next step, as it does that of `assign()`.
+
+        Args:
+            rhs: What to add. If it is larger or of a wider type, the tensor
+                takes the broadcast shape and promoted type.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         self._replace((self + rhs).uop())
 
     def __iadd__(mut self, rhs: Float64) raises:
+        """Points this tensor at its sum with a number.
+
+        Every copy of this tensor sees the new value, and no memory is
+        overwritten. A `MiniJit` replay does not carry the new value over to the
+        next step, as it does that of `assign()`.
+
+        Args:
+            rhs: What to add. An integer tensor becomes `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         self._replace((self + rhs).uop())
 
     def __isub__(mut self, rhs: Tensor) raises:
+        """Points this tensor at its difference with `rhs`.
+
+        Every copy of this tensor sees the new value, and no memory is
+        overwritten. A `MiniJit` replay does not carry the new value over to the
+        next step, as it does that of `assign()`.
+
+        Args:
+            rhs: What to subtract. If it is larger or of a wider type, the
+                tensor takes the broadcast shape and promoted type.
+
+        Raises:
+            Error: If the shapes do not broadcast together, both tensors are
+                `bool`, or they are on different devices.
+        """
         self._replace((self - rhs).uop())
 
     def __isub__(mut self, rhs: Float64) raises:
+        """Points this tensor at its difference with a number.
+
+        Every copy of this tensor sees the new value, and no memory is
+        overwritten. A `MiniJit` replay does not carry the new value over to the
+        next step, as it does that of `assign()`.
+
+        Args:
+            rhs: What to subtract. An integer tensor becomes `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         self._replace((self - rhs).uop())
 
     def __imul__(mut self, rhs: Tensor) raises:
+        """Points this tensor at its product with `rhs`.
+
+        Every copy of this tensor sees the new value, and no memory is
+        overwritten. A `MiniJit` replay does not carry the new value over to the
+        next step, as it does that of `assign()`.
+
+        Args:
+            rhs: What to multiply by. If it is larger or of a wider type, the
+                tensor takes the broadcast shape and promoted type.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         self._replace((self * rhs).uop())
 
     def __imul__(mut self, rhs: Float64) raises:
+        """Points this tensor at its product with a number.
+
+        Every copy of this tensor sees the new value, and no memory is
+        overwritten. A `MiniJit` replay does not carry the new value over to the
+        next step, as it does that of `assign()`.
+
+        Args:
+            rhs: The factor. An integer tensor becomes `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         self._replace((self * rhs).uop())
 
     def __pow__(self, e: Float64) raises -> Tensor:
+        """Raises every element to a constant power; see `pow()`.
+
+        Args:
+            e: The exponent.
+
+        Returns:
+            The powers. Integers stay integers for exponents 0 to 3, and give
+            `float32` for others.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.pow(e)
 
     def __pow__(self, e: Int) raises -> Tensor:
+        """Raises every element to a constant power; see `pow()`.
+
+        Args:
+            e: The exponent.
+
+        Returns:
+            The powers. Integers stay integers for exponents 0 to 3, and give
+            `float32` for others.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.pow(Float64(e))
 
     def __pow__(self, e: Tensor) raises -> Tensor:
+        """Raises every element to the power of that of `e`; see `pow()`.
+
+        Args:
+            e: The exponents.
+
+        Returns:
+            The powers, of a float type.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self.pow(e)
 
     def pow(self, e: Float64) raises -> Tensor:
         """Raises every element to the constant power `e`.
 
-        Small integer powers multiply, and `0.5`, `-0.5`, and `-1` use
-        `sqrt` and `reciprocal`, as in tinygrad.
+        Small integer powers multiply, and `0.5`, `-0.5`, and `-1` use `sqrt`
+        and `reciprocal`, as in tinygrad.
+
+        Args:
+            e: The exponent.
+
+        Returns:
+            The powers. Integers stay integers for exponents 0 to 3, and give
+            `float32` for others.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
         """
         if e == 0.0:
             return self.ones_like()
         if e == 1.0:
             return self
         var x = self._in_full()
-        if e == 2.0:
-            return x * x
-        if e == 3.0:
-            return x * x * x
-        if e == 0.5:
-            return x.sqrt()
-        if e == -0.5:
-            return x.rsqrt()
-        if e == -1.0:
-            return x.reciprocal()
-        if e == -2.0:
-            return (x * x).reciprocal()
+        match e:
+            case 2.0:
+                return x * x
+            case 3.0:
+                return x * x * x
+            case 0.5:
+                return x.sqrt()
+            case -0.5:
+                return x.rsqrt()
+            case -1.0:
+                return x.reciprocal()
+            case -2.0:
+                return (x * x).reciprocal()
+            case _:
+                pass
         if not x.dtype().is_float():
             x = x.cast(DT.default_float)
         return x._binary(OP_POW, x._scalar(e, False))
 
     def pow(self, e: Tensor) raises -> Tensor:
-        """Elementwise power, with broadcasting; computed in floating
-        point."""
+        """Raises every element to the power of that of `e`, with broadcasting.
+
+        Args:
+            e: The exponents.
+
+        Returns:
+            The powers in the promoted type of the two, or `float32` if that is
+            not a float.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         var x = self._in_full()
         var y = e._in_full()
         if not promote(x.dtype(), y.dtype()).is_float():
@@ -1193,61 +2157,236 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- comparison and logic
 
     def lt(self, other: Tensor) raises -> Tensor:
-        """Elementwise `self < other`, a `bool` tensor."""
+        """Compares elementwise, `self < other`, with broadcasting.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_CMPLT, other)
 
     def gt(self, other: Tensor) raises -> Tensor:
-        """Elementwise `self > other`, a `bool` tensor."""
+        """Compares elementwise, `self > other`, with broadcasting.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return other._binary(OP_CMPLT, self)
 
     def le(self, other: Tensor) raises -> Tensor:
-        """Elementwise `self <= other`, a `bool` tensor."""
+        """Compares elementwise, `self <= other`, with broadcasting.
+
+        It is computed as `not self > other`, so it is true where either element
+        is NaN, as in tinygrad.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self.gt(other).logical_not()
 
     def ge(self, other: Tensor) raises -> Tensor:
-        """Elementwise `self >= other`, a `bool` tensor."""
+        """Compares elementwise, `self >= other`, with broadcasting.
+
+        It is computed as `not self < other`, so it is true where either element
+        is NaN, as in tinygrad.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self.lt(other).logical_not()
 
     def eq(self, other: Tensor) raises -> Tensor:
-        """Elementwise `self == other`, a `bool` tensor."""
+        """Compares elementwise, `self == other`, with broadcasting.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_CMPEQ, other)
 
     def ne(self, other: Tensor) raises -> Tensor:
-        """Elementwise `self != other`, a `bool` tensor."""
+        """Compares elementwise, `self != other`, with broadcasting.
+
+        Args:
+            other: What to compare with.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self._binary(OP_CMPNE, other)
 
     def lt(self, other: Float64) raises -> Tensor:
+        """Compares every element with a number, `self < other`.
+
+        Args:
+            other: What to compare with. Integers are compared as `float32`.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.lt(self._scalar(other, False))
 
     def gt(self, other: Float64) raises -> Tensor:
+        """Compares every element with a number, `self > other`.
+
+        Args:
+            other: What to compare with. Integers are compared as `float32`.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.gt(self._scalar(other, False))
 
     def le(self, other: Float64) raises -> Tensor:
+        """Compares every element with a number, `self <= other`.
+
+        Args:
+            other: What to compare with. Integers are compared as `float32`.
+
+        Returns:
+            A `bool` tensor, true also where the element is NaN.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.le(self._scalar(other, False))
 
     def ge(self, other: Float64) raises -> Tensor:
+        """Compares every element with a number, `self >= other`.
+
+        Args:
+            other: What to compare with. Integers are compared as `float32`.
+
+        Returns:
+            A `bool` tensor, true also where the element is NaN.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.ge(self._scalar(other, False))
 
     def eq(self, other: Float64) raises -> Tensor:
+        """Compares every element with a number, `self == other`.
+
+        Args:
+            other: What to compare with. Integers are compared as `float32`.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.eq(self._scalar(other, False))
 
     def ne(self, other: Float64) raises -> Tensor:
+        """Compares every element with a number, `self != other`.
+
+        Args:
+            other: What to compare with. Integers are compared as `float32`.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.ne(self._scalar(other, False))
 
     def logical_not(self) raises -> Tensor:
-        """Elementwise `not`: true where the element is zero."""
+        """Returns whether each element is zero.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var u = self.uop()
         if u.dtype().is_bool():
             return Tensor(u.alu2(OP_XOR, u.const_like(1.0)))
         return Tensor(u.alu2(OP_CMPEQ, u.const_like(0.0)))
 
     def bool(self) raises -> Tensor:
-        """True where the element is nonzero."""
+        """Returns whether each element is nonzero.
+
+        The elements of a constant (`full()`) are truncated first, so 0.5 gives
+        false there.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.cast(DT.bool)
 
     def where(self, a: Tensor, b: Tensor) raises -> Tensor:
-        """Selects from `a` where this tensor is true (nonzero) and from
-        `b` elsewhere, broadcasting all three."""
+        """Selects from `a` where this tensor is true (nonzero) and from `b`
+        elsewhere, broadcasting all three.
+
+        Args:
+            a: What to take where this tensor is true.
+            b: What to take where it is not.
+
+        Returns:
+            The selected elements, in the promoted type of `a` and `b`.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         var c = self.uop().cast(DT.bool)
         var x = a.uop()
         var y = b.uop()
@@ -1262,82 +2401,243 @@ struct Tensor(ImplicitlyCopyable, Writable):
         )
 
     def where(self, a: Tensor, b: Float64) raises -> Tensor:
+        """Selects from `a` where this tensor is true (nonzero), and a number
+        elsewhere.
+
+        Args:
+            a: What to take where this tensor is true.
+            b: What to take where it is not.
+
+        Returns:
+            The selected elements, in the type of `a` if that is a float, else
+            `float32`.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self.where(a, a._scalar(b, False))
 
     def where(self, a: Float64, b: Tensor) raises -> Tensor:
+        """Selects a number where this tensor is true (nonzero), and from `b`
+        elsewhere.
+
+        Args:
+            a: What to take where this tensor is true.
+            b: What to take where it is not.
+
+        Returns:
+            The selected elements, in the type of `b` if that is a float, else
+            `float32`.
+
+        Raises:
+            Error: If the shapes do not broadcast together, or the tensors are
+                on different devices.
+        """
         return self.where(b._scalar(a, False), b)
 
     def where(self, a: Float64, b: Float64) raises -> Tensor:
+        """Selects one number where this tensor is true (nonzero), and another
+        elsewhere.
+
+        Args:
+            a: What to take where this tensor is true.
+            b: What to take where it is not.
+
+        Returns:
+            A `float32` tensor of this one's shape.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.where(Tensor(a), Tensor(b))
 
     # ---- math
 
     def cast(self, dtype: DT) -> Tensor:
-        """Converts the elements to `dtype`."""
+        """Converts the elements to `dtype`.
+
+        Floats become integers by truncation.
+
+        Args:
+            dtype: The element type of the result.
+
+        Returns:
+            This tensor if it is of that type already, else a new one.
+        """
         if self.dtype() == dtype:
             return self
         return Tensor(self.uop().cast(dtype))
 
     def float(self) -> Tensor:
-        """Converts the elements to `float32`."""
+        """Converts the elements to `float32`.
+
+        Returns:
+            This tensor if it is of that type already, else a new one.
+        """
         return self.cast(DT.float32)
 
     def half(self) -> Tensor:
-        """Converts the elements to `float16`."""
+        """Converts the elements to `float16`.
+
+        Returns:
+            This tensor if it is of that type already, else a new one.
+        """
         return self.cast(DT.float16)
 
     def int(self) -> Tensor:
-        """Converts the elements to `int32`, truncating."""
+        """Converts the elements to `int32`, truncating.
+
+        Returns:
+            This tensor if it is of that type already, else a new one.
+        """
         return self.cast(DT.int32)
 
     def exp(self) raises -> Tensor:
-        """Elementwise `e ** x`."""
+        """Returns `e ** x` for every element `x`.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._in_full()._unary(OP_EXP)
 
     def log(self) raises -> Tensor:
-        """Elementwise natural logarithm."""
+        """Returns the natural logarithm of every element.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._in_full()._unary(OP_LOG)
 
     def sqrt(self) raises -> Tensor:
-        """Elementwise square root."""
+        """Returns the square root of every element.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._unary(OP_SQRT)
 
     def rsqrt(self) raises -> Tensor:
-        """Elementwise `1 / sqrt(x)`."""
+        """Returns `1 / sqrt(x)` for every element `x`.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._in_full()._unary(OP_SQRT).reciprocal()
 
     def reciprocal(self) raises -> Tensor:
-        """Elementwise `1 / x`."""
+        """Returns `1 / x` for every element `x`.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._in_full()._unary(OP_RECIP)
 
     def sin(self) raises -> Tensor:
-        """Elementwise sine."""
+        """Returns the sine of every element, in radians.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self._unary(OP_SIN)
 
     def cos(self) raises -> Tensor:
-        """Elementwise cosine."""
+        """Returns the cosine of every element, in radians.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return (pi / 2.0 - self).sin()
 
     def tan(self) raises -> Tensor:
-        """Elementwise tangent."""
+        """Returns the tangent of every element, in radians.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var x = self._in_full()
         return x.sin() / x.cos()
 
     def trunc(self) raises -> Tensor:
-        """Rounds every element toward zero."""
+        """Rounds every element toward zero.
+
+        Returns:
+            A tensor of the same type: this tensor itself if it is not of
+            floats.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         if not self.dtype().is_float():
             return self
         return self._unary(OP_TRUNC)
 
     def floor(self) raises -> Tensor:
-        """Rounds every element down."""
+        """Rounds every element down.
+
+        Returns:
+            A tensor of the same type: this tensor itself if it is not of
+            floats.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         if not self.dtype().is_float():
             return self
         var b = self.trunc()
         return self.lt(b).where(b - 1.0, b)
 
     def round(self) raises -> Tensor:
-        """Rounds every element to the nearest integer, ties to even."""
+        """Rounds every element to the nearest integer, ties to even.
+
+        Returns:
+            A tensor of the same type: this tensor itself if it is not of
+            floats.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         if not self.dtype().is_float():
             return self
         var b = self.floor()
@@ -1347,50 +2647,141 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return up.where(b + 1.0, b)
 
     def logical_and(self, other: Tensor) raises -> Tensor:
-        """Elementwise `and` of truth values."""
+        """Returns whether both elements are nonzero, elementwise.
+
+        Args:
+            other: The right operand, of this tensor's shape.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes differ (they are not broadcast), or the tensors
+                are on different devices.
+        """
         return Tensor(self.bool().uop().alu2(OP_AND, other.bool().uop()))
 
     def logical_or(self, other: Tensor) raises -> Tensor:
-        """Elementwise `or` of truth values."""
+        """Returns whether either element is nonzero, elementwise.
+
+        Args:
+            other: The right operand, of this tensor's shape.
+
+        Returns:
+            A `bool` tensor.
+
+        Raises:
+            Error: If the shapes differ (they are not broadcast), or the tensors
+                are on different devices.
+        """
         return Tensor(self.bool().uop().alu2(OP_OR, other.bool().uop()))
 
     def ceil(self) raises -> Tensor:
-        """Rounds every element up."""
+        """Rounds every element up.
+
+        Returns:
+            A tensor of the same type: this tensor itself if it is not of
+            floats.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         if not self.dtype().is_float():
             return self
         var b = self.trunc()
         return self.gt(b).where(b + 1.0, b)
 
     def square(self) raises -> Tensor:
-        """Elementwise `x * x`."""
+        """Returns `x * x` for every element `x`.
+
+        Returns:
+            A tensor of the same type, but where `autocast` is on 16-bit floats
+            give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var x = self._in_full()
         return x * x
 
     def abs(self) raises -> Tensor:
-        """Elementwise absolute value."""
+        """Returns the absolute value of every element.
+
+        Returns:
+            A tensor of the same type.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.lt(0.0).where(self.neg(), self)
 
     def sign(self) raises -> Tensor:
-        """Elementwise sign: -1, 0, or 1."""
+        """Returns the sign of every element.
+
+        Returns:
+            A tensor of the same type holding -1, 0, or 1.
+
+        Raises:
+            Error: If the tensor is `bool`.
+        """
         return self.gt(0.0).cast(self.dtype()) - self.lt(0.0).cast(self.dtype())
 
     def relu(self) raises -> Tensor:
-        """Elementwise `max(x, 0)`."""
+        """Returns `max(x, 0)` for every element `x`.
+
+        Returns:
+            A tensor of this one's type, or `int32` if that is `bool`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.maximum(self._scalar(0.0, True))
 
     def sigmoid(self) raises -> Tensor:
-        """Elementwise logistic function `1 / (1 + exp(-x))`."""
+        """Returns the logistic function `1 / (1 + exp(-x))` of every element.
+
+        Convert `bool` and unsigned tensors to a float first: `-x` is computed
+        in their type.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var y = (1.0 + self.neg().exp()).reciprocal()
         return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def tanh(self) raises -> Tensor:
-        """Elementwise hyperbolic tangent."""
+        """Returns the hyperbolic tangent of every element.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var x = self._in_full()
         var y = 2.0 * (2.0 * x).sigmoid() - 1.0
         return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def gelu(self) raises -> Tensor:
-        """The Gaussian error linear unit (tanh approximation)."""
+        """Returns the Gaussian error linear unit of every element, by its tanh
+        approximation.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         # The gradient builds the gate again from `x` (`_gelu_slope`), so
         # that `x` is all the backward pass needs kept. `detach` makes this
         # gate's nodes different from those: a node that both passes read
@@ -1416,22 +2807,72 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return gate + t + t * self * self * (3.0 * _GELU_CUBIC)
 
     def silu(self) raises -> Tensor:
-        """The sigmoid linear unit `x * sigmoid(x)` (swish)."""
+        """Returns the sigmoid linear unit `x * sigmoid(x)` (swish) of every
+        element.
+
+        Convert `bool` and unsigned tensors to a float first: `-x` is computed
+        in their type.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var x = self._in_full()
         var y = x * x.sigmoid()
         return y.cast(self.dtype()) if self.dtype().is_half() else y
 
     def leaky_relu(self, neg_slope: Float64 = 0.01) raises -> Tensor:
-        """`x` where positive, `neg_slope * x` elsewhere."""
+        """Returns `x` for every element that is not negative, `neg_slope * x`
+        for the others.
+
+        Args:
+            neg_slope: The slope for negative elements (defaults to 0.01).
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.lt(0.0).where(self * neg_slope, self)
 
     def softplus(self, beta: Float64 = 1.0) raises -> Tensor:
-        """Elementwise `log(1 + exp(beta * x)) / beta`."""
+        """Returns `log(1 + exp(beta * x)) / beta` for every element `x`.
+
+        Args:
+            beta: How sharply the function bends at 0, itself not 0 (defaults to
+                1).
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var x = self._in_full()
         return (1.0 + (x * beta).exp()).log() * (1.0 / beta)
 
     def clip(self, lo: Float64, hi: Float64) raises -> Tensor:
-        """Limits every element to [`lo`, `hi`]."""
+        """Limits every element to [`lo`, `hi`].
+
+        Args:
+            lo: The least value.
+            hi: The greatest value. Every element becomes `hi` if it is less
+                than `lo`.
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.maximum(self._scalar(lo, False)).minimum(
             self._scalar(hi, False)
         )
@@ -1447,8 +2888,19 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return a
 
     def reshape(self, shape: List[Int]) raises -> Tensor:
-        """Reinterprets the elements as `shape`; one entry may be -1 and
-        is inferred."""
+        """Reinterprets the elements, in row-major order, as another shape.
+
+        Args:
+            shape: The size of each dimension. One of them may be -1 and is
+                inferred.
+
+        Returns:
+            A tensor of the new shape.
+
+        Raises:
+            Error: If the number of elements differs, more than one size is -1,
+                or one is less than that.
+        """
         var sh = shape.copy()
         var known = 1
         var infer = -1
@@ -1466,10 +2918,37 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().reshape(sh))
 
     def reshape(self, *shape: Int) raises -> Tensor:
+        """Reinterprets the elements, in row-major order, as another shape.
+
+        Args:
+            shape: The size of each dimension. One of them may be -1 and is
+                inferred.
+
+        Returns:
+            A tensor of the new shape.
+
+        Raises:
+            Error: If the number of elements differs, more than one size is -1,
+                or one is less than that.
+        """
         return self.reshape(_list(shape))
 
     def flatten(self, start: Int = 0, end: Int = -1) raises -> Tensor:
-        """Merges dimensions `start` through `end` into one."""
+        """Merges dimensions `start` through `end` into one.
+
+        Args:
+            start: The first dimension to merge (defaults to 0).
+            end: The last dimension to merge (defaults to -1, the last there
+                is).
+
+        Returns:
+            A tensor of the same elements. A scalar gives one dimension of size
+            1.
+
+        Raises:
+            Error: If `start` or `end` is out of range for a tensor that is not
+                a scalar.
+        """
         if self.ndim() == 0:
             return self.reshape(1)
         var s = self._axis(start)
@@ -1487,7 +2966,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().reshape(out))
 
     def unsqueeze(self, dim: Int) raises -> Tensor:
-        """Inserts a size-1 dimension at `dim`."""
+        """Inserts a dimension of size 1 at `dim`.
+
+        Args:
+            dim: Its place in the result; -1 is the last.
+
+        Returns:
+            A tensor of one more dimension.
+
+        Raises:
+            Error: If `dim` is out of range for the result.
+        """
         var n = self.ndim()
         var d = dim + n + 1 if dim < 0 else dim
         if d < 0 or d > n:
@@ -1497,7 +2986,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().reshape(shape))
 
     def squeeze(self, dim: Int) raises -> Tensor:
-        """Removes dimension `dim` if its size is 1."""
+        """Removes dimension `dim` if its size is 1.
+
+        Args:
+            dim: The dimension; negative counts from the end.
+
+        Returns:
+            A tensor of one dimension less, or this one if the size is not 1.
+
+        Raises:
+            Error: If `dim` is out of range.
+        """
         var d = self._axis(dim)
         var shape = self.shape()
         if shape[d] != 1:
@@ -1506,7 +3005,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().reshape(shape))
 
     def squeeze(self) raises -> Tensor:
-        """Removes every size-1 dimension."""
+        """Removes every dimension of size 1.
+
+        Returns:
+            A tensor of the same elements.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var out = List[Int]()
         for s in self.shape():
             if s != 1:
@@ -1514,18 +3021,51 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().reshape(out))
 
     def permute(self, axes: List[Int]) raises -> Tensor:
-        """Reorders dimensions: dimension `i` of the result is
-        `axes[i]`."""
+        """Reorders the dimensions.
+
+        Args:
+            axes: Every dimension once: dimension `i` of the result is
+                `axes[i]`. Negative ones count from the end.
+
+        Returns:
+            A tensor of the same elements, rearranged.
+
+        Raises:
+            Error: If `axes` does not hold every dimension once.
+        """
         var a = List[Int]()
         for x in axes:
             a.append(self._axis(x))
         return Tensor(self.uop().permute(a))
 
     def permute(self, *axes: Int) raises -> Tensor:
+        """Reorders the dimensions.
+
+        Args:
+            axes: Every dimension once: dimension `i` of the result is
+                `axes[i]`. Negative ones count from the end.
+
+        Returns:
+            A tensor of the same elements, rearranged.
+
+        Raises:
+            Error: If `axes` does not hold every dimension once.
+        """
         return self.permute(_list(axes))
 
     def transpose(self, dim0: Int = 1, dim1: Int = 0) raises -> Tensor:
-        """Swaps two dimensions."""
+        """Swaps two dimensions.
+
+        Args:
+            dim0: A dimension; negative counts from the end (defaults to 1).
+            dim1: The one to swap it with (defaults to 0).
+
+        Returns:
+            A tensor of the same elements, rearranged.
+
+        Raises:
+            Error: If either dimension is out of range.
+        """
         var a = self._axis(dim0)
         var b = self._axis(dim1)
         var axes = List[Int]()
@@ -1536,7 +3076,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().permute(axes))
 
     def T(self) raises -> Tensor:
-        """The transpose: dimensions in reverse order."""
+        """Reverses the order of the dimensions, which transposes a matrix.
+
+        Returns:
+            A tensor of the same elements, rearranged.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         var axes = List[Int]()
         var n = self.ndim()
         for d in range(n):
@@ -1544,7 +3092,19 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().permute(axes))
 
     def expand(self, shape: List[Int]) raises -> Tensor:
-        """Broadcasts to `shape`; an entry of -1 keeps that dimension."""
+        """Broadcasts to another shape: repeats dimensions of size 1, and adds
+        leading ones.
+
+        Args:
+            shape: The size of each dimension; -1 keeps that dimension.
+
+        Returns:
+            A tensor of the new shape.
+
+        Raises:
+            Error: If a dimension changes whose size is not 1, there are fewer
+                than before, or a new one is -1.
+        """
         var mine = self.shape()
         var sh = shape.copy()
         var lead = len(sh) - len(mine)
@@ -1556,21 +3116,69 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().broadcast_to(sh))
 
     def expand(self, *shape: Int) raises -> Tensor:
+        """Broadcasts to another shape: repeats dimensions of size 1, and adds
+        leading ones.
+
+        Args:
+            shape: The size of each dimension; -1 keeps that dimension.
+
+        Returns:
+            A tensor of the new shape.
+
+        Raises:
+            Error: If a dimension changes whose size is not 1, there are fewer
+                than before, or a new one is -1.
+        """
         return self.expand(_list(shape))
 
     def pad(self, padding: List[Int]) raises -> Tensor:
-        """Pads with zeros. `padding` holds `(before, after)` for each
-        dimension in order, flattened."""
+        """Pads with zeros.
+
+        Args:
+            padding: How many go before and after, `(before, after)` for each
+                dimension in order, flattened.
+
+        Returns:
+            A tensor larger by the padding.
+
+        Raises:
+            Error: If there are not two numbers for each dimension, or one is
+                negative.
+        """
         return Tensor(self.uop().pad(padding))
 
     def shrink(self, bounds: List[Int]) raises -> Tensor:
-        """Keeps `[lo, hi)` of each dimension. `bounds` holds `(lo, hi)`
-        for each dimension in order, flattened."""
+        """Keeps a range of the indices of each dimension.
+
+        Args:
+            bounds: The ranges `[lo, hi)`, as `(lo, hi)` for each dimension in
+                order, flattened.
+
+        Returns:
+            A tensor of the elements within all ranges.
+
+        Raises:
+            Error: If there are not two numbers for each dimension, or a range
+                is out of bounds or ends before it starts.
+        """
         return Tensor(self.uop().shrink(bounds))
 
     def slice(self, dim: Int, start: Int, end: Int) raises -> Tensor:
-        """Keeps indices `[start, end)` of dimension `dim`; negative
-        bounds count from the end."""
+        """Keeps a range of the indices of dimension `dim`.
+
+        Args:
+            dim: The dimension; negative counts from the end.
+            start: The first index kept; negative counts from the end.
+            end: The end of the range, which is not included; negative counts
+                from the end. One past the size is cut to it.
+
+        Returns:
+            A tensor of the elements within the range.
+
+        Raises:
+            Error: If `dim` is out of range, or the range starts out of bounds
+                or after it ends.
+        """
         var d = self._axis(dim)
         var shape = self.shape()
         var lo = start + shape[d] if start < 0 else start
@@ -1583,7 +3191,18 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().shrink(arg))
 
     def select(self, dim: Int, index: Int) raises -> Tensor:
-        """Index `index` of dimension `dim`, dropping the dimension."""
+        """Takes one index of dimension `dim`, dropping the dimension.
+
+        Args:
+            dim: The dimension; negative counts from the end.
+            index: The index; negative counts from the end.
+
+        Returns:
+            A tensor of one dimension less.
+
+        Raises:
+            Error: If `dim` or `index` is out of range.
+        """
         var d = self._axis(dim)
         var shape = self.shape()
         var i = index + shape[d] if index < 0 else index
@@ -1594,22 +3213,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return s.reshape(shape)
 
     def gather(self, dim: Int, index: Tensor) raises -> Tensor:
-        """The elements at `index` along dimension `dim`:
-        `out[i][j] = self[index[i][j]][j]` for a matrix and `dim` 0.
+        """Takes the elements at `index` along dimension `dim`.
+
+        For a matrix and `dim` 0 it is `out[i][j] = self[index[i][j]][j]`.
 
         Args:
-            dim: The dimension the indices are for; negative counts from
-                the end.
-            index: The indices, of an integer type, with as many
-                dimensions as this tensor. In the dimensions other than
-                `dim` it can be smaller, and then reads the first ones.
+            dim: The dimension the indices are for; negative counts from the
+                end.
+            index: The indices, of an integer type, with as many dimensions as
+                this tensor. In the dimensions other than `dim` it can be
+                smaller, and then reads the first ones.
 
         Returns:
-            A tensor of the shape of `index`. Realizing it raises an error
-            if an index is negative or past the end.
+            A tensor of the shape of `index`. Realizing it raises an error if an
+            index is negative or past the end.
 
         Raises:
-            If the shapes do not fit, or the indices are not integers.
+            Error: If the shapes do not fit, `dim` is out of range, the indices
+                are not integers, or the tensors are on different devices.
         """
         var d = self._axis(dim)
         var shape = self.shape()
@@ -1631,24 +3252,22 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(self.uop().shrink(keep).gather(d, index.uop()))
 
     def take_rows(self, rows: Tensor) raises -> Tensor:
-        """The given indices of dimension 0: an embedding lookup. The
-        gradient reaches this tensor, and adds up over an index that
-        occurs more than once.
+        """Takes the given indices of dimension 0: an embedding lookup.
 
-        `t[rows]` does the same and lets negative indices count from the
-        end.
+        The gradient reaches this tensor, and adds up over an index that occurs
+        more than once. `t[rows]` does the same and lets negative indices count
+        from the end.
 
         Args:
-            rows: Indices into dimension 0, of an integer type and any
-                shape.
+            rows: Indices into dimension 0, of an integer type and any shape.
 
         Returns:
-            A tensor of shape `(rows.shape()..., shape()[1:]...)`.
-            Realizing it raises an error if an index is negative or past
-            the end.
+            A tensor of shape `(rows.shape()..., shape()[1:]...)`. Realizing it
+            raises an error if an index is negative or past the end.
 
         Raises:
-            If this tensor is a scalar, or the indices are not integers.
+            Error: If this tensor is a scalar, the indices are not integers, or
+                the tensors are on different devices.
         """
         var shape = self.shape()
         if len(shape) == 0:
@@ -1666,18 +3285,20 @@ struct Tensor(ImplicitlyCopyable, Writable):
         )
 
     def take_rows(self, rows: List[Int]) raises -> Tensor:
-        """The given indices of dimension 0; see the overload taking a
-        tensor of indices, which a `MiniJit` can replay with new indices.
-        This one cannot be captured.
+        """Takes the given indices of dimension 0.
+
+        See the overload taking a tensor of indices, which a `MiniJit` can
+        replay with new indices. This one cannot be captured.
 
         Args:
             rows: Indices into dimension 0.
 
         Returns:
-            A tensor of shape `(len(rows), shape()[1:]...)`.
+            A tensor of shape `(len(rows), shape()[1:]...)`. Realizing it raises
+            an error if an index is negative or past the end.
 
         Raises:
-            If this tensor is a scalar, or a `MiniJit` is capturing.
+            Error: If this tensor is a scalar, or a `MiniJit` is capturing.
         """
         if runtime()[].recording:
             raise Error(
@@ -1694,30 +3315,32 @@ struct Tensor(ImplicitlyCopyable, Writable):
         reduce: String,
         include_self: Bool = True,
     ) raises -> Tensor:
-        """Adds elements of `src` to this tensor's at `index` along
-        dimension `dim`: `out[index[i][j]][j] += src[i][j]` for a matrix
-        and `dim` 0. An index can occur more than once.
+        """Adds elements of `src` to this tensor's at `index` along dimension
+        `dim`.
+
+        For a matrix and `dim` 0 it is `out[index[i][j]][j] += src[i][j]`. An
+        index can occur more than once.
 
         Args:
-            dim: The dimension the indices are for; negative counts from
-                the end.
-            index: The indices, of an integer type, with as many
-                dimensions as this tensor, and no larger than it in the
-                dimensions other than `dim`.
-            src: What to add, of this tensor's type, and at least as large
-                as `index` in every dimension; the rest is not used.
-            reduce: How to combine elements: `"sum"`, the only one there
-                is.
-            include_self: Whether elements that something is added to
-                start from this tensor's value, rather than from zero.
+            dim: The dimension the indices are for; negative counts from the
+                end.
+            index: The indices, of an integer type, with as many dimensions as
+                this tensor, and no larger than it in the dimensions other than
+                `dim`.
+            src: What to add, of this tensor's type, and at least as large as
+                `index` in every dimension; the rest is not used.
+            reduce: How to combine elements: `"sum"`, the only one there is.
+            include_self: Whether elements that something is added to start from
+                this tensor's value, rather than from zero (defaults to true).
 
         Returns:
-            A tensor of this one's shape. Realizing it raises an error if
-            an index is negative or past the end.
+            A tensor of this one's shape. Realizing it raises an error if an
+            index is negative or past the end.
 
         Raises:
-            If the shapes do not fit, the types differ, the indices are
-            not integers, or `reduce` is not `"sum"`.
+            Error: If the shapes do not fit, `dim` is out of range, the types
+                differ or are `bool`, the indices are not integers, `reduce` is
+                not `"sum"`, or the tensors are on different devices.
         """
         if reduce != "sum":
             raise Error(t"scatter_reduce(): '{reduce}' is not supported")
@@ -1760,26 +3383,40 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return count.gt(0).where(added, self)
 
     def __getitem__(self, *index: Int) raises -> Tensor:
-        """Indexes the leading dimensions, dropping them."""
+        """Indexes the leading dimensions, dropping them.
+
+        Args:
+            index: One index for each dimension, from the first on; negative
+                ones count from the end.
+
+        Returns:
+            A tensor of the dimensions that are left.
+
+        Raises:
+            Error: If an index is out of range, or there are more indices than
+                dimensions.
+        """
         var out = self
         for i in index:
             out = out.select(0, i)
         return out
 
     def __getitem__(self, index: Tensor) raises -> Tensor:
-        """The given indices of dimension 0, negative ones counting from
-        the end: `take_rows` for indices of either sign.
+        """Takes the given indices of dimension 0, negative ones counting from
+        the end.
+
+        It is `take_rows()` for indices of either sign.
 
         Args:
-            index: Indices into dimension 0, of an integer type and any
-                shape.
+            index: Indices into dimension 0, of an integer type and any shape.
 
         Returns:
-            A tensor of shape `(index.shape()..., shape()[1:]...)`.
-            Realizing it raises an error if an index is out of range.
+            A tensor of shape `(index.shape()..., shape()[1:]...)`. Realizing it
+            raises an error if an index is out of range.
 
         Raises:
-            If this tensor is a scalar, or the indices are not integers.
+            Error: If this tensor is a scalar, the indices are not integers, or
+                the tensors are on different devices.
         """
         var dt = index.dtype()
         if self.ndim() == 0 or not dt.is_int() or dt.is_unsigned():
@@ -1796,18 +3433,45 @@ struct Tensor(ImplicitlyCopyable, Writable):
         )
 
     def flip(self, *axes: Int) raises -> Tensor:
-        """Reverses the given dimensions."""
+        """Reverses the order of the elements along the given dimensions.
+
+        Args:
+            axes: The dimensions; negative ones count from the end.
+
+        Returns:
+            A tensor of the same shape.
+
+        Raises:
+            Error: If a dimension is out of range.
+        """
         var flags = List[Int](length=self.ndim(), fill=0)
         for a in axes:
             flags[self._axis(a)] = 1
         return Tensor(self.uop().flip(flags))
 
     def contiguous(self) -> Tensor:
-        """Marks the tensor to be materialized in its own memory."""
+        """Marks the tensor to be materialized in its own memory.
+
+        Returns:
+            A lazy tensor of the same value that, once realized, is a buffer
+            with the elements in row-major order. It shares this tensor's node
+            if that is a buffer already.
+        """
         return Tensor(self.uop().contiguous())
 
     def repeat(self, repeats: List[Int]) raises -> Tensor:
-        """Tiles the tensor `repeats[d]` times along each dimension."""
+        """Tiles the tensor along each dimension.
+
+        Args:
+            repeats: How many times, for each dimension. If there are more
+                counts than dimensions, leading ones of size 1 are added.
+
+        Returns:
+            A tensor `repeats[d]` times as large in each dimension `d`.
+
+        Raises:
+            Error: If there are fewer counts than dimensions.
+        """
         var shape = self.shape()
         var lead = len(repeats) - len(shape)
         if lead < 0:
@@ -1828,7 +3492,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def cat(tensors: List[Tensor], dim: Int = 0) raises -> Tensor:
-        """Joins tensors along dimension `dim`."""
+        """Joins tensors along dimension `dim`.
+
+        The other dimensions should be equal, but are not checked to be: they
+        are broadcast.
+
+        Args:
+            tensors: The tensors, all of as many dimensions.
+            dim: The dimension to join along; negative counts from the end
+                (defaults to 0).
+
+        Returns:
+            A tensor of the promoted type, as large along `dim` as all together.
+
+        Raises:
+            Error: If there are no tensors, `dim` is out of range, the other
+                dimensions do not broadcast together, or the tensors are on
+                different devices.
+        """
         if len(tensors) == 0:
             raise Error("cat of no tensors")
         var d = tensors[0]._axis(dim)
@@ -1850,7 +3531,20 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     @staticmethod
     def stack(tensors: List[Tensor], dim: Int = 0) raises -> Tensor:
-        """Joins tensors along a new dimension `dim`."""
+        """Joins tensors along a new dimension.
+
+        Args:
+            tensors: The tensors, all of the same shape.
+            dim: The place of the new dimension in the result; -1 is the last
+                (defaults to 0).
+
+        Returns:
+            A tensor of the promoted type, of size `len(tensors)` along `dim`.
+
+        Raises:
+            Error: If there are no tensors, `dim` is out of range, the shapes do
+                not broadcast together, or the tensors are on different devices.
+        """
         var parts = List[Tensor]()
         for t in tensors:
             parts.append(t.unsqueeze(dim))
@@ -1883,14 +3577,43 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(r)
 
     def sum(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
-        """The sum over the given dimensions (all when none are given).
-        Narrow integers and booleans are summed as 32-bit integers, and
-        16-bit floats in `float32` and converted back, as in tinygrad, but
-        for `autocast`."""
+        """Returns the sum over the given dimensions.
+
+        Args:
+            axis: The dimensions; negative ones count from the end. None stand
+                for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The sums. Narrow integers and booleans are summed as 32-bit integers
+            and stay so. 16-bit floats are summed in `float32` and converted
+            back, as in tinygrad, except where `autocast` is on.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self.sum(_list(axis), keepdim)
 
     def sum(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
-        """The sum over `axes` (all dimensions when empty)."""
+        """Returns the sum over the given dimensions.
+
+        Args:
+            axes: The dimensions; negative ones count from the end. An empty
+                list stands for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The sums. Narrow integers and booleans are summed as 32-bit integers
+            and stay so. 16-bit floats are summed in `float32` and converted
+            back, as in tinygrad, except where `autocast` is on.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         var x = self.cast(sum_acc_dtype(self.dtype()))
         var s = x._reduce(REDUCE_SUM, axes, keepdim)
         if self.dtype().is_half() and graph()[].autocast == DT.float32:
@@ -1898,19 +3621,81 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return s
 
     def max(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
-        """The maximum over the given dimensions (all when none)."""
+        """Returns the maximum over the given dimensions.
+
+        Args:
+            axis: The dimensions; negative ones count from the end. None stand
+                for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The largest elements, in this tensor's type.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self._reduce(REDUCE_MAX, _list(axis), keepdim)
 
     def max(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
-        """The maximum over `axes` (all dimensions when empty)."""
+        """Returns the maximum over the given dimensions.
+
+        Args:
+            axes: The dimensions; negative ones count from the end. An empty
+                list stands for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The largest elements, in this tensor's type.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self._reduce(REDUCE_MAX, axes, keepdim)
 
     def min(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
-        """The minimum over the given dimensions (all when none)."""
+        """Returns the minimum over the given dimensions.
+
+        It is computed as `-max(-x)`, so it is wrong where negation is: for 0 in
+        an unsigned type, and the least value of a signed one.
+
+        Args:
+            axis: The dimensions; negative ones count from the end. None stand
+                for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The smallest elements, in this tensor's type.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self.min(_list(axis), keepdim)
 
     def min(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
-        """The minimum over `axes` (all dimensions when empty)."""
+        """Returns the minimum over the given dimensions.
+
+        It is computed as `-max(-x)`, so it is wrong where negation is: for 0 in
+        an unsigned type, and the least value of a signed one.
+
+        Args:
+            axes: The dimensions; negative ones count from the end. An empty
+                list stands for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The smallest elements, in this tensor's type.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self.neg()._reduce(REDUCE_MAX, axes, keepdim).neg()
 
     def _count(self, axes: List[Int]) raises -> Int:
@@ -1928,11 +3713,41 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return c
 
     def mean(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
-        """The mean over the given dimensions (all when none)."""
+        """Returns the mean over the given dimensions.
+
+        Args:
+            axis: The dimensions; negative ones count from the end. None stand
+                for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The means, computed in `float32` for integers and 16-bit floats. The
+            latter are converted back.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self.mean(_list(axis), keepdim)
 
     def mean(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
-        """The mean over `axes` (all dimensions when empty)."""
+        """Returns the mean over the given dimensions.
+
+        Args:
+            axes: The dimensions; negative ones count from the end. An empty
+                list stands for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+
+        Returns:
+            The means, computed in `float32` for integers and 16-bit floats. The
+            latter are converted back.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         var x = self
         if not x.dtype().is_float() or x.dtype().is_half():
             x = x.cast(DT.default_float)
@@ -1944,14 +3759,47 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def `var`(
         self, *axis: Int, keepdim: Bool = False, correction: Int = 1
     ) raises -> Tensor:
-        """The variance over the given dimensions, dividing by the count
-        minus `correction`."""
+        """Returns the variance over the given dimensions.
+
+        Args:
+            axis: The dimensions; negative ones count from the end. None stand
+                for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+            correction: What to subtract from the number of elements to get the
+                divisor, which is at least 1 (defaults to 1).
+
+        Returns:
+            The variances, computed in `float32` for integers and 16-bit floats.
+            The latter are converted back.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self.`var`(_list(axis), keepdim, correction)
 
     def `var`(
         self, axes: List[Int], keepdim: Bool = False, correction: Int = 1
     ) raises -> Tensor:
-        """The variance over `axes` (all dimensions when empty)."""
+        """Returns the variance over the given dimensions.
+
+        Args:
+            axes: The dimensions; negative ones count from the end. An empty
+                list stands for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+            correction: What to subtract from the number of elements to get the
+                divisor, which is at least 1 (defaults to 1).
+
+        Returns:
+            The variances, computed in `float32` for integers and 16-bit floats.
+            The latter are converted back.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         var x = self
         if not x.dtype().is_float() or x.dtype().is_half():
             x = x.cast(DT.default_float)
@@ -1966,20 +3814,65 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def std(
         self, *axis: Int, keepdim: Bool = False, correction: Int = 1
     ) raises -> Tensor:
-        """The standard deviation over the given dimensions."""
+        """Returns the standard deviation over the given dimensions.
+
+        Args:
+            axis: The dimensions; negative ones count from the end. None stand
+                for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+            correction: What to subtract from the number of elements to get the
+                divisor, which is at least 1 (defaults to 1).
+
+        Returns:
+            The square roots of the variances, computed in `float32` for
+            integers and 16-bit floats. The latter are converted back.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         return self.std(_list(axis), keepdim, correction)
 
     def std(
         self, axes: List[Int], keepdim: Bool = False, correction: Int = 1
     ) raises -> Tensor:
-        """The standard deviation over `axes` (all dimensions when empty)."""
+        """Returns the standard deviation over the given dimensions.
+
+        Args:
+            axes: The dimensions; negative ones count from the end. An empty
+                list stands for all.
+            keepdim: Whether the dimensions stay, with size 1 (defaults to
+                false).
+            correction: What to subtract from the number of elements to get the
+                divisor, which is at least 1 (defaults to 1).
+
+        Returns:
+            The square roots of the variances, computed in `float32` for
+            integers and 16-bit floats. The latter are converted back.
+
+        Raises:
+            Error: If a dimension is out of range, or one that is reduced has
+                size 0.
+        """
         if self.dtype().is_half():
             var y = self.float().`var`(axes, keepdim, correction).sqrt()
             return y.cast(self.dtype())
         return self.`var`(axes, keepdim, correction).sqrt()
 
     def argmax(self, axis: Int = -1) raises -> Tensor:
-        """The index of the first maximum along `axis`, as `int32`."""
+        """Returns the index of the first maximum along `axis`.
+
+        Args:
+            axis: The dimension, which the result lacks; negative counts from
+                the end (defaults to -1).
+
+        Returns:
+            An `int32` tensor.
+
+        Raises:
+            Error: If `axis` is out of range or has size 0.
+        """
         var a = self._axis(axis)
         var n = self.shape()[a]
         var m = self.eq(self._reduce(REDUCE_MAX, [a], True))
@@ -1991,11 +3884,42 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return n - hit
 
     def argmin(self, axis: Int = -1) raises -> Tensor:
-        """The index of the first minimum along `axis`, as `int32`."""
+        """Returns the index of the first minimum along `axis`.
+
+        It is `argmax()` of `-x`, so it is wrong where negation is: for 0 in an
+        unsigned type, and the least value of a signed one.
+
+        Args:
+            axis: The dimension, which the result lacks; negative counts from
+                the end (defaults to -1).
+
+        Returns:
+            An `int32` tensor.
+
+        Raises:
+            Error: If `axis` is out of range or has size 0.
+        """
         return self.neg().argmax(axis)
 
     def logsumexp(self, axis: Int = -1, keepdim: Bool = False) raises -> Tensor:
-        """`log(sum(exp(x)))` along `axis`, computed stably."""
+        """Returns `log(sum(exp(x)))` along `axis`, computed stably.
+
+        Convert unsigned tensors to a float first: the maximum is subtracted in
+        their type.
+
+        Args:
+            axis: The dimension; negative counts from the end (defaults to -1).
+            keepdim: Whether the dimension stays, with size 1 (defaults to
+                false).
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: If `axis` is out of range or has size 0, or the tensor is
+                `bool`.
+        """
         var x = self._in_full()
         var m = x._reduce(REDUCE_MAX, [axis], True).detach()
         var s = (x - m).exp()._reduce(REDUCE_SUM, [axis], True).log() + m
@@ -2004,14 +3928,44 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return s.squeeze(axis)
 
     def softmax(self, axis: Int = -1) raises -> Tensor:
-        """Exponentials normalized to sum to 1 along `axis`."""
+        """Returns the exponentials normalized to sum to 1 along `axis`.
+
+        Convert unsigned tensors to a float first: the maximum is subtracted in
+        their type.
+
+        Args:
+            axis: The dimension; negative counts from the end (defaults to -1).
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: If `axis` is out of range or has size 0, or the tensor is
+                `bool`.
+        """
         var x = self._in_full()
         var m = x - x._reduce(REDUCE_MAX, [axis], True).detach()
         var e = m.exp()
         return e / e._reduce(REDUCE_SUM, [axis], True)
 
     def log_softmax(self, axis: Int = -1) raises -> Tensor:
-        """The logarithm of `softmax`, computed stably."""
+        """Returns the logarithm of `softmax()`, computed stably.
+
+        Convert unsigned tensors to a float first: the maximum is subtracted in
+        their type.
+
+        Args:
+            axis: The dimension; negative counts from the end (defaults to -1).
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: If `axis` is out of range or has size 0, or the tensor is
+                `bool`.
+        """
         var x = self._in_full()
         var m = x - x._reduce(REDUCE_MAX, [axis], True).detach()
         return m - m.exp()._reduce(REDUCE_SUM, [axis], True).log()
@@ -2019,9 +3973,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- linear algebra
 
     def dot(self, w: Tensor) raises -> Tensor:
-        """The matrix product over the last dimension of this tensor and
-        the second-to-last of `w` (the last, if `w` is a vector), with
-        broadcasting over the others."""
+        """Returns the matrix product of this tensor and `w`.
+
+        It sums over the last dimension of this tensor and the second-to-last of
+        `w` (the last, if `w` is a vector), with broadcasting over the others.
+
+        Args:
+            w: The right operand.
+
+        Returns:
+            The product in the promoted type of the two. For 16-bit floats it is
+            summed in `float32` and rounded once; narrow integers and booleans
+            give 32-bit integers. Where `autocast` is on, `float32` operands are
+            converted to its type.
+
+        Raises:
+            Error: If either tensor is a scalar, the shapes do not fit, or the
+                tensors are on different devices.
+        """
         return self._dot(w, rounded=True)
 
     def _dot(self, w: Tensor, *, rounded: Bool) raises -> Tensor:
@@ -2058,16 +4027,40 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return (x * y).sum(-1)
 
     def matmul(self, w: Tensor) raises -> Tensor:
-        """The matrix product; see `dot`."""
+        """Returns the matrix product of this tensor and `w`; see `dot()`.
+
+        Args:
+            w: The right operand.
+
+        Returns:
+            The product of the last dimension of this tensor and the
+            second-to-last of `w`.
+
+        Raises:
+            Error: If either tensor is a scalar, the shapes do not fit, or the
+                tensors are on different devices.
+        """
         return self.dot(w)
 
     def linear(
         self, weight: Tensor, bias: Optional[Tensor] = None
     ) raises -> Tensor:
-        """`self @ weight + bias`, with `weight` of shape (in, out)."""
+        """Returns `self @ weight + bias`.
+
+        Args:
+            weight: The matrix, of shape (in, out).
+            bias: One value per output, or `None` for none (the default).
+
+        Returns:
+            A tensor whose last dimension is of size `out` instead of `in`.
+
+        Raises:
+            Error: If this tensor is a scalar, the shapes do not fit, or the
+                tensors are on different devices.
+        """
         var y = self.dot(weight)
-        if bias:
-            return y + bias.value()._for_product()
+        if case .some(b) = bias:
+            return y + b._for_product()
         return y
 
     def _sum_product(
@@ -2161,23 +4154,31 @@ struct Tensor(ImplicitlyCopyable, Writable):
         dilation: Int = 1,
         padding: Int = 0,
     ) raises -> Tensor:
-        """Convolves this (batch, channels, spatial...) tensor with
-        `weight` of shape (out channels, channels / groups, kernel...).
+        """Convolves this (batch, channels, spatial...) tensor with `weight`.
 
         Works for any number of spatial dimensions. As in tinygrad, the
-        convolution is windows of the input times the broadcast weight,
-        summed; the scheduler runs that as a matrix product.
+        convolution is windows of the input times the broadcast weight, summed;
+        the scheduler runs that as a matrix product.
 
         Args:
-            weight: The filters.
-            bias: One value per output channel, or `None`.
-            groups: The number of groups the channels are split into.
-            stride: The step between windows.
-            dilation: The step between kernel elements.
-            padding: Zeros added on every side of each spatial dimension.
+            weight: The filters, of shape (out channels, channels / groups,
+                kernel...).
+            bias: One value per output channel, or `None` for none (the
+                default).
+            groups: The number of groups the channels are split into (defaults
+                to 1).
+            stride: The step between windows (defaults to 1).
+            dilation: The step between kernel elements (defaults to 1).
+            padding: Zeros added on every side of each spatial dimension
+                (defaults to 0).
 
         Returns:
             A tensor of shape (batch, out channels, out spatial...).
+
+        Raises:
+            Error: If the shapes and `groups` do not fit, a window is larger
+                than the padded input, `stride` or `dilation` is less than 1,
+                `padding` is negative, or the tensors are on different devices.
         """
         var xs = self.shape()
         var ws = weight.shape()
@@ -2246,16 +4247,32 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 input.uop(), filters.uop(), [groups, stride, dilation, padding]
             )
         )
-        if bias:
+        if case .some(b) = bias:
             var bsh: List[Int] = [1, cout]
             for _ in range(nd):
                 bsh.append(1)
-            return ret + bias.value()._for_product().reshape(bsh)
+            return ret + b._for_product().reshape(bsh)
         return ret
 
     def max_pool2d(self, kernel: Int = 2, stride: Int = -1) raises -> Tensor:
-        """The maximum over `kernel` by `kernel` windows of the last two
-        dimensions, `stride` apart (default: the kernel size)."""
+        """Returns the maximum over square windows of the last two dimensions.
+
+        Trailing input that does not fill a window is dropped.
+
+        Args:
+            kernel: The size of a window in each dimension (defaults to 2).
+            stride: The step between windows (defaults to -1, which stands for
+                `kernel`).
+
+        Returns:
+            A tensor whose last two dimensions are the windows' positions.
+
+        Raises:
+            Error: If a window is larger than the input, or `stride` is 0.
+
+        Preconditions:
+            The tensor has at least 2 dimensions.
+        """
         var s = kernel if stride < 0 else stride
         var k: List[Int] = [kernel, kernel]
         var st: List[Int] = [s, s]
@@ -2268,8 +4285,26 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(ret.uop().as_max_pool(self.uop(), kernel, s))
 
     def avg_pool2d(self, kernel: Int = 2, stride: Int = -1) raises -> Tensor:
-        """The mean over `kernel` by `kernel` windows of the last two
-        dimensions, `stride` apart (default: the kernel size)."""
+        """Returns the mean over square windows of the last two dimensions.
+
+        Trailing input that does not fill a window is dropped. Integers are
+        summed in their own type, which can overflow: convert narrow ones first.
+
+        Args:
+            kernel: The size of a window in each dimension (defaults to 2).
+            stride: The step between windows (defaults to -1, which stands for
+                `kernel`).
+
+        Returns:
+            A tensor whose last two dimensions are the windows' positions, of
+            `float32` if this one is not of floats.
+
+        Raises:
+            Error: If a window is larger than the input, or `stride` is 0.
+
+        Preconditions:
+            The tensor has at least 2 dimensions.
+        """
         var s = kernel if stride < 0 else stride
         var k: List[Int] = [kernel, kernel]
         var st: List[Int] = [s, s]
@@ -2281,10 +4316,28 @@ struct Tensor(ImplicitlyCopyable, Writable):
     def batchnorm(
         self, weight: Tensor, bias: Tensor, mean: Tensor, invstd: Tensor
     ) raises -> Tensor:
-        """`(self - mean) * invstd * weight + bias`, with the four
-        per-channel vectors broadcast along dimension 1. In the type of this
-        tensor: a 16-bit float is computed in that of the others and rounded
-        once."""
+        """Returns `(self - mean) * invstd * weight + bias`, by channels.
+
+        The four vectors hold a value for each index of dimension 1, along which
+        they are broadcast.
+
+        Args:
+            weight: The scale of each channel.
+            bias: What to add to each channel at the end.
+            mean: What to subtract from each channel first.
+            invstd: The reciprocal of each channel's standard deviation.
+
+        Returns:
+            A tensor of this one's shape. For a 16-bit float it is computed in
+            the type of the others and rounded once to this tensor's.
+
+        Raises:
+            Error: If the vectors do not fit dimension 1, or the tensors are on
+                different devices.
+
+        Preconditions:
+            The tensor has at least 2 dimensions.
+        """
         var shape = List[Int](length=self.ndim(), fill=1)
         shape[1] = self.shape()[1]
         var x = self - mean.reshape(shape)
@@ -2300,25 +4353,30 @@ struct Tensor(ImplicitlyCopyable, Writable):
         attn_mask: Optional[Tensor] = None,
         is_causal: Bool = False,
     ) raises -> Tensor:
-        """`softmax(self @ key.T / sqrt(d) + mask) @ value`, over the last
-        two dimensions.
+        """Returns `softmax(self @ key.T / sqrt(d) + mask) @ value`, over the
+        last two dimensions.
 
-        For 16-bit floats, the scores and their softmax are in `float32`, as
-        in PyTorch. Rounded, they can make the gradient useless: where the
-        keys are nearly alike it is a small difference of large terms.
+        This tensor holds the queries, `(..., T, d)`. For 16-bit floats, the
+        scores and their softmax are in `float32`, as in PyTorch. Rounded, they
+        can make the gradient useless: where the keys are nearly alike it is a
+        small difference of large terms.
 
         Args:
             key: Keys, `(..., L, d)`.
             value: Values, `(..., L, dv)`.
-            attn_mask: A `bool` tensor (true where a query may attend to
-                a key) or a float tensor added to the scores; broadcast
-                to `(..., T, L)`.
-            is_causal: Whether query `i` attends only to keys up to
-                `i`, aligned at the end (`L - T + i`), as in a decoder
-                with a cache.
+            attn_mask: A `bool` tensor (true where a query may attend to a key)
+                or a float tensor added to the scores; broadcast to `(..., T,
+                L)`. `None` for none (the default).
+            is_causal: Whether query `i` attends only to keys up to `i`, aligned
+                at the end (`L - T + i`), as in a decoder with a cache (defaults
+                to false). It adds to `attn_mask`.
 
         Returns:
-            `(..., T, dv)`.
+            A tensor of shape `(..., T, dv)`.
+
+        Raises:
+            Error: If the shapes do not fit, or the tensors are on different
+                devices.
         """
         var d = self.shape()[self.ndim() - 1]
         var scores = self._dot(key.transpose(-1, -2), rounded=False) * (
@@ -2332,11 +4390,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 .reshape(1, l)
                 .le((self._beside(Tensor.arange(t)) + (l - t)).reshape(t, 1))
             )
-            scores = allowed.where(scores, -inf[DType.float64]())
-        if attn_mask:
-            var m = attn_mask.value()
+            scores = allowed.where(scores, -inf[.float64]())
+        if case .some(m) = attn_mask:
             if m.dtype().is_bool():
-                scores = m.where(scores, -inf[DType.float64]())
+                scores = m.where(scores, -inf[.float64]())
             else:
                 scores = scores + m
         var weights = scores.softmax(-1)
@@ -2345,7 +4402,22 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return weights.dot(value)
 
     def tril(self, diagonal: Int = 0) raises -> Tensor:
-        """Zeros above diagonal `diagonal` of the last two dimensions."""
+        """Zeros the elements above a diagonal of the last two dimensions.
+
+        Args:
+            diagonal: The diagonal: 0 for the main one (the default), positive
+                for those above it, negative for those below.
+
+        Returns:
+            A tensor of the same shape.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+
+        Preconditions:
+            The tensor has at least 2 dimensions.
+        """
         var r = self.shape()[self.ndim() - 2]
         var c = self.shape()[self.ndim() - 1]
         var keep = (
@@ -2356,7 +4428,22 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return keep.where(self, self._scalar(0.0, True))
 
     def triu(self, diagonal: Int = 0) raises -> Tensor:
-        """Zeros below diagonal `diagonal` of the last two dimensions."""
+        """Zeros the elements below a diagonal of the last two dimensions.
+
+        Args:
+            diagonal: The diagonal: 0 for the main one (the default), positive
+                for those above it, negative for those below.
+
+        Returns:
+            A tensor of the same shape.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+
+        Preconditions:
+            The tensor has at least 2 dimensions.
+        """
         var r = self.shape()[self.ndim() - 2]
         var c = self.shape()[self.ndim() - 1]
         var keep = (
@@ -2369,13 +4456,41 @@ struct Tensor(ImplicitlyCopyable, Writable):
     # ---- functional
 
     def one_hot(self, num_classes: Int) raises -> Tensor:
-        """A new last dimension of size `num_classes` holding 1 at each
-        element's index and 0 elsewhere, as `bool`."""
+        """Encodes each element, an index, as a vector that is 1 there and 0
+        elsewhere.
+
+        Args:
+            num_classes: The size of the vectors.
+
+        Returns:
+            A `bool` tensor with the vectors in a new last dimension. That of an
+            index out of range is all zeros.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         return self.unsqueeze(-1).eq(self._beside(Tensor.arange(num_classes)))
 
     def sparse_categorical_crossentropy(self, target: Tensor) raises -> Tensor:
-        """The mean cross-entropy between these logits (classes along the
-        last dimension) and integer class labels `target`."""
+        """Returns the mean cross-entropy between these logits and class labels.
+
+        A label out of range adds 0 to the sum, but still counts in the mean.
+
+        Args:
+            target: The labels: integers, of this tensor's shape without the
+                last dimension, along which the classes are.
+
+        Returns:
+            A scalar.
+
+        Raises:
+            Error: If the shapes do not fit, there are no classes, the logits
+                are `bool`, or the tensors are on different devices.
+
+        Preconditions:
+            This tensor is not a scalar.
+        """
         var classes = self.shape()[self.ndim() - 1]
         var logp = self.log_softmax(-1)
         var y = target.one_hot(classes)
@@ -2383,28 +4498,65 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return picked.sum().neg() * (1.0 / Float64(target.numel()))
 
     def dropout(self, p: Float64 = 0.5) raises -> Tensor:
-        """In training mode, zeros each element with probability `p` and
-        scales the rest by `1 / (1 - p)`; otherwise the identity."""
+        """Zeros random elements in training mode, and scales the rest to make
+        up for it.
+
+        Out of training mode (see `train()`) it returns this tensor. A `MiniJit`
+        replays the choice made in its capture.
+
+        Args:
+            p: The probability of zeroing an element, less than 1 (defaults to
+                0.5). The rest are multiplied by `1 / (1 - p)`.
+
+        Returns:
+            A tensor of the same shape.
+
+        Raises:
+            Error: Not raised for any input; declared because the operations it
+                calls are.
+        """
         if not graph()[].training or p == 0.0:
             return self
         var keep = self._beside(Tensor.uniform(self.shape(), 0.0, 1.0)).ge(p)
         return keep.where(self, 0.0) * (1.0 / (1.0 - p))
 
     def layernorm(self, axis: Int = -1, eps: Float64 = 1e-5) raises -> Tensor:
-        """Normalizes to zero mean and unit variance along `axis`."""
+        """Normalizes to zero mean and unit variance along `axis`.
+
+        Args:
+            axis: The dimension; negative counts from the end (defaults to -1).
+            eps: What to add to the variance, for stability (defaults to 1e-5).
+
+        Returns:
+            A tensor of this one's type if that is a float, else `float32`.
+            Where `autocast` is on, 16-bit floats also give `float32`.
+
+        Raises:
+            Error: If `axis` is out of range or has size 0.
+        """
         var x = self._in_full()
         var y = x - x.mean(axis, keepdim=True)
         return y * ((y * y).mean(axis, keepdim=True) + eps).rsqrt()
 
     @staticmethod
     def train(mode: Bool = True):
-        """Sets training mode, which `dropout` and batch normalization
-        consult."""
+        """Sets training mode, which `dropout()` and batch normalization
+        consult.
+
+        It holds for the whole process, and is off at the start.
+
+        Args:
+            mode: Whether to turn it on (defaults to true).
+        """
         graph()[].training = mode
 
     @staticmethod
     def training() -> Bool:
-        """Whether training mode is on."""
+        """Returns whether training mode is on.
+
+        Returns:
+            What `train()` last set.
+        """
         return graph()[].training
 
 

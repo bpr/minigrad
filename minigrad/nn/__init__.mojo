@@ -10,20 +10,27 @@ from std.math import sqrt
 
 from minigrad.dtype import DT
 from minigrad.tensor import Tensor
-from .optim import SGD, Adam, AdamW
+from .optim import Adam, AdamW, SGD
 
 
 trait Module:
     """Something with tensors an optimizer manages."""
 
     def parameters(self) -> List[Tensor]:
-        """The tensors an optimizer should train, and any marked
-        `requires_grad_(False)` that it should only realize each step."""
+        """Returns the tensors an optimizer manages.
+
+        Returns:
+            Those it should train, and any marked `requires_grad_(False)` that
+            it should only realize each step.
+        """
         ...
 
 
 def collect[*Ms: Module](*modules: *Ms) -> List[Tensor]:
-    """The parameters of several modules, in order.
+    """Returns the parameters of several modules, in order.
+
+    Parameters:
+        Ms: The types of the modules, which are inferred.
 
     Args:
         modules: The modules.
@@ -55,7 +62,7 @@ struct Linear(Copyable, Module):
         Args:
             in_features: The size of the last dimension of the input.
             out_features: The size of the last dimension of the output.
-            bias: Whether to add a learned bias.
+            bias: Whether to add a learned bias (defaults to true).
         """
         var bound = 1.0 / sqrt(Float64(in_features))
         self.weight = Tensor.uniform([out_features, in_features], -bound, bound)
@@ -65,14 +72,30 @@ struct Linear(Copyable, Module):
             self.bias = None
 
     def __call__(self, x: Tensor) raises -> Tensor:
-        """Applies the layer to the last dimension of `x`."""
+        """Applies the layer to the last dimension of `x`.
+
+        Args:
+            x: The input, of shape (..., in_features).
+
+        Returns:
+            A tensor of shape (..., out_features).
+
+        Raises:
+            Error: If the last dimension of `x` is not `in_features`, or `x` and
+                the layer are on different devices.
+        """
         return x.linear(self.weight.transpose(), self.bias)
 
     def parameters(self) -> List[Tensor]:
+        """Returns the tensors to train.
+
+        Returns:
+            The weight, and the bias if there is one.
+        """
         var out = List[Tensor]()
         out.append(self.weight)
-        if self.bias:
-            out.append(self.bias.value())
+        if case .some(bias) = self.bias:
+            out.append(bias)
         return out^
 
 
@@ -100,16 +123,17 @@ struct Embedding(Copyable, Module):
             index: Which ones: integers, of any shape.
 
         Returns:
-            The vectors, in a new last dimension. Realizing them raises an
-            error if an index is negative or past the end.
+            The vectors, in a new last dimension. Realizing them raises an error
+            if an index is negative or past the end.
 
         Raises:
-            If the indices are not integers.
+            Error: If the indices are not integers, or they and the table are on
+                different devices.
         """
         return self.weight.take_rows(index)
 
     def parameters(self) -> List[Tensor]:
-        """The table.
+        """Returns the tensors to train.
 
         Returns:
             A list of `weight` alone.
@@ -123,10 +147,15 @@ struct Conv2d(Copyable, Module):
     var weight: Tensor
     """Shape (out_channels, in_channels / groups, kernel, kernel)."""
     var bias: Optional[Tensor]
+    """Shape (out_channels), or `None`."""
     var stride: Int
+    """The step between windows, in both dimensions."""
     var padding: Int
+    """The number of zeros added on every side of the input."""
     var dilation: Int
+    """The step between kernel elements, in both dimensions."""
     var groups: Int
+    """The number of groups the channels are split into."""
 
     def __init__(
         out self,
@@ -146,11 +175,12 @@ struct Conv2d(Copyable, Module):
             in_channels: The channels of the input.
             out_channels: The number of filters.
             kernel_size: The side of the square kernel.
-            stride: The step between windows.
-            padding: Zeros added on every side.
-            dilation: The step between kernel elements.
-            groups: The number of groups the channels are split into.
-            bias: Whether to add a learned bias per filter.
+            stride: The step between windows (defaults to 1).
+            padding: Zeros added on every side (defaults to 0).
+            dilation: The step between kernel elements (defaults to 1).
+            groups: The number of groups the channels are split into (defaults
+                to 1).
+            bias: Whether to add a learned bias per filter (defaults to true).
         """
         var fan = in_channels // groups * kernel_size * kernel_size
         var bound = 1.0 / sqrt(Float64(fan))
@@ -169,7 +199,18 @@ struct Conv2d(Copyable, Module):
         self.groups = groups
 
     def __call__(self, x: Tensor) raises -> Tensor:
-        """Convolves `x`, of shape (batch, in_channels, height, width)."""
+        """Convolves `x` with the filters.
+
+        Args:
+            x: The input, of shape (batch, in_channels, height, width).
+
+        Returns:
+            A tensor of shape (batch, out_channels, out height, out width).
+
+        Raises:
+            Error: If `x` is not of that shape, the kernel is larger than the
+                padded input, or `x` and the layer are on different devices.
+        """
         return x.conv2d(
             self.weight,
             self.bias,
@@ -180,10 +221,15 @@ struct Conv2d(Copyable, Module):
         )
 
     def parameters(self) -> List[Tensor]:
+        """Returns the tensors to train.
+
+        Returns:
+            The weight, and the bias if there is one.
+        """
         var out = List[Tensor]()
         out.append(self.weight)
-        if self.bias:
-            out.append(self.bias.value())
+        if case .some(bias) = self.bias:
+            out.append(bias)
         return out^
 
 
@@ -204,11 +250,17 @@ struct BatchNorm(Copyable, Module):
     """
 
     var weight: Tensor
+    """The learned scale of each channel, of shape (features)."""
     var bias: Tensor
+    """The learned shift of each channel, of shape (features)."""
     var running_mean: Tensor
+    """The running estimate of each channel's mean, which is not trained."""
     var running_var: Tensor
+    """The running estimate of each channel's variance, which is not trained."""
     var eps: Float64
+    """What is added to the variance for stability."""
     var momentum: Float64
+    """The weight of a new batch in the running estimates."""
 
     def __init__(
         out self, features: Int, eps: Float64 = 1e-5, momentum: Float64 = 0.1
@@ -217,8 +269,13 @@ struct BatchNorm(Copyable, Module):
 
         Args:
             features: The number of channels.
-            eps: Added to the variance for stability.
-            momentum: The weight of a new batch in the running estimates.
+            eps: Added to the variance for stability (defaults to 1e-5).
+            momentum: The weight of a new batch in the running estimates
+                (defaults to 0.1).
+
+        Raises:
+            Error: Not raised for any input; declared because realizing the
+                running estimates can.
         """
         self.weight = Tensor.ones(features).contiguous()
         self.bias = Tensor.zeros(features).contiguous()
@@ -230,7 +287,22 @@ struct BatchNorm(Copyable, Module):
         self.momentum = momentum
 
     def __call__(self, x: Tensor) raises -> Tensor:
-        """Normalizes `x`, of shape (batch, features, ...)."""
+        """Normalizes `x`, and in training mode updates the running estimates.
+
+        Args:
+            x: The input, of shape (batch, features, ...).
+
+        Returns:
+            A tensor of the shape of `x`.
+
+        Raises:
+            Error: If dimension 1 of `x` is not of size `features`, `x` and the
+                layer are on different devices, or, in training mode, `x` is
+                `float64`, which the running estimates cannot hold, or empty.
+
+        Preconditions:
+            The input has at least 2 dimensions.
+        """
         if not Tensor.training():
             return x.batchnorm(
                 self.weight,
@@ -267,6 +339,12 @@ struct BatchNorm(Copyable, Module):
         )
 
     def parameters(self) -> List[Tensor]:
+        """Returns the tensors an optimizer manages.
+
+        Returns:
+            The scale and shift, to train, and the running estimates, only to
+            realize.
+        """
         return [self.weight, self.bias, self.running_mean, self.running_var]
 
 
@@ -275,25 +353,44 @@ struct LayerNorm(Copyable, Module):
     shift."""
 
     var weight: Tensor
+    """The learned scale, of shape (features)."""
     var bias: Tensor
+    """The learned shift, of shape (features)."""
     var eps: Float64
+    """What is added to the variance for stability."""
 
     def __init__(out self, features: Int, eps: Float64 = 1e-5):
         """Starts as the plain normalization: scale 1, shift 0.
 
         Args:
             features: The size of the last dimension.
-            eps: Added to the variance for stability.
+            eps: Added to the variance for stability (defaults to 1e-5).
         """
         self.weight = Tensor.ones(features).contiguous()
         self.bias = Tensor.zeros(features).contiguous()
         self.eps = eps
 
     def __call__(self, x: Tensor) raises -> Tensor:
-        """Normalizes the last dimension of `x`."""
+        """Normalizes the last dimension of `x`, then scales and shifts it.
+
+        Args:
+            x: The input, of shape (..., features).
+
+        Returns:
+            A tensor of the shape of `x`.
+
+        Raises:
+            Error: If the last dimension of `x` does not fit `features`, or `x`
+                and the layer are on different devices.
+        """
         return x.layernorm(-1, self.eps) * self.weight + self.bias
 
     def parameters(self) -> List[Tensor]:
+        """Returns the tensors to train.
+
+        Returns:
+            The scale and the shift.
+        """
         return [self.weight, self.bias]
 
 
@@ -309,18 +406,24 @@ struct Quantized(Copyable):
 
 
 def quantize_int8(w: Tensor, axis: Int) raises -> Quantized:
-    """Symmetric `int8` quantization with one scale per index of `axis`.
+    """Quantizes a tensor to `int8`, symmetrically, with one scale per index of
+    `axis`.
 
-    Each slice along `axis` is scaled so its largest magnitude maps to
-    127 and rounded. The result is realized.
+    Each slice along `axis` is scaled so its largest magnitude maps to 127 and
+    rounded. The result is realized.
 
     Args:
         w: The tensor to quantize.
         axis: The dimension that keeps its own scales (a layer's output
-            dimension, so each output has one).
+            dimension, so each output has one); negative counts from the end.
+            One out of range is not noticed: there is then one scale for
+            everything.
 
     Returns:
         The integers and the scales.
+
+    Raises:
+        Error: If `w` is empty or cannot be computed; see `Tensor.realize()`.
     """
     var others = List[Int]()
     var a = axis + w.ndim() if axis < 0 else axis

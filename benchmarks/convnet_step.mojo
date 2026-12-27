@@ -1,5 +1,4 @@
-"""Time per training step of the MNIST convolutional network on random
-data.
+"""Times training steps of the MNIST convolutional network on random data.
 
     mojo run -I . benchmarks/convnet_step.mojo [BATCH] [STEPS] [DEVICE]
 
@@ -19,6 +18,8 @@ from minigrad.tensor import Tensor
 
 
 struct Model(Module, Movable):
+    """The network of `examples/mnist.mojo`."""
+
     var c1: Conv2d
     var c2: Conv2d
     var bn1: BatchNorm
@@ -78,19 +79,12 @@ def main() raises:
         times.append(dt)
     sort(times)
     var st = graph()[].stats.copy()
-    print("batch", batch, "steps", steps, "final loss", loss)
+    print(t"batch {batch} steps {steps} final loss {loss}")
     print(
-        "median step:",
-        Float64(times[len(times) // 2]) / 1e6,
-        "ms   min:",
-        Float64(times[0]) / 1e6,
-        "ms   first step:",
-        Float64(first) / 1e6,
-        "ms",
+        t"median step: {Float64(times[len(times) // 2]) / 1e6} ms   min:"
+        t" {Float64(times[0]) / 1e6} ms   first step: {Float64(first) / 1e6} ms"
     )
     print(
-        "kernels per step:",
-        st.kernels_run // steps,
-        "  plans built in total:",
-        st.kernels_compiled,
+        t"kernels per step: {st.kernels_run // steps}   plans built in total:"
+        t" {st.kernels_compiled}"
     )

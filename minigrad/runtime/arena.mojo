@@ -9,6 +9,8 @@ large block from being made of it.
 This module only keeps the books, and needs no GPU.
 """
 
+from std.math import align_up, ceildiv
+
 comptime BLOCK_ALIGNMENT = 512
 """Blocks start at a multiple of this, and take a multiple of it."""
 
@@ -23,7 +25,7 @@ struct _Space(Copyable):
 
 def _whole(size: Int) -> Int:
     """The bytes a block of `size` takes."""
-    return (size + BLOCK_ALIGNMENT - 1) // BLOCK_ALIGNMENT * BLOCK_ALIGNMENT
+    return align_up(size, BLOCK_ALIGNMENT)
 
 
 struct Arena(Movable):
@@ -137,7 +139,7 @@ struct Arena(Movable):
         var found = List[Int]()
         for i in range(len(self.spaces) - 1, -1, -1):
             ref space = self.spaces[i]
-            var first = (space.start + self.page - 1) // self.page
+            var first = ceildiv(space.start, self.page)
             var end = min(
                 (space.start + space.size) // self.page, len(self.pages)
             )

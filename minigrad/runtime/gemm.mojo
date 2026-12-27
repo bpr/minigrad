@@ -23,9 +23,10 @@ packing it: a matrix-vector product is limited by memory, not
 arithmetic.
 """
 
-from std.os import getenv
+from std.math import ceildiv
 from std.memory import unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
+from std.os import getenv
 from std.sys import (
     num_physical_cores,
     simd_byte_width,
@@ -67,18 +68,20 @@ comptime PARALLEL_WORK = 2_000_000
 10 microseconds of work)."""
 
 
-@always_inline
+@inline(.always)
 def _micro[
     dt: DType
 ](
     ap: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     bp: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     kc: Int,
-    tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    tile: MutPointer[Scalar[dt], _],
 ):
     """`tile[r, :] = sum_k ap[k, r] * bp[k, :]` for an `MR` by `NV * W`
     tile; `ap` is `kc` by `MR`, `bp` is `kc` by `NV * W`."""
     comptime W = simd_width_of[dt]()
+    # SAFETY: the caller gives two packed panels of the sizes above and a
+    # tile of `MR * NV * W` elements, the only memory written.
     var acc = Array[SIMD[dt, W], MR * NV](fill=SIMD[dt, W](0))
     for k in range(kc):
         var pa = ap.unsafe_offset(k * MR)
@@ -93,7 +96,7 @@ def _micro[
         tile.unsafe_store(i * W, acc[i])
 
 
-@always_inline
+@inline(.always)
 def _micro_rows[
     dt: DType
 ](
@@ -101,11 +104,13 @@ def _micro_rows[
     rows: Pointer[Int, MutUnsafeUntrackedOrigin],
     bp: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     kc: Int,
-    tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    tile: MutPointer[Scalar[dt], _],
 ):
     """`_micro` reading A in place: row `r` of the tile's A is the `kc`
     consecutive elements at `a + rows[r]`."""
     comptime W = simd_width_of[dt]()
+    # SAFETY: the caller gives `MR` offsets of rows that have `kc` elements,
+    # a panel of `kc * NV * W`, and a tile of `MR * NV * W`.
     var acc = Array[SIMD[dt, W], MR * NV](fill=SIMD[dt, W](0))
     var ptrs = Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR](fill=a)
     comptime for r in range(MR):
@@ -125,7 +130,7 @@ def _micro_rows[
 comptime _IntPtr = Pointer[Int, MutUnsafeUntrackedOrigin]
 
 
-@always_inline
+@inline(.always)
 def _micro_direct[
     dt: DType, bdt: DType
 ](
@@ -134,18 +139,21 @@ def _micro_direct[
     b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
     kc: Int,
-    tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    tile: MutPointer[Scalar[dt], _],
 ):
     """`_micro_rows` reading B in place as well: row `k` of the tile's B
     is the `NV * W` consecutive elements at `b + bk[k]`, converted from
     `bdt` as they are loaded."""
     comptime W = simd_width_of[dt]()
+    # SAFETY: the caller gives `MR` offsets of rows of A that have `kc`
+    # elements, `kc` offsets of rows of B that have `NV * W`, and a tile of
+    # `MR * NV * W`. A prefetch starts inside the row it is for.
     var acc = Array[SIMD[dt, W], MR * NV](fill=SIMD[dt, W](0))
     var ptrs = Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR](fill=a)
     comptime for r in range(MR):
         ptrs[r] = a.unsafe_offset(rows.unsafe_offset(r)[])
     # The lines of the panel's row PREFETCH_ROWS ahead.
-    comptime LINES = (NV * W * size_of[Scalar[bdt]]() + 63) // 64
+    comptime LINES = ceildiv(NV * W * size_of[Scalar[bdt]](), 64)
     comptime STEP = 64 // size_of[Scalar[bdt]]()
     for k in range(kc):
         var pb = b.unsafe_offset(bk.unsafe_offset(k)[])
@@ -165,9 +173,10 @@ def _micro_direct[
         tile.unsafe_store(i * W, acc[i])
 
 
-@always_inline
+@inline(.always)
 def _is_unit(offsets: _IntPtr, n: Int) -> Bool:
     """Whether the `n` offsets are consecutive."""
+    # SAFETY: the caller gives `n` offsets, and `i - 1` is at least 0.
     for i in range(1, n):
         if offsets.unsafe_offset(i)[] != offsets.unsafe_offset(i - 1)[] + 1:
             return False
@@ -186,9 +195,11 @@ tile: a few vector loads and stores, or, when C's columns are scattered
 costs more than packing A."""
 
 
-@always_inline
+@inline(.always)
 def _run_length(offsets: _IntPtr, n: Int) -> Int:
     """How many of the first `n` offsets are consecutive."""
+    # SAFETY: the caller gives `n` offsets, and `i` is compared with `n`
+    # before it is used.
     var i = 1
     while (
         i < n
@@ -203,6 +214,8 @@ def _block_terms(ak: _IntPtr, kp: Int, nk: Int, c_unit: Bool) -> Int:
     `KC`, or fewer to end where a run of consecutive terms of A ends, so
     that A is read in place (a weight gradient's terms run over one
     image's positions)."""
+    # SAFETY: `ak` has `nk` offsets, `kp` is less than that, and `kp - 1` is
+    # read only if `kp` is not 0.
     var kc = min(KC, nk - kp)
     var run = _run_length(ak.unsafe_offset(kp), kc)
     if run == kc or run < MIN_RUN:
@@ -220,6 +233,7 @@ def _reads_a_in_place(ak: _IntPtr, nk: Int) -> Bool:
     var kp = 0
     while kp < nk:
         var kc = _block_terms(ak, kp, nk, False)
+        # SAFETY: `ak` has `nk` offsets, and `kp < nk`.
         if not _is_unit(ak.unsafe_offset(kp), kc):
             return False
         kp += kc
@@ -227,25 +241,26 @@ def _reads_a_in_place(ak: _IntPtr, nk: Int) -> Bool:
 
 
 def _max(offsets: _IntPtr, n: Int) -> Int:
-    """The largest of the `n` offsets."""
+    """The largest of the `n` offsets, at least one."""
+    # SAFETY: the caller gives `n >= 1` offsets.
     var m = offsets.unsafe_offset(0)[]
     for i in range(1, n):
         m = max(m, offsets.unsafe_offset(i)[])
     return m
 
 
-@always_inline
+@inline(.always)
 def _pack_runs[
     dt: DType, bdt: DType, NR: Int
 ](
-    dst: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    dst: MutPointer[Scalar[dt], _],
     b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
     kc: Int,
     bj: _IntPtr,
     nr: Int,
     last_b: Int,
-    runs: _IntPtr,
+    runs: MutPointer[Int, _],
 ) -> Bool:
     """Packs the `kc` by `nr` panel of B at rows `bk` and columns `bj`
     into `dst` (`NR` elements per row) by runs of consecutive columns,
@@ -261,6 +276,11 @@ def _pack_runs[
     below `last_b`, B's last element; otherwise the run is copied
     element by element."""
     comptime W = simd_width_of[dt]()
+    # SAFETY: `bj` has `nr` offsets and `bk` has `kc`. `runs` has room for
+    # `NR` runs, and there are at most `nr <= NR`. An element of B at a run's
+    # columns exists, and what a vector reads past a run is at or below
+    # `last_b`. `dst` has `kc * NR` elements and the vector of slack that the
+    # doc string asks for.
     # Runs as (first column's offset, position in the panel, length).
     var n = 0
     var j = 0
@@ -313,11 +333,11 @@ def _pack_runs[
     return True
 
 
-@always_inline
+@inline(.always)
 def _pack_columns[
     dt: DType, bdt: DType, NR: Int
 ](
-    dst: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    dst: MutPointer[Scalar[dt], _],
     b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     kc: Int,
     bj: _IntPtr,
@@ -329,6 +349,9 @@ def _pack_columns[
     `W` terms are transposed in registers."""
     comptime W = simd_width_of[dt]()
     comptime HALF = W // 2
+    # SAFETY: `bj` has `nr <= NR` offsets, each of a column with `kc`
+    # consecutive elements, and `dst` has `kc * NR`. A square is used only
+    # if `W` whole columns and `W` whole terms are left.
     var j = 0
     while j + W <= nr:
         var k = 0
@@ -405,19 +428,22 @@ comptime DOT_COLS = 3
 operands."""
 
 
-@always_inline
+@inline(.always)
 def _dot_tile[
     dt: DType, bdt: DType, NJ: Int
 ](
     rows_a: Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR],
     cols_b: Array[Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin], NJ],
     nk: Int,
-    out_tile: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    out_tile: MutPointer[Scalar[dt], _],
 ):
     """`out_tile[r * NJ + q] = sum_k rows_a[r][k] * cols_b[q][k]`: `MR`
     by `NJ` dot products over `nk` consecutive terms, B converted from
     `bdt` as it is loaded."""
     comptime W = simd_width_of[dt]()
+    # SAFETY: the caller gives rows and columns of `nk` consecutive elements,
+    # which only whole vectors inside them and the scalar loop read, and a
+    # tile of `MR * NJ`.
     var acc = Array[SIMD[dt, W], MR * NJ](fill=SIMD[dt, W](0))
     var k = 0
     while k + W <= nk:
@@ -447,6 +473,12 @@ def _block_dots[dt: DType, bdt: DType](job: _Job):
     comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
     comptime PB = Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin]
     var nk = job.nk
+    # SAFETY: the addresses are those of `gemm`'s arguments, which it keeps
+    # until every task is done. Rows `i_lo` to `i_hi` and columns `j_lo` to
+    # `j_hi` are inside the tables, and there is at least one term. Every sum
+    # of two offsets is that of an element; in A and B it is taken before the
+    # pointer moves, and in C no offset is negative. No other task writes to
+    # these rows and columns of C.
     var c = P(unsafe_from_address=job.c)
     var a = P(unsafe_from_address=job.a)
     var b = PB(unsafe_from_address=job.b)
@@ -457,6 +489,9 @@ def _block_dots[dt: DType, bdt: DType](job: _Job):
     var ak0 = _IntPtr(unsafe_from_address=job.ak).unsafe_offset(0)[]
     var bk0 = _IntPtr(unsafe_from_address=job.bk).unsafe_offset(0)[]
     # Missing rows of a short tile read zeros.
+    # SAFETY: neither size is 0. `zeros` is as long as a row and is filled
+    # here, and `tile` has a tile and `MR` elements more. Both are freed once,
+    # below, and nothing keeps their addresses.
     var zeros = unsafe_alloc[Scalar[dt]](nk + 64, alignment=64)
     unsafe_memset_zero(zeros, nk + 64)
     var tile = unsafe_alloc[Scalar[dt]](MR * DOT_COLS + MR, alignment=64)
@@ -511,6 +546,10 @@ def _block[dt: DType, bdt: DType](job: _Job):
     comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
     var ni = job.i_hi - job.i_lo
     var nk = job.nk
+    # SAFETY: the addresses are those of `gemm`'s arguments, which it keeps
+    # until every task is done. The tables have the sizes that the job's rows,
+    # columns, and terms are ranges of, none of them empty. No other task
+    # writes to these rows and columns of C.
     if (
         (ni + MR - 1) // MR <= DIRECT_PANELS
         and _is_unit(_IntPtr(unsafe_from_address=job.ak), nk)
@@ -529,6 +568,11 @@ def _block[dt: DType, bdt: DType](job: _Job):
     var bj = _IntPtr(unsafe_from_address=job.bj)
     var kc_max = min(KC, nk)
     var nc_max = min(NC, (job.j_hi - job.j_lo + NR - 1) // NR * NR)
+    # SAFETY: no size is 0. A block has at most `kc_max` terms, `nc_max`
+    # columns, whole panels included, and `min(MC, ni)` rows, whole panels at
+    # most `MR - 1` more; 64 elements are more than the vector of slack that
+    # `_pack_runs` needs. All are written before they are read, belong to
+    # this task, and are freed once, at the end.
     var bpack = unsafe_alloc[Scalar[dt]](kc_max * nc_max + 64, alignment=64)
     var apack = unsafe_alloc[Scalar[dt]](
         (min(MC, ni) + MR) * kc_max + 64, alignment=64
@@ -569,6 +613,11 @@ def _block[dt: DType, bdt: DType](job: _Job):
             var bk_unit = _is_unit(bk, kc)
             # Pack B[kp:kp+kc, jc:jc+nc] into panels of NR columns, kc by
             # NR each, padding the last panel with zeros.
+            # SAFETY: `j0` is less than `jc + nc`, which is at most `j_hi`, and
+            # `dst` is panel `p < jpanels` of `bpack`. Each sum of a term's
+            # offset and a column's is the place of an element, and so is
+            # `bk[k]` alone, as the planner's first column has offset 0. A
+            # unit panel is `NR` consecutive elements in each row.
             for p in range(jpanels):
                 var dst = bpack.unsafe_offset(p * kc * NR)
                 var j0 = jc + p * NR
@@ -625,6 +674,13 @@ def _block[dt: DType, bdt: DType](job: _Job):
                     # Term by term: A's terms are not consecutive here, so
                     # its rows usually are (a transpose), and a panel's
                     # MR values of one term are one load.
+                    # SAFETY: `i0` is less than `ic + mc`, which is at most
+                    # `i_hi`, and `dst` is panel `p < panels` of `apack`. Each
+                    # sum of a row's offset and a term's is that of an
+                    # element, and `MR` consecutive rows are `MR` elements.
+                    # Not shown: that `a + ak[k]`, in the last loop, is inside
+                    # the buffer before the row's offset is added. It is not
+                    # if A is flipped along a dimension of the terms.
                     for p in range(panels):
                         var dst = apack.unsafe_offset(p * kc * MR)
                         var i0 = ic + p * MR
@@ -648,6 +704,17 @@ def _block[dt: DType, bdt: DType](job: _Job):
                                     d.unsafe_offset(r)[] = src.unsafe_offset(
                                         ai.unsafe_offset(i0 + r)[]
                                     )[]
+                # SAFETY: `j0` and `ic + p * MR + r`, for `r < rows`, are inside
+                # the job's columns and rows, the panels inside `bpack` and
+                # `apack`, and `r < MR` inside `edge`. `tile` has `MR * NR`
+                # elements. Each sum of offsets in C is that of an element,
+                # and `NR` consecutive columns are `NR` elements.
+                # Not shown, for the calls below that read A or B in place:
+                # that `a + ak0` and `b + bj[j0]` are inside the buffers
+                # before the other offset is added. They are not if the
+                # operand is flipped along a dimension with others inside it.
+                # And offsets from `zeros` that lead to A leave its
+                # allocation, which `unsafe_offset` does not allow.
                 for jp in range(jpanels):
                     var j0 = jc + jp * NR
                     var nr = min(NR, jc + nc - j0)
@@ -752,6 +819,8 @@ def _block[dt: DType, bdt: DType](job: _Job):
 
 def _block_task[dt: DType, bdt: DType](ctx: Int, i: Int):
     """Pool task `i`: job `i` of the array at `ctx`."""
+    # SAFETY: `ctx` is the address of a list with a job for each task, which
+    # is kept until all are done.
     var jobs = Pointer[_Job, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
     _block[dt, bdt](jobs.unsafe_offset(i)[])
 
@@ -772,7 +841,7 @@ comptime CHUNKS_PER_THREAD = 4
 """Pieces a product splits into per thread, when splitting is free."""
 
 
-@always_inline
+@inline(.always)
 def _dot[
     dt: DType, bdt: DType
 ](
@@ -783,6 +852,8 @@ def _dot[
     """`sum(x[k] * y[k])` over `n` contiguous elements, `y` converted
     from `bdt`."""
     comptime W = simd_width_of[dt]()
+    # SAFETY: the caller gives `n` elements at both addresses, and only whole
+    # vectors inside them are read.
     var a0 = SIMD[dt, W](0)
     var a1 = SIMD[dt, W](0)
     var a2 = SIMD[dt, W](0)
@@ -819,7 +890,7 @@ comptime STRIP = 8
 registers."""
 
 
-@always_inline
+@inline(.always)
 def _gemv_strip[
     dt: DType, bdt: DType, V: Int
 ](
@@ -827,13 +898,16 @@ def _gemv_strip[
     b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
     nk: Int,
-    crow: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    crow: MutPointer[Scalar[dt], _],
     cj: _IntPtr,
     j: Int,
 ):
     """Stores `sum_k arow[k] * b[bk[k] + v]` for the `V * W` consecutive
     columns at `b` in C's row `crow`, at columns `j ..` of `cj`."""
     comptime W = simd_width_of[dt]()
+    # SAFETY: the caller gives `nk` elements at `arow` and `nk` offsets of
+    # rows with `V * W` elements at `b`, and `cj` has the offsets of columns
+    # `j` to `j + V * W`, which are elements of `crow`'s row.
     var acc = Array[SIMD[dt, W], V](fill=SIMD[dt, W](0))
     for k in range(nk):
         var s = SIMD[dt, W](arow.unsafe_offset(k)[])
@@ -859,6 +933,13 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
     comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
     var ni = job.i_hi - job.i_lo
     var nk = job.nk
+    # SAFETY: the addresses are those of `_gemv_all`'s arguments and packed A,
+    # which it keeps until every task is done. Columns `j_lo` to `j_hi`, not
+    # an empty range, are inside the tables, and no other task writes to them.
+    # Each sum of two offsets is that of an element.
+    # Not shown: that `b + bj[j]`, where the term's offset is added later, is
+    # inside the buffer. It is not if B is flipped along a dimension of the
+    # columns.
     var c = P(unsafe_from_address=job.c)
     var a = P(unsafe_from_address=job.a)
     var b = Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin](
@@ -923,6 +1004,8 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
 
 def _gemv_task[dt: DType, bdt: DType](ctx: Int, i: Int):
     """Pool task `i`: job `i` of the array at `ctx`."""
+    # SAFETY: `ctx` is the address of a list with a job for each task, which
+    # is kept until all are done.
     var jobs = Pointer[_Job, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
     _gemv[dt, bdt](jobs.unsafe_offset(i)[])
 
@@ -947,6 +1030,10 @@ def _gemv_all[
     var ni = len(ci)
     var nj = len(cj)
     var nk = len(ak)
+    # SAFETY: `apack` has `ni * nk` elements and more, all written here before
+    # any is read, and is freed once, when the tasks are done. Each sum of a
+    # row's offset and a term's is that of an element of A, and so is the
+    # row's alone, as the planner's first term has offset 0.
     var pa = a.unsafe_bitcast[Scalar[dt]]()
     var apack = unsafe_alloc[Scalar[dt]](ni * nk + W, alignment=64)
     for i in range(ni):
@@ -985,6 +1072,8 @@ def _gemv_all[
                 hi,
             )
         )
+    # SAFETY: the lists behind these addresses are arguments, or are kept
+    # below, and none changes while the tasks run.
     run_parallel[_gemv_task[dt, bdt]](Int(jobs.unsafe_ptr()), workers)
     # The tasks read `jobs` through an address: keep it alive until here.
     _ = jobs^
@@ -993,7 +1082,12 @@ def _gemv_all[
 
 def gemm_threads() -> Int:
     """The number of threads a large `gemm` uses: the physical cores, or
-    the environment variable `MINIGRAD_THREADS` if it is set."""
+    the environment variable `MINIGRAD_THREADS` if it is set.
+
+    Returns:
+        The number of threads, at least 1. A value of the variable that is
+        not a positive integer is ignored.
+    """
     var s = getenv("MINIGRAD_THREADS")
     if s:
         try:
@@ -1028,6 +1122,10 @@ def gemm[
     make J the longer side. Threads split whichever of the rows and
     columns makes more tiles.
 
+    Parameters:
+        dt: The type of A and C, and of the sums.
+        bdt: The type B is stored in (defaults to `dt`).
+
     Args:
         c: The output. What it held is overwritten.
         ci: The offset of each of the I rows of C, in elements.
@@ -1049,6 +1147,8 @@ def gemm[
         return
     if nk == 0:
         # A sum of no terms.
+        # SAFETY: every sum of a row's offset and a column's is that of an
+        # element of C.
         var pc = c.unsafe_bitcast[Scalar[dt]]()
         for i in ci:
             for j in cj:
@@ -1073,6 +1173,8 @@ def gemm[
     if threads > 1 and ni * nj * nk >= PARALLEL_WORK:
         # Every column chunk packs all of A when it cannot read A in
         # place: then one chunk per thread.
+        # SAFETY: `ak` is an argument, so it outlives the call, which reads
+        # its `nk` offsets.
         var chunks = CHUNKS_PER_THREAD if _reads_a_in_place(
             _IntPtr(unsafe_from_address=Int(ak.unsafe_ptr())), nk
         ) else 1
@@ -1113,6 +1215,8 @@ def gemm[
                 j_hi,
             )
         )
+    # SAFETY: the lists behind these addresses are arguments, or are kept
+    # below, and none changes while the tasks run.
     run_parallel[_block_task[dt, bdt]](Int(jobs.unsafe_ptr()), workers)
     # The tasks read `jobs` through an address: keep it alive until here.
     _ = jobs^

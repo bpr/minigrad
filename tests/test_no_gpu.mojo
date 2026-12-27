@@ -3,7 +3,7 @@ what is missing. The driver is told to hide the GPU, so this file must not
 share a process with tests that use it."""
 
 from std.os import setenv
-from std.testing import TestSuite, assert_equal, assert_true
+from std.testing import TestSuite, assert_true
 
 from minigrad.device import Device
 from minigrad.tensor import Tensor

@@ -33,6 +33,8 @@ molina = ">=0.1.0"
 # `pixi run test [FILES]`: every tests/test_*.mojo, or the given files
 test = "bash tests/run_all.sh"
 format = "mojo format minigrad tests examples benchmarks"
+# fails on a public symbol without a complete doc string
+doc-check = "mojo doc --diagnose-missing-doc-strings -Werror -o /dev/null minigrad"
 package = "mkdir -p build && mojo precompile minigrad -o build/minigrad.mojoc"
 # The Python bindings' engine, python/minigrad/_ext.so; then
 # `PYTHONPATH=python python ...` imports minigrad.

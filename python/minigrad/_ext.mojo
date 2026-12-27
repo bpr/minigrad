@@ -110,6 +110,9 @@ def from_memory(
     var t = Tensor.empty(_ints(shape), _dt(dtype))
     var n = t.numel() * t.dtype().itemsize()
     if n > 0:
+        # SAFETY: `t` is new, so nothing else has its `n` bytes; the Python
+        # package passes the address of a contiguous array of this shape and
+        # type, which it keeps alive during the call.
         unsafe_memcpy(
             dest=t.data_ptr(),
             src=BytePtr(unsafe_from_address=Int(py=address)),
@@ -145,19 +148,21 @@ def random(
     `kaiming_uniform(a)`, `glorot_uniform`."""
     var n = String(py=name)
     var s = _ints(shape)
-    if n == "rand":
-        return _wrap(Tensor.uniform(s))
-    if n == "uniform":
-        return _wrap(Tensor.uniform(s, _f(a), _f(b)))
-    if n == "randn":
-        return _wrap(Tensor.randn(s))
-    if n == "randint":
-        return _wrap(Tensor.randint(s, Int(py=a), Int(py=b)))
-    if n == "kaiming_uniform":
-        return _wrap(Tensor.kaiming_uniform(s, _f(a)))
-    if n == "glorot_uniform":
-        return _wrap(Tensor.glorot_uniform(s))
-    raise Error(t"unknown random distribution '{n}'")
+    match n:
+        case "rand":
+            return _wrap(Tensor.uniform(s))
+        case "uniform":
+            return _wrap(Tensor.uniform(s, _f(a), _f(b)))
+        case "randn":
+            return _wrap(Tensor.randn(s))
+        case "randint":
+            return _wrap(Tensor.randint(s, Int(py=a), Int(py=b)))
+        case "kaiming_uniform":
+            return _wrap(Tensor.kaiming_uniform(s, _f(a)))
+        case "glorot_uniform":
+            return _wrap(Tensor.glorot_uniform(s))
+        case _:
+            raise Error(t"unknown random distribution '{n}'")
 
 
 # ---- properties and data
@@ -208,56 +213,57 @@ def unary(name: PythonObject, h: PythonObject) raises -> PythonObject:
     var n = String(py=name)
     var x = _t(h)
     var r: Tensor
-    if n == "neg":
-        r = x.neg()
-    elif n == "relu":
-        r = x.relu()
-    elif n == "exp":
-        r = x.exp()
-    elif n == "log":
-        r = x.log()
-    elif n == "sqrt":
-        r = x.sqrt()
-    elif n == "rsqrt":
-        r = x.rsqrt()
-    elif n == "reciprocal":
-        r = x.reciprocal()
-    elif n == "sigmoid":
-        r = x.sigmoid()
-    elif n == "tanh":
-        r = x.tanh()
-    elif n == "gelu":
-        r = x.gelu()
-    elif n == "silu":
-        r = x.silu()
-    elif n == "sin":
-        r = x.sin()
-    elif n == "cos":
-        r = x.cos()
-    elif n == "tan":
-        r = x.tan()
-    elif n == "trunc":
-        r = x.trunc()
-    elif n == "floor":
-        r = x.floor()
-    elif n == "ceil":
-        r = x.ceil()
-    elif n == "round":
-        r = x.round()
-    elif n == "square":
-        r = x.square()
-    elif n == "abs":
-        r = x.abs()
-    elif n == "sign":
-        r = x.sign()
-    elif n == "logical_not":
-        r = x.logical_not()
-    elif n == "contiguous":
-        r = x.contiguous()
-    elif n == "detach":
-        r = x.detach()
-    else:
-        raise Error(t"unknown unary operation '{n}'")
+    match n:
+        case "neg":
+            r = x.neg()
+        case "relu":
+            r = x.relu()
+        case "exp":
+            r = x.exp()
+        case "log":
+            r = x.log()
+        case "sqrt":
+            r = x.sqrt()
+        case "rsqrt":
+            r = x.rsqrt()
+        case "reciprocal":
+            r = x.reciprocal()
+        case "sigmoid":
+            r = x.sigmoid()
+        case "tanh":
+            r = x.tanh()
+        case "gelu":
+            r = x.gelu()
+        case "silu":
+            r = x.silu()
+        case "sin":
+            r = x.sin()
+        case "cos":
+            r = x.cos()
+        case "tan":
+            r = x.tan()
+        case "trunc":
+            r = x.trunc()
+        case "floor":
+            r = x.floor()
+        case "ceil":
+            r = x.ceil()
+        case "round":
+            r = x.round()
+        case "square":
+            r = x.square()
+        case "abs":
+            r = x.abs()
+        case "sign":
+            r = x.sign()
+        case "logical_not":
+            r = x.logical_not()
+        case "contiguous":
+            r = x.contiguous()
+        case "detach":
+            r = x.detach()
+        case _:
+            raise Error(t"unknown unary operation '{n}'")
     return _wrap(r)
 
 
@@ -268,46 +274,47 @@ def binary(
     var x = _t(a)
     var y = _t(b)
     var r: Tensor
-    if n == "add":
-        r = x.add(y)
-    elif n == "sub":
-        r = x.sub(y)
-    elif n == "mul":
-        r = x.mul(y)
-    elif n == "div":
-        r = x.div(y)
-    elif n == "idiv":
-        r = x.idiv(y)
-    elif n == "mod":
-        r = x.mod(y)
-    elif n == "pow":
-        r = x.pow(y)
-    elif n == "maximum":
-        r = x.maximum(y)
-    elif n == "minimum":
-        r = x.minimum(y)
-    elif n == "lt":
-        r = x.lt(y)
-    elif n == "gt":
-        r = x.gt(y)
-    elif n == "le":
-        r = x.le(y)
-    elif n == "ge":
-        r = x.ge(y)
-    elif n == "eq":
-        r = x.eq(y)
-    elif n == "ne":
-        r = x.ne(y)
-    elif n == "logical_and":
-        r = x.logical_and(y)
-    elif n == "logical_or":
-        r = x.logical_or(y)
-    elif n == "dot":
-        r = x.dot(y)
-    elif n == "sparse_categorical_crossentropy":
-        r = x.sparse_categorical_crossentropy(y)
-    else:
-        raise Error(t"unknown binary operation '{n}'")
+    match n:
+        case "add":
+            r = x.add(y)
+        case "sub":
+            r = x.sub(y)
+        case "mul":
+            r = x.mul(y)
+        case "div":
+            r = x.div(y)
+        case "idiv":
+            r = x.idiv(y)
+        case "mod":
+            r = x.mod(y)
+        case "pow":
+            r = x.pow(y)
+        case "maximum":
+            r = x.maximum(y)
+        case "minimum":
+            r = x.minimum(y)
+        case "lt":
+            r = x.lt(y)
+        case "gt":
+            r = x.gt(y)
+        case "le":
+            r = x.le(y)
+        case "ge":
+            r = x.ge(y)
+        case "eq":
+            r = x.eq(y)
+        case "ne":
+            r = x.ne(y)
+        case "logical_and":
+            r = x.logical_and(y)
+        case "logical_or":
+            r = x.logical_or(y)
+        case "dot":
+            r = x.dot(y)
+        case "sparse_categorical_crossentropy":
+            r = x.sparse_categorical_crossentropy(y)
+        case _:
+            raise Error(t"unknown binary operation '{n}'")
     return _wrap(r)
 
 
@@ -332,23 +339,25 @@ def with_number(
     `one_hot(a)`, `tril(a)`, `triu(a)`."""
     var n = String(py=name)
     var x = _t(h)
-    if n == "leaky_relu":
-        return _wrap(x.leaky_relu(_f(a)))
-    if n == "softplus":
-        return _wrap(x.softplus(_f(a)))
-    if n == "clip":
-        return _wrap(x.clip(_f(a), _f(b)))
-    if n == "dropout":
-        return _wrap(x.dropout(_f(a)))
-    if n == "layernorm":
-        return _wrap(x.layernorm(Int(py=a), _f(b)))
-    if n == "one_hot":
-        return _wrap(x.one_hot(Int(py=a)))
-    if n == "tril":
-        return _wrap(x.tril(Int(py=a)))
-    if n == "triu":
-        return _wrap(x.triu(Int(py=a)))
-    raise Error(t"unknown operation '{n}'")
+    match n:
+        case "leaky_relu":
+            return _wrap(x.leaky_relu(_f(a)))
+        case "softplus":
+            return _wrap(x.softplus(_f(a)))
+        case "clip":
+            return _wrap(x.clip(_f(a), _f(b)))
+        case "dropout":
+            return _wrap(x.dropout(_f(a)))
+        case "layernorm":
+            return _wrap(x.layernorm(Int(py=a), _f(b)))
+        case "one_hot":
+            return _wrap(x.one_hot(Int(py=a)))
+        case "tril":
+            return _wrap(x.tril(Int(py=a)))
+        case "triu":
+            return _wrap(x.triu(Int(py=a)))
+        case _:
+            raise Error(t"unknown operation '{n}'")
 
 
 def where_(
@@ -377,19 +386,21 @@ def reduce(
     var x = _t(h)
     var ax = _ints(axes)
     var k = Bool(py=keepdim)
-    if n == "sum":
-        return _wrap(x.sum(ax, k))
-    if n == "max":
-        return _wrap(x.max(ax, k))
-    if n == "min":
-        return _wrap(x.min(ax, k))
-    if n == "mean":
-        return _wrap(x.mean(ax, k))
-    if n == "var":
-        return _wrap(x.`var`(ax, k, Int(py=correction)))
-    if n == "std":
-        return _wrap(x.std(ax, k, Int(py=correction)))
-    raise Error(t"unknown reduction '{n}'")
+    match n:
+        case "sum":
+            return _wrap(x.sum(ax, k))
+        case "max":
+            return _wrap(x.max(ax, k))
+        case "min":
+            return _wrap(x.min(ax, k))
+        case "mean":
+            return _wrap(x.mean(ax, k))
+        case "var":
+            return _wrap(x.`var`(ax, k, Int(py=correction)))
+        case "std":
+            return _wrap(x.std(ax, k, Int(py=correction)))
+        case _:
+            raise Error(t"unknown reduction '{n}'")
 
 
 def along(
@@ -403,17 +414,19 @@ def along(
     var n = String(py=name)
     var x = _t(h)
     var a = Int(py=axis)
-    if n == "softmax":
-        return _wrap(x.softmax(a))
-    if n == "log_softmax":
-        return _wrap(x.log_softmax(a))
-    if n == "argmax":
-        return _wrap(x.argmax(a))
-    if n == "argmin":
-        return _wrap(x.argmin(a))
-    if n == "logsumexp":
-        return _wrap(x.logsumexp(a, Bool(py=keepdim)))
-    raise Error(t"unknown operation '{n}'")
+    match n:
+        case "softmax":
+            return _wrap(x.softmax(a))
+        case "log_softmax":
+            return _wrap(x.log_softmax(a))
+        case "argmax":
+            return _wrap(x.argmax(a))
+        case "argmin":
+            return _wrap(x.argmin(a))
+        case "logsumexp":
+            return _wrap(x.logsumexp(a, Bool(py=keepdim)))
+        case _:
+            raise Error(t"unknown operation '{n}'")
 
 
 # ---- movement
@@ -427,24 +440,26 @@ def movement(
     var n = String(py=name)
     var x = _t(h)
     var a = _ints(arg)
-    if n == "reshape":
-        return _wrap(x.reshape(a))
-    if n == "permute":
-        return _wrap(x.permute(a))
-    if n == "expand":
-        return _wrap(x.expand(a))
-    if n == "pad":
-        return _wrap(x.pad(a))
-    if n == "shrink":
-        return _wrap(x.shrink(a))
-    if n == "repeat":
-        return _wrap(x.repeat(a))
-    if n == "flip":
-        var r = x
-        for d in a:
-            r = r.flip(d)
-        return _wrap(r)
-    raise Error(t"unknown movement '{n}'")
+    match n:
+        case "reshape":
+            return _wrap(x.reshape(a))
+        case "permute":
+            return _wrap(x.permute(a))
+        case "expand":
+            return _wrap(x.expand(a))
+        case "pad":
+            return _wrap(x.pad(a))
+        case "shrink":
+            return _wrap(x.shrink(a))
+        case "repeat":
+            return _wrap(x.repeat(a))
+        case "flip":
+            var r = x
+            for d in a:
+                r = r.flip(d)
+            return _wrap(r)
+        case _:
+            raise Error(t"unknown movement '{n}'")
 
 
 def join(
@@ -452,11 +467,13 @@ def join(
 ) raises -> PythonObject:
     """`cat` or `stack` of a list of tensors."""
     var n = String(py=name)
-    if n == "cat":
-        return _wrap(Tensor.cat(_tensors(hs), Int(py=dim)))
-    if n == "stack":
-        return _wrap(Tensor.stack(_tensors(hs), Int(py=dim)))
-    raise Error(t"unknown join '{n}'")
+    match n:
+        case "cat":
+            return _wrap(Tensor.cat(_tensors(hs), Int(py=dim)))
+        case "stack":
+            return _wrap(Tensor.stack(_tensors(hs), Int(py=dim)))
+        case _:
+            raise Error(t"unknown join '{n}'")
 
 
 # ---- layers
@@ -491,11 +508,13 @@ def pool(
 ) raises -> PythonObject:
     """`max_pool2d` or `avg_pool2d`."""
     var n = String(py=name)
-    if n == "max_pool2d":
-        return _wrap(_t(h).max_pool2d(Int(py=kernel), Int(py=stride)))
-    if n == "avg_pool2d":
-        return _wrap(_t(h).avg_pool2d(Int(py=kernel), Int(py=stride)))
-    raise Error(t"unknown pooling '{n}'")
+    match n:
+        case "max_pool2d":
+            return _wrap(_t(h).max_pool2d(Int(py=kernel), Int(py=stride)))
+        case "avg_pool2d":
+            return _wrap(_t(h).avg_pool2d(Int(py=kernel), Int(py=stride)))
+        case _:
+            raise Error(t"unknown pooling '{n}'")
 
 
 def linear(
@@ -659,7 +678,7 @@ def jit_replay(j: PythonObject, inputs: PythonObject) raises -> PythonObject:
 
 
 @export
-def PyInit__ext() abi("C") -> PythonObject:
+def PyInit__ext() abi(.c) -> PythonObject:
     try:
         var m = PythonModuleBuilder("_ext")
         _ = m.add_type[Handle]("Handle")
@@ -715,4 +734,4 @@ def PyInit__ext() abi("C") -> PythonObject:
         m.def_function[jit_replay]("jit_replay")
         return m.finalize()
     except e:
-        abort(String("creating minigrad._ext: ", e))
+        abort(String(t"creating minigrad._ext: {e}"))

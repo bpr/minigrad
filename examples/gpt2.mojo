@@ -1,4 +1,4 @@
-"""Generate text with GPT-2.
+"""Generates text with GPT-2.
 
     bash examples/get_gpt2.sh
     mojo run -I . examples/gpt2.mojo [--prompt TEXT] [--count N]
@@ -30,28 +30,29 @@ def main() raises:
     var i = 1
     while i < len(args):
         var a = String(args[i])
-        if a == "--prompt":
-            prompt = String(args[i + 1])
-            i += 1
-        elif a == "--count":
-            count = atol(args[i + 1])
-            i += 1
-        elif a == "--temperature":
-            temperature = atof(args[i + 1])
-            i += 1
-        elif a == "--top_k":
-            top_k = atol(args[i + 1])
-            i += 1
-        elif a == "--seed":
-            Tensor.manual_seed(atol(args[i + 1]))
-            i += 1
-        elif a == "--dtype":
-            dtype = parse_dtype(String(args[i + 1]))
-            i += 1
-        elif a == "--timing":
-            timing = True
-        else:
-            raise Error(t"unknown argument {a}")
+        match a:
+            case "--prompt":
+                prompt = String(args[i + 1])
+                i += 1
+            case "--count":
+                count = atol(args[i + 1])
+                i += 1
+            case "--temperature":
+                temperature = atof(args[i + 1])
+                i += 1
+            case "--top_k":
+                top_k = atol(args[i + 1])
+                i += 1
+            case "--seed":
+                Tensor.manual_seed(atol(args[i + 1]))
+                i += 1
+            case "--dtype":
+                dtype = parse_dtype(String(args[i + 1]))
+                i += 1
+            case "--timing":
+                timing = True
+            case _:
+                raise Error(t"unknown argument {a}")
         i += 1
 
     var t0 = perf_counter_ns()
@@ -59,13 +60,13 @@ def main() raises:
     var model = GPT2("data/gpt2/model.safetensors", dtype=dtype)
     var t1 = perf_counter_ns()
     if timing:
-        print("loaded in", Float64(t1 - t0) / 1e6, "ms")
+        print(t"loaded in {Float64(t1 - t0) / 1e6} ms")
     var ids = tok.encode(prompt)
     var out = ids.copy()
     var logits = model.forward(ids, 0)
     var t2 = perf_counter_ns()
     if timing:
-        print(len(ids), "prompt tokens in", Float64(t2 - t1) / 1e6, "ms")
+        print(t"{len(ids)} prompt tokens in {Float64(t2 - t1) / 1e6} ms")
     var pos = len(ids)
     var steps = List[Int]()
     for k in range(count):
@@ -80,9 +81,6 @@ def main() raises:
     if timing and len(steps) > 0:
         sort(steps)
         print(
-            "per token: median",
-            Float64(steps[len(steps) // 2]) / 1e6,
-            "ms, min",
-            Float64(steps[0]) / 1e6,
-            "ms",
+            t"per token: median {Float64(steps[len(steps) // 2]) / 1e6} ms,"
+            t" min {Float64(steps[0]) / 1e6} ms"
         )

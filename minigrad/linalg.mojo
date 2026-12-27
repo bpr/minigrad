@@ -40,7 +40,7 @@ struct Eigh(Copyable):
 
 
 def solve(a: Tensor, b: Tensor) raises -> Tensor:
-    """The solution `x` of `a x = b`.
+    """Solves `a x = b` for `x`.
 
     Args:
         a: A non-singular `n x n` matrix.
@@ -51,9 +51,9 @@ def solve(a: Tensor, b: Tensor) raises -> Tensor:
         `x`, of `b`'s shape.
 
     Raises:
-        If `a` is not square or is singular (an exactly zero pivot
-        column; nearly singular matrices solve without error), or `b`
-        does not have `n` rows.
+        Error: If `a` is not square or is singular (an exactly zero pivot
+            column; nearly singular matrices solve without error), or `b` does
+            not have `n` rows.
     """
     var n = _square(a, "solve")
     var shape = b.shape()
@@ -66,10 +66,16 @@ def solve(a: Tensor, b: Tensor) raises -> Tensor:
 
 
 def det(a: Tensor) raises -> Tensor:
-    """The determinant of a square matrix (0 if it is singular).
+    """Computes the determinant of a square matrix (0 if it is singular).
+
+    Args:
+        a: An `n x n` matrix.
 
     Returns:
         A scalar tensor.
+
+    Raises:
+        Error: If `a` is not square.
     """
     var n = _square(a, "det")
     var v = 1.0 if n == 0 else _det(_matrix(a, n))
@@ -77,17 +83,23 @@ def det(a: Tensor) raises -> Tensor:
 
 
 def inv(a: Tensor) raises -> Tensor:
-    """The inverse of a non-singular square matrix.
+    """Inverts a non-singular square matrix.
+
+    Args:
+        a: An `n x n` matrix.
+
+    Returns:
+        The inverse, `n x n`.
 
     Raises:
-        If `a` is not square or is singular.
+        Error: If `a` is not square or is singular.
     """
     var n = _square(a, "inv")
     return _tensor(_inv(_matrix(a, n)), [n, n], _out_type(a, a))
 
 
 def cholesky(a: Tensor) raises -> Tensor:
-    """The lower-triangular `l` with `a = l l^T`.
+    """Computes the lower-triangular `l` with `a = l l^T`.
 
     Only the lower triangle of `a` is read.
 
@@ -98,15 +110,16 @@ def cholesky(a: Tensor) raises -> Tensor:
         `l`, `n x n`.
 
     Raises:
-        If `a` is not square or not positive definite (a non-positive
-        pivot).
+        Error: If `a` is not square or not positive definite (a non-positive
+            pivot).
     """
     var n = _square(a, "cholesky")
     return _tensor(_cholesky(_matrix(a, n)), [n, n], _out_type(a, a))
 
 
 def eigh(a: Tensor) raises -> Eigh:
-    """The eigenvalues (ascending) and eigenvectors of a symmetric matrix.
+    """Computes the eigenvalues (ascending) and eigenvectors of a symmetric
+    matrix.
 
     Householder reduction to tridiagonal form, then the implicit QL
     method: `O(n^3)` with a small constant. Only `a`'s symmetry is
@@ -119,8 +132,8 @@ def eigh(a: Tensor) raises -> Eigh:
         The eigenvalues, and the eigenvectors as columns.
 
     Raises:
-        If `a` is not square, or the QL iteration does not converge
-        within 100 sweeps for some eigenvalue.
+        Error: If `a` is not square, or the QL iteration does not converge
+            within 100 sweeps for some eigenvalue.
     """
     var n = _square(a, "eigh")
     var dt = _out_type(a, a)
@@ -153,6 +166,7 @@ def _matrix(a: Tensor, n: Int) raises -> RealArray:
 def _tensor(x: RealArray, shape: List[Int], dt: DT) raises -> Tensor:
     """`x`'s entries as a realized tensor of `shape` and type `dt`."""
     var values = List[Float64](capacity=x.size)
+    # SAFETY: `i` is below `x.size`, the number of entries.
     for i in range(x.size):
         values.append(x.unsafe_get(i))
     return Tensor.from_list(values, shape, dt)

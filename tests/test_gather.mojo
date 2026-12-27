@@ -8,7 +8,7 @@ from std.testing import TestSuite, assert_equal, assert_true
 from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.jit import MiniJit
-from minigrad.nn import SGD, Embedding, Linear, collect
+from minigrad.nn import Embedding, Linear, SGD, collect
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
 from minigrad.view import prod, strides_for_shape

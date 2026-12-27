@@ -1,6 +1,6 @@
 """Gradients against central finite differences, in float64."""
 
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import TestSuite, assert_equal, assert_false
 
 from minigrad.dtype import DT
 from minigrad.graph import graph

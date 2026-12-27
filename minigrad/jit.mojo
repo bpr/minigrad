@@ -45,7 +45,6 @@ from minigrad.dtype import DT
 from minigrad.graph import OP_BUFFER, graph
 from minigrad.runtime.kernel import (
     JitStep,
-    STEP_COPY,
     STEP_KERNEL,
     STEP_SCATTER,
     run_copy,
@@ -61,16 +60,23 @@ struct MiniJit(Movable):
     """A captured step function; see the module docstring."""
 
     var calls: Int
+    """How many times `__call__` ran: it captures at the second."""
     var tape: List[JitStep]
+    """The recorded kernels and eager operations, in order."""
     var inputs: List[Int]
     """The buffer of each input during the capture."""
     var in_shapes: List[List[Int]]
+    """The shape of each input, which a replay's must have."""
     var in_dtypes: List[DT]
+    """The element type of each input, which a replay's must have."""
     var in_devices: List[Device]
+    """The device of each input, where a replay's must be."""
     var outputs: List[Int]
     """The buffer of each output."""
     var out_shapes: List[List[Int]]
+    """The shape of each output."""
     var out_dtypes: List[DT]
+    """The element type of each output."""
     var state_before: List[Int]
     """For each tensor assigned in the step, the buffer the tape reads
     its value from..."""
@@ -80,6 +86,7 @@ struct MiniJit(Movable):
     """Buffers the capture keeps alive (one entry per hold)."""
 
     def __init__(out self):
+        """Creates a `MiniJit` that has captured nothing."""
         self.calls = 0
         self.tape = List[JitStep]()
         self.inputs = List[Int]()
@@ -94,6 +101,7 @@ struct MiniJit(Movable):
         self.held = List[Int]()
 
     def __deinit__(deinit self):
+        """Lets go of the buffers the capture keeps alive."""
         var g = graph()
         for b in self.held:
             g[].unhold(b)
@@ -114,8 +122,9 @@ struct MiniJit(Movable):
             Its outputs, realized.
 
         Raises:
-            If a replay's inputs differ in shape or type from the
-            capture's, or `f` does something that cannot be captured.
+            Error: If `f` does or a kernel fails, if a replay's inputs differ in
+                number, shape, type, or device from the capture's, or if `f`
+                does something that cannot be captured.
         """
         self.calls += 1
         if self.calls == 1:
@@ -142,7 +151,14 @@ struct MiniJit(Movable):
         """Starts recording a step on `inputs`: what `__call__` does on
         its second call, for callers that run the step themselves (the
         Python bindings). End with `end_capture`, or `abort_capture` if
-        the step fails."""
+        the step fails.
+
+        Args:
+            inputs: The step's inputs. Each is realized in its own memory.
+
+        Raises:
+            Error: If realizing an input fails.
+        """
         var rt = runtime()
         for x in inputs:
             self.inputs.append(_buffer_of(x))
@@ -167,11 +183,17 @@ struct MiniJit(Movable):
         self.outputs.clear()
 
     def end_capture(mut self, outputs: List[Tensor]) raises -> List[Tensor]:
-        """Finishes the recording begun by `begin_capture`; `outputs` are
-        the step's outputs.
+        """Finishes the recording begun by `begin_capture`.
+
+        Args:
+            outputs: The step's outputs.
 
         Returns:
             The outputs, realized.
+
+        Raises:
+            Error: If realizing the outputs or the tensors assigned in the step
+                fails, or one of the latter was not realized before the step.
         """
         var g = graph()
         var rt = runtime()
@@ -238,11 +260,16 @@ struct MiniJit(Movable):
         """Runs the recorded step on `inputs`: what `__call__` does from
         its third call on.
 
+        Args:
+            inputs: The new inputs, like those of the capture.
+
         Returns:
             The outputs, on the capture's output buffers.
 
         Raises:
-            If an input's shape or type differs from the capture's.
+            Error: If the inputs differ in number, shape, type, or device from
+                the capture's, or a kernel or an eager operation fails (an index
+                out of range, for example).
         """
         var g = graph()
         var rt = runtime()

@@ -7,6 +7,7 @@ and reading a tensor waits for them.
 """
 
 from std.ffi import _Global
+from std.math import ceildiv
 
 from minigrad.device import Device
 from minigrad.dtype import DT
@@ -19,8 +20,8 @@ from minigrad.runtime.contraction import (
 from minigrad.runtime.cuda import cuda
 from minigrad.runtime.dense import (
     DENSE_THREADS,
-    SIDE,
     DenseProduct,
+    SIDE,
     dense_product,
     dense_ptx,
 )
@@ -38,7 +39,6 @@ from minigrad.runtime.ptx import (
     constant_argument,
     render,
 )
-
 
 comptime TILES_FROM = 1 << 23
 """The multiply-adds from which a contraction is worth computing in tiles.
@@ -120,7 +120,14 @@ comptime _COMPILED = _Global["minigrad_gpu_kernels", _init_compiled]
 def can_run(plan_id: Int) -> Bool:
     """Whether the GPU can run a plan: its indices fit the 32 bits its GPU
     kernel would compute them in, and it does not scatter integers narrower
-    than that, which threads cannot add to memory they share."""
+    than that, which threads cannot add to memory they share.
+
+    Args:
+        plan_id: The plan, an index into `runtime().plans`.
+
+    Returns:
+        Whether `run_on_gpu` can start its kernel.
+    """
     ref plan = runtime()[].plans[plan_id]
     var scatters = plan.scatter_size >= 0
     if scatters and plan.dtype.itemsize() < 4:
@@ -173,6 +180,8 @@ def _upload_tables(tables: List[List[Int]]) raises -> List[UInt64]:
     """Copies tables of offsets to the GPU as `int32`, all in one allocation,
     which is kept, as the plan is. Returns the address of each."""
     var gpu = cuda()
+    # SAFETY: `entries` has the `bytes` that are copied before `upload`
+    # returns, and is kept until then.
     var entries = List[Int32]()
     var starts = List[Int]()
     for i in range(len(tables)):
@@ -400,7 +409,7 @@ def _run_contraction(plan_id: Int, out_buf: Int, in_bufs: List[Int]) raises:
         gpu[].launch(c.functions[0], c.blocks, c.threads, args)
         gpu[].launch(
             c.functions[1],
-            (c.outputs + THREADS - 1) // THREADS,
+            ceildiv(c.outputs, THREADS),
             THREADS,
             add_args,
         )
@@ -418,6 +427,11 @@ def run_on_gpu(
         out_buf: The buffer to fill.
         in_bufs: The buffer each of the plan's loads reads.
         instrs: The kernel's program, for the values of its constants.
+
+    Raises:
+        Error: If there is no GPU, there is not enough memory for the kernel's
+            tables or partial results, or the driver refuses. An index out of
+            range is raised by the next `Cuda.download`.
     """
     var g = graph()
     var gpu = cuda()
@@ -466,7 +480,7 @@ def run_on_gpu(
         gpu[].launch(kernel.kernel, tiling.blocks(), THREADS, args)
         gpu[].launch(
             kernel.combine,
-            (tiling.outputs + THREADS - 1) // THREADS,
+            ceildiv(tiling.outputs, THREADS),
             THREADS,
             combine_args,
         )

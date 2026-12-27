@@ -1,9 +1,9 @@
 """View algebra against a dense reference: every movement op is applied
 both to a `View` and to an explicit table of source indices."""
 
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from minigrad.view import View, prod, strides_for_shape
+from minigrad.view import View, prod
 
 
 struct Rng:
@@ -210,9 +210,9 @@ def test_unsqueeze_of_permuted() raises:
     var target: List[Int] = [3, 1, 2, 1]
     var v = View.identity(shape).permute(axes)
     var d = dense_permute(Dense.identity(shape), axes)
-    var r = v.reshape(target)
-    assert_true(Bool(r))
-    check(r.value(), Dense(target.copy(), d.idx.copy()))
+    guard case .some(r) = v.reshape(target) else:
+        raise Error("the reshape is not one view")
+    check(r, Dense(target.copy(), d.idx.copy()))
 
 
 def test_pad_then_shrink_roundtrip() raises:
@@ -235,90 +235,95 @@ def test_random_chains() raises:
         for _ in range(rng.next(6) + 1):
             var n = len(d.shape)
             var op = rng.next(7)
-            if op == 6:  # sliding windows over the last one or two dims
-                var nk = min(n, rng.next(2) + 1)
-                var kernel = List[Int]()
-                var stride = List[Int]()
-                var dilation = List[Int]()
-                for j in range(nk):
-                    var size = d.shape[n - nk + j]
-                    var k = rng.next(size) + 1
-                    var dil = 1
-                    if k > 1 and (size - 1) // (k - 1) > 1 and rng.next(2) == 0:
-                        dil = 2
-                    kernel.append(k)
-                    dilation.append(dil)
-                    stride.append(rng.next(2) + 1)
-                var r = v.window(kernel, stride, dilation)
-                if r:
-                    windows += 1
-                    v = r.value().copy()
-                    d = dense_window(d, kernel, stride, dilation)
-                else:
-                    # Masked: materialize, then take windows of the copy.
-                    assert_true(v.has_mask())
-                    v = View.identity(d.shape)
-                    d = Dense.identity(d.shape)
-            elif op == 0:  # permute
-                var axes = List[Int]()
-                for k in range(n):
-                    axes.append(k)
-                for k in range(n):
-                    var j = rng.next(n)
-                    var t = axes[k]
-                    axes[k] = axes[j]
-                    axes[j] = t
-                v = v.permute(axes)
-                d = dense_permute(d, axes)
-            elif op == 1:  # expand
-                var ns = d.shape.copy()
-                for k in range(n):
-                    if ns[k] == 1 and rng.next(2) == 0:
-                        ns[k] = rng.next(3) + 1
-                v = v.expand(ns)
-                d = dense_expand(d, ns)
-            elif op == 2:  # pad
-                var arg = List[Int]()
-                var rs = List[Int]()
-                for k in range(n):
-                    var lo = rng.next(3)
-                    var hi = rng.next(3)
-                    arg.append(lo)
-                    arg.append(hi)
-                    rs.append(-lo)
-                    rs.append(d.shape[k] + hi)
-                v = v.pad(arg)
-                d = dense_resize(d, rs)
-            elif op == 3:  # shrink
-                var arg = List[Int]()
-                for k in range(n):
-                    var lo = rng.next(d.shape[k])
-                    var hi = lo + 1 + rng.next(d.shape[k] - lo)
-                    arg.append(lo)
-                    arg.append(hi)
-                v = v.shrink(arg)
-                d = dense_resize(d, arg)
-            elif op == 4:  # flip
-                var axes = List[Int]()
-                for _ in range(n):
-                    axes.append(rng.next(2))
-                v = v.flip(axes)
-                d = dense_flip(d, axes)
-            else:  # reshape
-                var ns = random_factorization(rng, prod(d.shape))
-                reshapes += 1
-                var r = v.reshape(ns)
-                d = Dense(ns.copy(), d.idx.copy())
-                if r:
-                    reshape_ok += 1
-                    v = r.value().copy()
-                else:
-                    # Materialize: the dense table becomes the new buffer.
-                    v = View.identity(ns)
-                    d = Dense.identity(ns)
+            match op:
+                case 6:  # sliding windows over the last one or two dims
+                    var nk = min(n, rng.next(2) + 1)
+                    var kernel = List[Int]()
+                    var stride = List[Int]()
+                    var dilation = List[Int]()
+                    for j in range(nk):
+                        var size = d.shape[n - nk + j]
+                        var k = rng.next(size) + 1
+                        var dil = 1
+                        if (
+                            k > 1
+                            and (size - 1) // (k - 1) > 1
+                            and rng.next(2) == 0
+                        ):
+                            dil = 2
+                        kernel.append(k)
+                        dilation.append(dil)
+                        stride.append(rng.next(2) + 1)
+                    var r = v.window(kernel, stride, dilation)
+                    if case .some(ref view) = r:
+                        windows += 1
+                        v = view.copy()
+                        d = dense_window(d, kernel, stride, dilation)
+                    else:
+                        # Masked: materialize, then take windows of the copy.
+                        assert_true(v.has_mask())
+                        v = View.identity(d.shape)
+                        d = Dense.identity(d.shape)
+                case 0:  # permute
+                    var axes = List[Int]()
+                    for k in range(n):
+                        axes.append(k)
+                    for k in range(n):
+                        var j = rng.next(n)
+                        var t = axes[k]
+                        axes[k] = axes[j]
+                        axes[j] = t
+                    v = v.permute(axes)
+                    d = dense_permute(d, axes)
+                case 1:  # expand
+                    var ns = d.shape.copy()
+                    for k in range(n):
+                        if ns[k] == 1 and rng.next(2) == 0:
+                            ns[k] = rng.next(3) + 1
+                    v = v.expand(ns)
+                    d = dense_expand(d, ns)
+                case 2:  # pad
+                    var arg = List[Int]()
+                    var rs = List[Int]()
+                    for k in range(n):
+                        var lo = rng.next(3)
+                        var hi = rng.next(3)
+                        arg.append(lo)
+                        arg.append(hi)
+                        rs.append(-lo)
+                        rs.append(d.shape[k] + hi)
+                    v = v.pad(arg)
+                    d = dense_resize(d, rs)
+                case 3:  # shrink
+                    var arg = List[Int]()
+                    for k in range(n):
+                        var lo = rng.next(d.shape[k])
+                        var hi = lo + 1 + rng.next(d.shape[k] - lo)
+                        arg.append(lo)
+                        arg.append(hi)
+                    v = v.shrink(arg)
+                    d = dense_resize(d, arg)
+                case 4:  # flip
+                    var axes = List[Int]()
+                    for _ in range(n):
+                        axes.append(rng.next(2))
+                    v = v.flip(axes)
+                    d = dense_flip(d, axes)
+                case _:  # reshape
+                    var ns = random_factorization(rng, prod(d.shape))
+                    reshapes += 1
+                    var r = v.reshape(ns)
+                    d = Dense(ns.copy(), d.idx.copy())
+                    if case .some(ref view) = r:
+                        reshape_ok += 1
+                        v = view.copy()
+                    else:
+                        # Materialize: the dense table becomes the new buffer.
+                        v = View.identity(ns)
+                        d = Dense.identity(ns)
             check(v, d)
-    print("reshapes:", reshapes, "expressible as one view:", reshape_ok)
-    print("windows:", windows)
+    print(t"reshapes: {reshapes} expressible as one view: {reshape_ok}")
+    print(t"windows: {windows}")
     assert_true(windows > 500)
     assert_true(reshape_ok * 2 > reshapes)
 

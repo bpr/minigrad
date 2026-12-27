@@ -139,6 +139,7 @@ struct BPETokenizer(Movable):
     var specials: List[String]
     """Special tokens recognized in text: `<|endoftext|>`."""
     var special_ids: List[Int]
+    """The token of each entry of `specials`."""
     var cache: Dict[String, List[Int]]
     """Tokens of pieces seen before."""
 
@@ -153,6 +154,11 @@ struct BPETokenizer(Movable):
                 GPT-2's printable byte encoding) to id.
             merges_path: `merges.txt`: one merge per line, `a b`, in rank
                 order, after a `#version` line.
+
+        Raises:
+            Error: If a file cannot be read, the vocabulary is not such an
+                object or has no token for some byte, or a merge's tokens or
+                its result are not in the vocabulary.
         """
         var to_cp = _byte_to_codepoint()
         var from_cp = Dict[Int, Int]()
@@ -201,6 +207,7 @@ struct BPETokenizer(Movable):
         for b in range(256):
             var s = List[UInt8]()
             _append_utf8(s, to_cp[b])
+            # SAFETY: `_append_utf8()` wrote the encoding of one code point.
             var key = String(unsafe_from_utf8=Span(s))
             self.byte_token[b] = vocab.get(key, -1)
             if self.byte_token[b] < 0:
@@ -238,7 +245,11 @@ struct BPETokenizer(Movable):
         self.cache = Dict[String, List[Int]]()
 
     def vocab_size(self) -> Int:
-        """The number of tokens."""
+        """Returns the number of tokens, special ones included.
+
+        Returns:
+            One more than the largest token id.
+        """
         return len(self.token_bytes)
 
     def _bpe(self, bytes: List[UInt8], lo: Int, hi: Int) -> List[Int]:
@@ -275,10 +286,12 @@ struct BPETokenizer(Movable):
     ):
         """Appends the tokens of the piece `bytes[lo:hi]`, through the
         cache."""
+        # SAFETY: `bytes` is a `String`'s text, and pieces start and end where
+        # `_decode_utf8()` found code points to, so none splits a character.
         var key = String(unsafe_from_utf8=Span(bytes)[lo:hi])
         var found = self.cache.get(key)
-        if found:
-            for t in found.value():
+        if case .some(ref ids) = found:
+            for t in ids:
                 out.append(t)
             return
         var ids = self._bpe(bytes, lo, hi)
@@ -347,7 +360,15 @@ struct BPETokenizer(Movable):
             i = end
 
     def encode(mut self, text: String) -> List[Int]:
-        """The tokens of `text`; `<|endoftext|>` is the special token."""
+        """Converts text to tokens.
+
+        Args:
+            text: The text. `<|endoftext|>` in it becomes the special token,
+                not the tokens of its characters.
+
+        Returns:
+            The token ids, in order.
+        """
         var bytes = List[UInt8]()
         for b in text.as_bytes():
             bytes.append(b)
@@ -380,7 +401,15 @@ struct BPETokenizer(Movable):
         return out^
 
     def decode_bytes(self, ids: List[Int]) -> List[UInt8]:
-        """The bytes of a sequence of tokens."""
+        """Converts tokens to the bytes they stand for.
+
+        Args:
+            ids: The token ids. Ids outside the vocabulary are skipped.
+
+        Returns:
+            The tokens' bytes, concatenated; not always whole UTF-8
+            characters, as a token may hold part of one.
+        """
         var out = List[UInt8]()
         for t in ids:
             if t >= 0 and t < len(self.token_bytes):
@@ -389,7 +418,14 @@ struct BPETokenizer(Movable):
         return out^
 
     def decode(self, ids: List[Int]) -> String:
-        """The text of a sequence of tokens; a sequence that ends inside
-        a multibyte character decodes with replacement characters."""
+        """Converts tokens to text.
+
+        Args:
+            ids: The token ids. Ids outside the vocabulary are skipped.
+
+        Returns:
+            The text, with replacement characters where the bytes are not
+            valid UTF-8, as when `ids` ends inside a multibyte character.
+        """
         var bytes = self.decode_bytes(ids)
         return String(from_utf8_lossy=Span(bytes))

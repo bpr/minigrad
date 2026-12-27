@@ -6,8 +6,9 @@ are hash-consed: building the same operation on the same inputs twice
 returns the same id, so common subexpressions are shared as they are
 built. The exceptions are `BUFFER` and `CONTIGUOUS` nodes, each of which
 is its own array: `contiguous()` is how to get a tensor that is distinct
-from every other tensor with the same value. Reference counts (held by `UOp` handles and by parent nodes) free
-a node's slot for reuse when nothing refers to it.
+from every other tensor with the same value. Reference counts (held by
+`UOp` handles and by parent nodes) free a node's slot for reuse when
+nothing refers to it.
 
 Realizing a node rewrites it in place into a `BUFFER` node that owns
 memory; nodes that used it as an input then read the buffer, with no
@@ -16,6 +17,7 @@ what makes sharing nodes sound: there is no in-place assignment.
 """
 
 from std.ffi import _Global
+from std.math import align_up
 from std.memory import unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
@@ -25,6 +27,8 @@ from minigrad.dtype import DT
 from minigrad.runtime.cuda import cuda
 
 comptime BytePtr = Pointer[Byte, MutUnsafeUntrackedOrigin]
+"""Points into a buffer's memory, which `Buffer.rc` keeps alive, not the
+pointer."""
 
 # ---- operation codes
 
@@ -35,46 +39,77 @@ comptime OP_CONST = 1
 device it is for."""
 
 comptime OP_RESHAPE = 2
+"""The elements of `s0`, in row-major order, in the shape `arg`."""
 comptime OP_PERMUTE = 3
+"""`s0` with its dimensions reordered: dimension `i` is its `arg[i]`."""
 comptime OP_EXPAND = 4
+"""`s0` with size-1 dimensions repeated to the sizes in `arg`."""
 comptime OP_PAD = 5
+"""`s0` with `arg[2d]` zeros before and `arg[2d+1]` after dimension `d`."""
 comptime OP_SHRINK = 6
+"""The indices `[arg[2d], arg[2d+1])` of each dimension `d` of `s0`."""
 comptime OP_FLIP = 7
+"""`s0` with every dimension `d` that has `arg[d] != 0` reversed."""
 comptime OP_WINDOW = 8
 """Sliding windows over the last dimensions; `arg` is the number of
 window dimensions, then their kernel sizes, strides, and dilations."""
 
 comptime OP_NEG = 10
+"""`-s0`. The codes from here to `OP_WHERE` are elementwise."""
 comptime OP_EXP = 11
+"""The exponential of `s0`."""
 comptime OP_LOG = 12
+"""The natural logarithm of `s0`."""
 comptime OP_SIN = 13
+"""The sine of `s0`, in radians."""
 comptime OP_SQRT = 14
+"""The square root of `s0`."""
 comptime OP_RECIP = 15
+"""`1 / s0`."""
 comptime OP_TRUNC = 16
+"""`s0` rounded toward zero."""
 comptime OP_CAST = 17
+"""`s0` converted to the node's element type."""
 
 comptime OP_ADD = 20
+"""`s0 + s1`."""
 comptime OP_SUB = 21
+"""`s0 - s1`."""
 comptime OP_MUL = 22
+"""`s0 * s1`."""
 comptime OP_DIV = 23
+"""`s0 / s1`. Integers truncate toward zero, and give 0 where `s1` is 0."""
 comptime OP_MAX = 24
+"""The larger of `s0` and `s1`."""
 comptime OP_MOD = 25
+"""The remainder of truncating division, which has the sign of `s0`.
+Integers give 0 where `s1` is 0."""
 comptime OP_POW = 26
+"""`s0` to the power `s1`."""
 comptime OP_CMPLT = 27
+"""Whether `s0 < s1`, as a `bool`."""
 comptime OP_CMPNE = 28
+"""Whether `s0 != s1`, as a `bool`."""
 comptime OP_CMPEQ = 29
+"""Whether `s0 == s1`, as a `bool`."""
 comptime OP_AND = 30
+"""The bitwise and of integers, or the logical and of `bool`s."""
 comptime OP_OR = 31
+"""The bitwise or of integers, or the logical or of `bool`s."""
 comptime OP_XOR = 32
+"""The bitwise exclusive or of integers or `bool`s."""
 
 comptime OP_WHERE = 40
+"""`s1` where `s0`, a `bool`, is true, and `s2` elsewhere."""
 
 comptime OP_REDUCE = 50
 """A reduction keeping dimensions; `arg[0]` is `REDUCE_SUM` or
 `REDUCE_MAX` and `arg[1:]` are the reduced axes."""
 
 comptime OP_CONTIGUOUS = 60
+"""The value of `s0` in memory of its own. Never shared with an equal node."""
 comptime OP_DETACH = 62
+"""The value of `s0`, which `gradient` treats as a constant."""
 comptime OP_CONV = 63
 """The value of `s0`, which other operations compute as the convolution
 of `s1` by the weight `s2`; `arg` is the groups, stride, dilation, and
@@ -104,27 +139,57 @@ comptime OP_DROPPED = 68
 so computes it again before anything reads it."""
 
 comptime REDUCE_SUM = 0
+"""As `arg[0]` of an `OP_REDUCE` node: adds the elements up."""
 comptime REDUCE_MAX = 1
+"""As `arg[0]` of an `OP_REDUCE` node: takes the largest element."""
 
 
 def is_movement(op: Int) -> Bool:
-    """Whether `op` only re-indexes its input."""
+    """Tells whether `op` only re-indexes its input.
+
+    Args:
+        op: The operation code.
+
+    Returns:
+        True for `OP_RESHAPE` to `OP_WINDOW`.
+    """
     return op >= OP_RESHAPE and op <= OP_WINDOW
 
 
 def is_unary(op: Int) -> Bool:
-    """Whether `op` is an elementwise operation of one input."""
+    """Tells whether `op` is an elementwise operation of one input.
+
+    Args:
+        op: The operation code.
+
+    Returns:
+        True for `OP_NEG` to `OP_CAST`.
+    """
     return op >= OP_NEG and op <= OP_CAST
 
 
 def is_binary(op: Int) -> Bool:
-    """Whether `op` is an elementwise operation of two inputs."""
+    """Tells whether `op` is an elementwise operation of two inputs.
+
+    Args:
+        op: The operation code.
+
+    Returns:
+        True for `OP_ADD` to `OP_XOR`.
+    """
     return op >= OP_ADD and op <= OP_XOR
 
 
 def is_elementwise(op: Int) -> Bool:
-    """Whether `op` computes each output element from the same element of
-    its inputs."""
+    """Tells whether `op` computes each output element from the same element
+    of its inputs.
+
+    Args:
+        op: The operation code.
+
+    Returns:
+        True for `OP_NEG` to `OP_WHERE`, and for `OP_DETACH`.
+    """
     return (op >= OP_NEG and op <= OP_WHERE) or op == OP_DETACH
 
 
@@ -147,7 +212,14 @@ def is_marker(op: Int) -> Bool:
 
 
 def op_name(op: Int) -> String:
-    """The name of an operation code, for printing."""
+    """Returns the name of an operation code, for printing.
+
+    Args:
+        op: The operation code.
+
+    Returns:
+        The name without `OP_`, or "?" if there is no such operation.
+    """
     var names: List[String] = [
         "BUFFER",
         "CONST",
@@ -185,31 +257,33 @@ def op_name(op: Int) -> String:
     ]
     if op >= 0 and op <= OP_XOR:
         return names[op]
-    if op == OP_WHERE:
-        return "WHERE"
-    if op == OP_REDUCE:
-        return "REDUCE"
-    if op == OP_CONTIGUOUS:
-        return "CONTIGUOUS"
-    if op == OP_DETACH:
-        return "DETACH"
-    if op == OP_CONV:
-        return "CONV"
-    if op == OP_COPY:
-        return "COPY"
-    if op == OP_GATHER:
-        return "GATHER"
-    if op == OP_SCATTER_ADD:
-        return "SCATTER_ADD"
-    if op == OP_GELU:
-        return "GELU"
-    if op == OP_MAX_POOL:
-        return "MAX_POOL"
-    if op == OP_ROUND_GRAD:
-        return "ROUND_GRAD"
-    if op == OP_DROPPED:
-        return "DROPPED"
-    return "?"
+    match op:
+        case == OP_WHERE:
+            return "WHERE"
+        case == OP_REDUCE:
+            return "REDUCE"
+        case == OP_CONTIGUOUS:
+            return "CONTIGUOUS"
+        case == OP_DETACH:
+            return "DETACH"
+        case == OP_CONV:
+            return "CONV"
+        case == OP_COPY:
+            return "COPY"
+        case == OP_GATHER:
+            return "GATHER"
+        case == OP_SCATTER_ADD:
+            return "SCATTER_ADD"
+        case == OP_GELU:
+            return "GELU"
+        case == OP_MAX_POOL:
+            return "MAX_POOL"
+        case == OP_ROUND_GRAD:
+            return "ROUND_GRAD"
+        case == OP_DROPPED:
+            return "DROPPED"
+        case _:
+            return "?"
 
 
 # ---- nodes and buffers
@@ -248,6 +322,18 @@ struct Node(Movable):
         var arg: List[Int],
         device: Device,
     ):
+        """Creates a node nothing refers to yet.
+
+        Args:
+            op: The operation code.
+            dtype: The element type of the result.
+            shape: The shape of the result.
+            s0: The first input's id, or -1.
+            s1: The second input's id, or -1.
+            s2: The third input's id, or -1.
+            arg: Operation-specific integers.
+            device: Where the result is.
+        """
         self.op = op
         self.dtype = dtype
         self.rc = 0
@@ -264,8 +350,15 @@ struct NodeKey(Copyable, Equatable, Hashable):
     type, inputs, and argument, flattened."""
 
     var data: List[Int]
+    """The integers that identify it. `schedule` and the plan cache put
+    others here, for whole graphs and kernels."""
 
     def __init__(out self, var data: List[Int]):
+        """Creates a key equal to every other of the same integers.
+
+        Args:
+            data: The integers.
+        """
         self.data = data^
 
 
@@ -286,6 +379,13 @@ struct Buffer(Movable):
     (counted in `rc` too)."""
 
     def __init__(out self, ptr: BytePtr, nbytes: Int, device: Device):
+        """Describes memory that nothing refers to yet.
+
+        Args:
+            ptr: The first byte.
+            nbytes: The size in bytes.
+            device: Whose memory it is.
+        """
         self.ptr = ptr
         self.device = device
         self.nbytes = nbytes
@@ -302,6 +402,11 @@ struct GradSlot(Movable):
     """The node id of the accumulated gradient, or -1."""
 
     def __init__(out self, node: Int):
+        """Creates a slot without a gradient.
+
+        Args:
+            node: The tensor's current node id.
+        """
         self.node = node
         self.grad = -1
 
@@ -344,6 +449,7 @@ struct Stats(Copyable):
     `MiniJit` replays (with their gathers, scatters, and copies)."""
 
     def __init__(out self):
+        """Starts every counter at zero."""
         self.nodes_created = 0
         self.nodes_reused = 0
         self.kernels_run = 0
@@ -372,17 +478,22 @@ use have been at their peak."""
 def _padded(nbytes: Int) -> Int:
     """Whole cache lines, plus one the SIMD loops may read or write past
     the last element."""
-    return ((nbytes + 63) // 64) * 64 + 64
+    return align_up(nbytes, 64) + 64
 
 
 struct Graph(Movable):
     """The arena of nodes and buffers behind every tensor."""
 
     var nodes: List[Node]
+    """The nodes by id, free slots included. Adding a node may move them."""
     var free_nodes: List[Int]
+    """The ids in `nodes` to use again."""
     var table: Dict[NodeKey, Int]
+    """The id of each hash-consed node that is alive."""
     var buffers: List[Buffer]
+    """The buffers by id, free slots included."""
     var free_buffers: List[Int]
+    """The ids in `buffers` to use again."""
     var pool: Dict[Int, List[BytePtr]]
     """Freed allocations by size, reused by `alloc_buffer`."""
     var pool_used: Dict[Int, Int]
@@ -391,25 +502,32 @@ struct Graph(Movable):
     var pool_clock: Int
     """How often memory was taken or given back so far."""
     var pool_bytes: Int
+    """The bytes of freed memory in `pool`."""
     var live_bytes: Int
     """The memory all buffers together hold (see `Stats.bytes_peak`)."""
     var stamp: List[Int]
     """Per-node visit marks for traversals; see `next_epoch`."""
     var epoch: Int
+    """The mark of the last traversal."""
     var pos: List[Int]
     """Per-node index into the last `toposort` result; valid for nodes
     whose `stamp` is the current `epoch`."""
     var grad_slots: List[GradSlot]
+    """The tensors that require a gradient, free slots included."""
     var free_slots: List[Int]
+    """The indices in `grad_slots` to use again."""
     var training: Bool
     """Whether layers such as dropout are in training mode."""
     var autocast: DT
     """The type `minigrad.autocast` computes products in; `float32` if it is
     off."""
     var rng_state: UInt64
+    """The state of the generator that random tensors are seeded from."""
     var stats: Stats
+    """What the engine did so far."""
 
     def __init__(out self):
+        """Creates an empty graph, not in training mode."""
         self.nodes = List[Node]()
         self.free_nodes = List[Int]()
         self.table = Dict[NodeKey, Int]()
@@ -477,10 +595,9 @@ struct Graph(Movable):
         var device = self._device_of(op, s0, s1, s2, arg)
         if op != OP_BUFFER and op != OP_CONTIGUOUS:
             var key = Self._key(op, dtype, s0, s1, s2, arg)
-            var found = self.table.get(key)
-            if found:
+            if case .some(found) = self.table.get(key):
                 self.stats.nodes_reused += 1
-                return found.value()
+                return found
             var id = self._new_slot(
                 Node(op, dtype, shape^, s0, s1, s2, arg^, device)
             )
@@ -493,12 +610,15 @@ struct Graph(Movable):
     ) -> Device:
         """Where a node's result is: with its inputs. The builders in
         `UOp` have checked that the inputs agree."""
-        if op == OP_BUFFER:
-            return self.buffers[arg[0]].device
-        if op == OP_CONST:
-            return Device(arg[1])
-        if op == OP_COPY:
-            return Device(arg[0])
+        match op:
+            case == OP_BUFFER:
+                return self.buffers[arg[0]].device
+            case == OP_CONST:
+                return Device(arg[1])
+            case == OP_COPY:
+                return Device(arg[0])
+            case _:
+                pass
         var code = Device.ANY.code
         if s0 >= 0:
             code = self.nodes[s0].device.code
@@ -528,12 +648,20 @@ struct Graph(Movable):
         return len(self.nodes) - 1
 
     def incref(mut self, id: Int):
-        """Adds a reference to node `id`."""
+        """Adds a reference to node `id`.
+
+        Args:
+            id: The node's id.
+        """
         self.nodes[id].rc += 1
 
     def decref(mut self, id: Int):
         """Drops a reference to node `id`, freeing it and any inputs that
-        become unreferenced."""
+        become unreferenced.
+
+        Args:
+            id: The node's id.
+        """
         self.nodes[id].rc -= 1
         if self.nodes[id].rc > 0:
             return
@@ -579,7 +707,12 @@ struct Graph(Movable):
 
     def become_buffer(mut self, n: Int, buffer: Int):
         """Rewrites node `n` in place into a `BUFFER` node sharing
-        `buffer`: the node has been realized."""
+        `buffer`: the node has been realized.
+
+        Args:
+            n: The node's id.
+            buffer: The id of the buffer that holds its value.
+        """
         var dead = List[Int]()
         self._unlink(n, dead)
         self.buffers[buffer].rc += 1
@@ -625,12 +758,16 @@ struct Graph(Movable):
             self.decref(d)
 
     def next_epoch(mut self) -> Int:
-        """Starts a traversal: returns a mark no entry of `stamp` holds."""
+        """Starts a traversal: returns a mark no entry of `stamp` holds.
+
+        Returns:
+            The new value of `epoch`.
+        """
         self.epoch += 1
         return self.epoch
 
     def toposort(mut self, roots: List[Int]) -> List[Int]:
-        """The nodes reachable from `roots`, each after its inputs.
+        """Sorts the nodes reachable from `roots`, each after its inputs.
 
         Until the next traversal, `pos[n]` is the index of node `n` in
         the result, for the nodes `n` with `stamp[n] == epoch`.
@@ -677,6 +814,9 @@ struct Graph(Movable):
         """Allocates at least `nbytes` of uninitialized, 64-byte-aligned
         memory on the CPU, padded by 64 bytes.
 
+        Args:
+            nbytes: The size of the array to store.
+
         Returns:
             The buffer id, with a reference count of zero.
         """
@@ -692,23 +832,38 @@ struct Graph(Movable):
                     self.pool_bytes -= size
             except:
                 pass
-        if not pooled:
-            self._trim_pool(size)
-        var ptr = pooled.value() if pooled else unsafe_alloc[Byte](
-            size, alignment=64
-        )
+        var ptr: BytePtr
+        match pooled:
+            case .some(freed):
+                ptr = freed
+            case .none:
+                self._trim_pool(size)
+                # SAFETY: `size` is at least 64. The memory goes to one
+                # `Buffer`, which `release_buffer` gives back once, to the
+                # pool or to the system. It is documented as uninitialized.
+                ptr = unsafe_alloc[Byte](size, alignment=64)
         return self._new_buffer(ptr, size, Device.CPU)
 
     def alloc_buffer(mut self, nbytes: Int, device: Device) raises -> Int:
         """Allocates a buffer like `alloc_buffer(nbytes)` on `device`.
 
+        Args:
+            nbytes: The size of the array to store.
+            device: Whose memory to use. `ANY` is the CPU.
+
+        Returns:
+            The buffer id, with a reference count of zero.
+
         Raises:
-            If the device has not enough memory.
+            Error: If `device` is the GPU, and there is no usable one or it does
+                not have enough memory.
         """
         if device.or_cpu() == Device.CPU:
             return self.alloc_buffer(nbytes)
         var size = _padded(nbytes)
         var address = cuda()[].alloc(size)
+        # SAFETY: The CPU never reads through this pointer: `buffer_ptr`
+        # refuses to return it, and `release_buffer` frees it as an address.
         return self._new_buffer(
             BytePtr(unsafe_from_address=Int(address)), size, device
         )
@@ -731,6 +886,9 @@ struct Graph(Movable):
                     oldest = entry.key
                     when = used
             try:
+                # SAFETY: The pool holds only pointers from `unsafe_alloc`,
+                # each once and after its last buffer was released. `pop`
+                # takes this one out.
                 self.pool[oldest].pop().unsafe_free()
             except:
                 return
@@ -752,7 +910,11 @@ struct Graph(Movable):
 
     def release_buffer(mut self, id: Int):
         """Drops a reference to buffer `id`, recycling its memory when it
-        was the last."""
+        was the last.
+
+        Args:
+            id: The buffer's id.
+        """
         self.buffers[id].rc -= 1
         if self.buffers[id].rc > 0:
             return
@@ -769,6 +931,9 @@ struct Graph(Movable):
                 # it refuses only after a failure it has already reported.
                 print("minigrad: GPU memory not freed:", e)
             return
+        # SAFETY: For both calls of `unsafe_free` below: memory of the CPU
+        # came from `unsafe_alloc`, the last reference to it is gone, and it
+        # is not in the pool.
         if self.pool_bytes + size > POOL_LIMIT_BYTES:
             ptr.unsafe_free()
             return
@@ -783,21 +948,41 @@ struct Graph(Movable):
             ptr.unsafe_free()
 
     def hold(mut self, id: Int):
-        """Keeps buffer `id` alive for a capture."""
+        """Keeps buffer `id` alive for a capture.
+
+        Args:
+            id: The buffer's id.
+        """
         self.buffers[id].rc += 1
         self.buffers[id].held += 1
 
     def unhold(mut self, id: Int):
-        """Drops a capture's hold on buffer `id`."""
+        """Drops a capture's hold on buffer `id`.
+
+        Args:
+            id: The buffer's id.
+        """
         self.buffers[id].held -= 1
         self.release_buffer(id)
 
     def copy_buffer(mut self, src: Int, dst: Int, count: Int) raises:
         """Copies the first `count` bytes of buffer `src` into `dst`,
-        whichever devices they are on."""
+        whichever devices they are on.
+
+        Args:
+            src: The id of the buffer to read.
+            dst: The id of the buffer to write, another one.
+            count: The number of bytes, at most the size of either buffer.
+
+        Raises:
+            Error: If one of them is on the GPU and its driver refuses, or `src`
+                is and a kernel started there before met an index out of range.
+        """
         ref s = self.buffers[src]
         ref d = self.buffers[dst]
         if s.device == Device.CPU and d.device == Device.CPU:
+            # SAFETY: Both buffers are the CPU's and hold `count` bytes, as
+            # the caller promises. Two buffers never share memory.
             unsafe_memcpy(dest=d.ptr, src=s.ptr, count=count)
             return
         var gpu = cuda()
@@ -811,7 +996,17 @@ struct Graph(Movable):
         self.stats.device_copies += 1
 
     def buffer_ptr(self, node: Int) -> BytePtr:
-        """The memory of `BUFFER` node `node`, which must be on the CPU."""
+        """Returns the memory of a `BUFFER` node.
+
+        Args:
+            node: The node's id.
+
+        Returns:
+            Its first byte. The pointer does not keep the node alive.
+
+        Preconditions:
+            The node must be on the CPU.
+        """
         ref buffer = self.buffers[self.nodes[node].arg[0]]
         if buffer.device != Device.CPU:
             # A caller that can raise checks first; reading on would be a
@@ -822,7 +1017,14 @@ struct Graph(Movable):
     # ---- gradient slots
 
     def new_grad_slot(mut self, node: Int) -> Int:
-        """Registers a tensor that requires a gradient."""
+        """Registers a tensor that requires a gradient.
+
+        Args:
+            node: The tensor's current node id.
+
+        Returns:
+            The index of its slot in `grad_slots`.
+        """
         if len(self.free_slots) > 0:
             var s = self.free_slots.pop()
             self.grad_slots[s].node = node
@@ -832,7 +1034,11 @@ struct Graph(Movable):
         return len(self.grad_slots) - 1
 
     def free_grad_slot(mut self, slot: Int):
-        """Unregisters a gradient slot, dropping its gradient."""
+        """Unregisters a gradient slot, dropping its gradient.
+
+        Args:
+            slot: The index `new_grad_slot` returned.
+        """
         var g = self.grad_slots[slot].grad
         self.grad_slots[slot].node = -1
         self.grad_slots[slot].grad = -1
@@ -841,11 +1047,19 @@ struct Graph(Movable):
             self.decref(g)
 
     def live_nodes(self) -> Int:
-        """The number of nodes in use."""
+        """Counts the nodes in use.
+
+        Returns:
+            The length of `nodes` without its free slots.
+        """
         return len(self.nodes) - len(self.free_nodes)
 
     def live_buffers(self) -> Int:
-        """The number of buffers in use."""
+        """Counts the buffers in use.
+
+        Returns:
+            The length of `buffers` without its free slots.
+        """
         return len(self.buffers) - len(self.free_buffers)
 
 
@@ -856,10 +1070,15 @@ def _init_graph() -> Graph:
 comptime _GRAPH = _Global["minigrad_graph", _init_graph]
 
 
-@always_inline
+@inline(.always)
 def graph() -> Pointer[Graph, MutUnsafeUntrackedOrigin]:
-    """The process-wide graph. Not thread safe: build tensors on one
-    thread."""
+    """Returns the process-wide graph, creating it on the first call.
+
+    It is not thread safe: build tensors on one thread.
+
+    Returns:
+        A pointer that stays valid until the program ends.
+    """
     try:
         return _GRAPH.get_or_create_ptr()
     except:

@@ -43,10 +43,7 @@ def main() raises:
     if action == "encode":
         var tok = BPETokenizer("data/gpt2/vocab.json", "data/gpt2/merges.txt")
         var ids = tok.encode(String(args[2]))
-        var s = String("")
-        for i in range(len(ids)):
-            s += (" " if i > 0 else "") + String(ids[i])
-        print(s)
+        print(" ".join(ids))
         return
     if action == "ppl":
         # Windows of 512 tokens, one after another from the start.
@@ -146,73 +143,70 @@ def main() raises:
         )
         return
     var model = GPT2("data/gpt2/model.safetensors", dtype=dtype)
-    if action == "logits":
-        var l = model.forward(nums, 0).tolist()
-        var s = String("")
-        for i in range(len(l)):
-            s += (" " if i > 0 else "") + String(l[i])
-        print(s)
-    elif action == "greedy":
-        var ids = List[Int]()
-        for i in range(1, len(nums)):
-            ids.append(nums[i])
-        var out = model.generate(ids, nums[0])
-        var s = String("")
-        for i in range(len(out)):
-            s += (" " if i > 0 else "") + String(out[i])
-        print(s)
-    elif action == "bench":
-        var n = nums[0]
-        var ids = List[Int]()
-        for i in range(1, len(nums)):
-            ids.append(nums[i])
-        var t0 = perf_counter_ns()
-        var logits = model.forward(ids, 0)
-        _ = sample(logits.tolist(), 0.0, 0)
-        var t1 = perf_counter_ns()
-        # Again: plans exist now (the cache is simply overwritten).
-        logits = model.forward(ids, 0)
-        var tok = sample(logits.tolist(), 0.0, 0)
-        var t2 = perf_counter_ns()
-        var pos = len(ids)
-        var times = List[Int]()
-        var compiled = graph()[].stats.kernels_compiled
-        var run0 = graph()[].stats.kernels_run
-        var total = 0
-        for i in range(n):
-            if i == 1:
-                graph()[].stats.ns_group = 0
-                graph()[].stats.ns_build = 0
-                graph()[].stats.ns_execute = 0
-                total = 0
-            var s = perf_counter_ns()
-            logits = model.decode(tok, pos)
-            tok = sample(logits.tolist(), 0.0, 0)
-            var dt = Int(perf_counter_ns() - s)
-            times.append(dt)
-            total += dt
-            pos += 1
-        var first = times[0]
-        sort(times)
-        var st = graph()[].stats.copy()
-        print(
-            t"prompt of {len(ids)} tokens: {Float64(t1 - t0) / 1e6} ms cold,"
-            t" {Float64(t2 - t1) / 1e6} ms warm; first decode step"
-            t" {Float64(first) / 1e6} ms; decode median"
-            t" {Float64(times[len(times) // 2]) / 1e6} ms, min"
-            t" {Float64(times[0]) / 1e6} ms over {n} steps"
-        )
-        var per = Float64(max(1, n - 1)) * 1e3
-        print(
-            t"decode step (us): host work (graph building, sampling)"
-            t" {Float64(total - st.ns_group - st.ns_build - st.ns_execute) / per},"
-            t" choosing kernels {Float64(st.ns_group) / per}, building kernels"
-            t" {Float64(st.ns_build) / per}, running kernels"
-            t" {Float64(st.ns_execute) / per}"
-        )
-        print(
-            t"kernels per decode step: {(st.kernels_run - run0) // max(1, n)};"
-            t" plans built during decode: {st.kernels_compiled - compiled}"
-        )
-    else:
-        raise Error(t"unknown action {action}")
+    match action:
+        case "logits":
+            var l = model.forward(nums, 0).tolist()
+            print(" ".join(l))
+        case "greedy":
+            var ids = List[Int]()
+            for i in range(1, len(nums)):
+                ids.append(nums[i])
+            var out = model.generate(ids, nums[0])
+            print(" ".join(out))
+        case "bench":
+            var n = nums[0]
+            var ids = List[Int]()
+            for i in range(1, len(nums)):
+                ids.append(nums[i])
+            var t0 = perf_counter_ns()
+            var logits = model.forward(ids, 0)
+            _ = sample(logits.tolist(), 0.0, 0)
+            var t1 = perf_counter_ns()
+            # Again: plans exist now (the cache is simply overwritten).
+            logits = model.forward(ids, 0)
+            var tok = sample(logits.tolist(), 0.0, 0)
+            var t2 = perf_counter_ns()
+            var pos = len(ids)
+            var times = List[Int]()
+            var compiled = graph()[].stats.kernels_compiled
+            var run0 = graph()[].stats.kernels_run
+            var total = 0
+            for i in range(n):
+                if i == 1:
+                    graph()[].stats.ns_group = 0
+                    graph()[].stats.ns_build = 0
+                    graph()[].stats.ns_execute = 0
+                    total = 0
+                var s = perf_counter_ns()
+                logits = model.decode(tok, pos)
+                tok = sample(logits.tolist(), 0.0, 0)
+                var dt = Int(perf_counter_ns() - s)
+                times.append(dt)
+                total += dt
+                pos += 1
+            var first = times[0]
+            sort(times)
+            var st = graph()[].stats.copy()
+            print(
+                t"prompt of {len(ids)} tokens: {Float64(t1 - t0) / 1e6} ms"
+                t" cold, {Float64(t2 - t1) / 1e6} ms warm; first decode step"
+                t" {Float64(first) / 1e6} ms; decode median"
+                t" {Float64(times[len(times) // 2]) / 1e6} ms, min"
+                t" {Float64(times[0]) / 1e6} ms over {n} steps"
+            )
+            var per = Float64(max(1, n - 1)) * 1e3
+            var host = total - st.ns_group - st.ns_build - st.ns_execute
+            print(
+                t"decode step (us): host work (graph building, sampling)"
+                t" {Float64(host) / per},"
+                t" choosing kernels {Float64(st.ns_group) / per}, building"
+                t" kernels {Float64(st.ns_build) / per}, running kernels"
+                t" {Float64(st.ns_execute) / per}"
+            )
+            print(
+                t"kernels per decode step:"
+                t" {(st.kernels_run - run0) // max(1, n)}; plans built during"
+                t" decode: {st.kernels_compiled - compiled}"
+            )
+        case _:
+            raise Error(t"unknown action {action}")

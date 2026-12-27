@@ -14,6 +14,8 @@ from minigrad.runtime.pool import (
 
 def _count(ctx: Int, i: Int):
     """Adds 1 to the number at `ctx` for task `i`."""
+    # SAFETY: `ctx` is the address of a list with an element for each task,
+    # which the caller of `run_parallel()` keeps; the additions are atomic.
     var counts = Pointer[Int64, MutUnsafeUntrackedOrigin](
         unsafe_from_address=ctx
     )
@@ -95,6 +97,8 @@ def _slice_ns() -> Int:
 def _store_slice(ctx: Int, i: Int):
     """Stores how long this thread may run at a time as number `i`."""
     sleep(0.001)  # So that other threads get tasks too.
+    # SAFETY: `ctx` is the address of a list with an element for each task,
+    # which `test_short_slices()` keeps, and only this task writes number `i`.
     var slices = Pointer[Int64, MutUnsafeUntrackedOrigin](
         unsafe_from_address=ctx
     )

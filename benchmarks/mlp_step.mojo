@@ -1,4 +1,4 @@
-"""Time per training step of a two-layer MLP on random data.
+"""Times training steps of a two-layer MLP on random data.
 
     mojo run -I . benchmarks/mlp_step.mojo [BATCH] [HIDDEN] [STEPS] [jit]
 
@@ -58,28 +58,19 @@ def main() raises:
     sort(times)
     var st = graph()[].stats.copy()
     var half = Float64(steps - steps // 2) * 1e3
+    var construct = total - st.ns_group - st.ns_build - st.ns_execute
     print(
-        "per step (us): graph construction",
-        Float64(total - st.ns_group - st.ns_build - st.ns_execute) / half,
-        " grouping",
-        Float64(st.ns_group) / half,
-        " kernel building",
-        Float64(st.ns_build) / half,
-        " execution",
-        Float64(st.ns_execute) / half,
+        t"per step (us): graph construction {Float64(construct) / half}"
+        t"  grouping {Float64(st.ns_group) / half}"
+        t"  kernel building {Float64(st.ns_build) / half}"
+        t"  execution {Float64(st.ns_execute) / half}"
     )
-    print("batch", batch, "hidden", hidden, "steps", steps, "final loss", loss)
+    print(t"batch {batch} hidden {hidden} steps {steps} final loss {loss}")
     print(
-        "median step:",
-        Float64(times[len(times) // 2]) / 1e3,
-        "us   min:",
-        Float64(times[0]) / 1e3,
-        "us   first:",
-        "(includes plan building)",
+        t"median step: {Float64(times[len(times) // 2]) / 1e3} us   min:"
+        t" {Float64(times[0]) / 1e3} us   first: (includes plan building)"
     )
     print(
-        "kernels per step:",
-        st.kernels_run // steps,
-        "  plans built in total:",
-        st.kernels_compiled,
+        t"kernels per step: {st.kernels_run // steps}   plans built in total:"
+        t" {st.kernels_compiled}"
     )

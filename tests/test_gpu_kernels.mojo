@@ -19,7 +19,6 @@ from minigrad.graph import (
     OP_MAX,
     OP_MOD,
     OP_MUL,
-    OP_NEG,
     OP_OR,
     OP_RECIP,
     OP_SIN,
@@ -30,7 +29,7 @@ from minigrad.graph import (
     graph,
 )
 from minigrad.jit import MiniJit
-from minigrad.nn import SGD, Embedding
+from minigrad.nn import Embedding, SGD
 from minigrad.runtime.cuda import cuda
 from minigrad.runtime.dense import DenseProduct, dense_product
 from minigrad.runtime.gpu import _COMPILED
@@ -75,6 +74,8 @@ def _check(got: Tensor, want: Tensor, what: String, ulps: Float64 = 0) raises:
     if not dt.is_float():
         var pg = g.data_ptr()
         var pw = w.data_ptr()
+        # SAFETY: each tensor is on the CPU in a buffer of `n` elements, and
+        # is kept past the loop.
         for i in range(n * dt.itemsize()):
             if pg.unsafe_offset(i)[] != pw.unsafe_offset(i)[]:
                 var at = i // dt.itemsize()
@@ -329,7 +330,7 @@ def test_functions() raises:
                 want.append(_c(op, v))
             var got = Tensor(x.to("CUDA").uop().alu1(op)).tolist()
             var e = _worst(got, want, xs, dt)
-            print("op", op, dt, "worst error", e, "ulp")
+            print(t"op {op} {dt} worst error {e} ulp")
             assert_true(e < 3)
     assert_equal(_staged(), staged)
 
@@ -383,7 +384,7 @@ def test_pow() raises:
         var x = Tensor.from_list(bases, [n], dt).to("CUDA").realize()
         var y = Tensor.from_list(powers, [n], dt).to("CUDA").realize()
         var e = _worst(x.pow(y).tolist(), want, bases, dt)
-        print("pow", dt, "worst error", e, "ulp")
+        print(t"pow {dt} worst error {e} ulp")
         assert_true(e < (2.0 if dt == DT.float32 else 1000.0))
 
 
@@ -694,7 +695,7 @@ def _products_in_16_bits() raises:
                 # Not a number, in every sum of a row.
                 a = (
                     (Tensor.arange(s[0]).reshape(s[0], 1).eq(Tensor(3.0)))
-                    .where(Tensor(nan[DType.float64]()).cast(types[0]), a)
+                    .where(Tensor(nan[.float64]()).cast(types[0]), a)
                     .realize()
                 )
             var x = a.to("CUDA").realize()
@@ -797,15 +798,24 @@ def test_dense_forms() raises:
 
     var rows = steps(128, 96)
     var columns = steps(96, 1)
-    var found = find(rows, columns, steps(128, 64), steps(64, 1), 0)
-    assert_true(found and found.value().a.by_term)
-    assert_true(not found.value().b.by_term and not found.value().swapped)
-    found = find(rows, columns, steps(128, 1), steps(64, 128), 0)
-    assert_true(found and not found.value().a.by_term)
+    guard case .some(plain) = find(
+        rows, columns, steps(128, 64), steps(64, 1), 0
+    ) else:
+        raise Error("not dense: A's terms adjacent")
+    assert_true(plain.a.by_term)
+    assert_true(not plain.b.by_term and not plain.swapped)
+    guard case .some(turned) = find(
+        rows, columns, steps(128, 1), steps(64, 128), 0
+    ) else:
+        raise Error("not dense: A's rows adjacent")
+    assert_true(not turned.a.by_term)
     # The output's columns are not adjacent, but its rows are.
-    found = find(steps(128, 1), steps(96, 128), steps(128, 64), steps(64, 1), 0)
-    assert_true(found and found.value().swapped)
-    assert_equal(found.value().m, 96)
+    guard case .some(swapped) = find(
+        steps(128, 1), steps(96, 128), steps(128, 64), steps(64, 1), 0
+    ) else:
+        raise Error("not dense: the output's rows adjacent")
+    assert_true(swapped.swapped)
+    assert_equal(swapped.m, 96)
     # Vectors that are not aligned; neither side adjacent; uneven steps; and
     # one row for all.
     assert_true(not find(rows, columns, steps(128, 64), steps(64, 1), 4))

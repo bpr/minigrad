@@ -31,8 +31,11 @@ struct Batcher(Movable):
     """Runs generation requests together; see the module docstring."""
 
     var model: GPT2
+    """The model every request runs on."""
     var temperature: Float64
+    """The sampling temperature, for every request; 0 is greedy."""
     var top_k: Int
+    """How many of the likeliest tokens sampling considers; 0 is all."""
     var stop_at_eot: Bool
     """Whether a request ends when it produces `<|endoftext|>`."""
     var prompts: List[List[Int]]
@@ -42,7 +45,9 @@ struct Batcher(Movable):
     var outputs: List[List[Int]]
     """Every request's new tokens so far."""
     var done: List[Bool]
+    """Whether each request is complete, by request id."""
     var waiting: Deque[Int]
+    """The ids of the requests not yet in a slot, oldest first."""
     var slot_request: List[Int]
     """The request in each slot, or -1."""
     var slot_pos: List[Int]
@@ -55,15 +60,16 @@ struct Batcher(Movable):
         top_k: Int = 0,
         stop_at_eot: Bool = True,
     ):
-        """A batcher with `model.batch` slots.
+        """Creates a batcher with `model.batch` slots, all free.
 
         Args:
             model: The model; its `batch` sets how many requests run at
                 once.
-            temperature: As for `GPT2.generate`, for every request.
-            top_k: As for `GPT2.generate`.
-            stop_at_eot: End a request at `<|endoftext|>` (kept in its
-                output).
+            temperature: As for `GPT2.generate()`, for every request
+                (defaults to 0.0).
+            top_k: As for `GPT2.generate()` (defaults to 0).
+            stop_at_eot: Whether to end a request at `<|endoftext|>`, which
+                its output keeps (defaults to `True`).
         """
         var slots = model.batch
         self.model = model^
@@ -87,7 +93,11 @@ struct Batcher(Movable):
             max_new_tokens: The most tokens to generate (at least 1).
 
         Returns:
-            The request's id, for `output` and `finished`.
+            The request's id, for `output()` and `finished()`.
+
+        Raises:
+            Error: If the prompt is empty or fills the model's context, or
+                `max_new_tokens` is below 1.
         """
         if len(prompt) < 1 or len(prompt) >= self.model.max_context:
             raise Error(
@@ -105,15 +115,35 @@ struct Batcher(Movable):
         return id
 
     def output(self, id: Int) -> List[Int]:
-        """The tokens request `id` has generated so far."""
+        """Returns the tokens a request has generated so far.
+
+        Args:
+            id: An id that `submit()` returned.
+
+        Returns:
+            A copy of the new tokens, without the prompt; empty while the
+            request waits for a slot.
+        """
         return self.outputs[id].copy()
 
     def finished(self, id: Int) -> Bool:
-        """Whether request `id` is complete."""
+        """Returns whether a request is complete.
+
+        Args:
+            id: An id that `submit()` returned.
+
+        Returns:
+            `True` once the request has reached its limit of new tokens, the
+            end of the context, or, with `stop_at_eot`, `<|endoftext|>`.
+        """
         return self.done[id]
 
     def active(self) -> Int:
-        """The requests running now."""
+        """Counts the requests running now.
+
+        Returns:
+            The number of occupied slots; waiting requests don't count.
+        """
         var n = 0
         for r in self.slot_request:
             if r >= 0:
@@ -124,8 +154,14 @@ struct Batcher(Movable):
         """Admits waiting requests to free slots, then advances every
         running request by one token.
 
+        A request gets its first token when it is admitted and, unless that
+        completes it, its second in the same step.
+
         Returns:
             Whether any request is still running or waiting.
+
+        Raises:
+            Error: If a prompt holds a token outside the model's vocabulary.
         """
         # Admit: process each new prompt into the lowest free slot; its
         # logits give its first token.

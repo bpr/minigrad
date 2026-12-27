@@ -36,7 +36,7 @@ Narrow integers are kept in 32-bit registers, extended according to their
 sign, and 16-bit floats as the `float32` of the same value.
 """
 
-from std.math import sqrt
+from std.math import align_up, ceildiv, sqrt
 from std.memory import bitcast
 
 from minigrad.dtype import DT
@@ -95,6 +95,7 @@ struct Tiling(Copyable):
     """How a kernel's work is divided among threads."""
 
     var outputs: Int
+    """The output elements, or, for a scatter, the elements it adds."""
     var terms: Int
     """The terms reduced into each output (1 if none are)."""
     var by_block: Bool
@@ -105,18 +106,36 @@ struct Tiling(Copyable):
     """The terms in each part but the last."""
 
     def blocks(self) -> Int:
-        """The number of blocks to launch."""
+        """The number of blocks to launch.
+
+        Returns:
+            The blocks of `THREADS` threads that `kernel` needs; `combine`
+            is not counted.
+        """
         if self.by_block:
             return self.outputs * self.parts
-        return (self.outputs + THREADS - 1) // THREADS * self.parts
+        return ceildiv(self.outputs, THREADS) * self.parts
 
     def partial_results(self) -> Int:
-        """The number of results `combine` reduces, if there are parts."""
+        """The number of results `combine` reduces, if there are parts.
+
+        Returns:
+            One for each part of each output.
+        """
         return self.outputs * self.parts
 
 
 def choose_tiling(plan: Plan) -> Tiling:
-    """Decides how to divide a plan's work."""
+    """Decides how to divide a plan's work.
+
+    Args:
+        plan: The plan.
+
+    Returns:
+        The tiling: one part, unless the plan is a reduction of `THREADS`
+        terms or more into fewer than `_MANY_OUTPUTS` outputs, which may
+        have several.
+    """
     if plan.scatter_size >= 0:
         var elements = 1
         for s in plan.dims.sizes:
@@ -134,19 +153,14 @@ def choose_tiling(plan: Plan) -> Tiling:
         # each group of parts: the fewest steps in all.
         var parts = min(
             Int(sqrt(Float64(_PARTS_AT_ONCE * terms))),
-            4 * _BLOCKS_WANTED // ((outputs + THREADS - 1) // THREADS),
+            4 * _BLOCKS_WANTED // ceildiv(outputs, THREADS),
         )
-        var chunk = (terms + parts - 1) // parts
-        return Tiling(
-            outputs, terms, False, (terms + chunk - 1) // chunk, chunk
-        )
-    var parts = min(
-        (_BLOCKS_WANTED + outputs - 1) // outputs, terms // (4 * THREADS)
-    )
+        var chunk = ceildiv(terms, parts)
+        return Tiling(outputs, terms, False, ceildiv(terms, chunk), chunk)
+    var parts = min(ceildiv(_BLOCKS_WANTED, outputs), terms // (4 * THREADS))
     parts = max(parts, 1)
-    var chunk = (terms + parts - 1) // parts
-    chunk = (chunk + THREADS - 1) // THREADS * THREADS
-    return Tiling(outputs, terms, True, (terms + chunk - 1) // chunk, chunk)
+    var chunk = align_up(ceildiv(terms, parts), THREADS)
+    return Tiling(outputs, terms, True, ceildiv(terms, chunk), chunk)
 
 
 def _reads_rows(plan: Plan) -> Bool:
@@ -191,18 +205,27 @@ def computes_indices(plan: Plan) -> Bool:
 
 def constant_argument(dt: DT, bits: Int) -> UInt64:
     """The launch argument for a constant whose `CONST` argument is
-    `bits`: the contents of the register that will hold it."""
+    `bits`: the contents of the register that will hold it.
+
+    Args:
+        dt: The type of the constant.
+        bits: The bits of a `float64` if `dt` is a float, else the value.
+
+    Returns:
+        The argument. A 16-bit float is rounded to its type and passed as a
+        `float32`.
+    """
     if not dt.is_float():
         return UInt64(bits)
-    var v = bitcast[DType.float64](Int64(bits))
+    var v = bitcast[.float64](Int64(bits))
     if dt == DT.float64:
-        return bitcast[DType.uint64](v)
+        return bitcast[.uint64](v)
     var f = Float32(v)
     if dt == DT.float16:
-        f = v.cast[DType.float16]().cast[DType.float32]()
+        f = v.cast[.float16]().cast[.float32]()
     elif dt == DT.bfloat16:
-        f = v.cast[DType.bfloat16]().cast[DType.float32]()
-    return UInt64(bitcast[DType.uint32](f))
+        f = v.cast[.bfloat16]().cast[.float32]()
+    return UInt64(bitcast[.uint32](f))
 
 
 # ---- registers
@@ -245,8 +268,8 @@ def _hex(v: UInt64, digits: Int) -> String:
 def _float(ty: String, v: Float64) -> String:
     """A literal of type `f32` or `f64`."""
     if ty == "f64":
-        return "0d" + _hex(bitcast[DType.uint64](v), 16)
-    return "0f" + _hex(UInt64(bitcast[DType.uint32](Float32(v))), 8)
+        return "0d" + _hex(bitcast[.uint64](v), 16)
+    return "0f" + _hex(UInt64(bitcast[.uint32](Float32(v))), 8)
 
 
 struct _Renderer(Movable):
@@ -395,27 +418,28 @@ struct _Renderer(Movable):
         var ty = _type(dt)
         var kind = _kind(dt)
         var r: String
-        if op == OP_NEG:
-            if dt.is_float():
-                r = self.op(l, kind, "neg." + ty, a)
-            else:
-                var bits = 64 if dt.itemsize() == 8 else 32
-                r = self.op(l, kind, String(t"neg.s{bits}"), a)
-                return self.wrap(l, dt, r)
-        elif op == OP_SQRT:
-            r = self.op(l, kind, "sqrt.rn." + ty, a)
-        elif op == OP_RECIP:
-            r = self.op(
-                l, kind, "div.rn." + ty, String(t"{_float(ty, 1.0)}, {a}")
-            )
-        elif op == OP_TRUNC:
-            r = self.op(l, kind, String(t"cvt.rzi.{ty}.{ty}"), a)
-        elif op == OP_EXP:
-            r = self.exp(l, ty, a)
-        elif op == OP_LOG:
-            r = self.log(l, ty, a)
-        else:
-            r = self.sin(l, ty, a)
+        match op:
+            case == OP_NEG:
+                if dt.is_float():
+                    r = self.op(l, kind, "neg." + ty, a)
+                else:
+                    var bits = 64 if dt.itemsize() == 8 else 32
+                    r = self.op(l, kind, String(t"neg.s{bits}"), a)
+                    return self.wrap(l, dt, r)
+            case == OP_SQRT:
+                r = self.op(l, kind, "sqrt.rn." + ty, a)
+            case == OP_RECIP:
+                r = self.op(
+                    l, kind, "div.rn." + ty, String(t"{_float(ty, 1.0)}, {a}")
+                )
+            case == OP_TRUNC:
+                r = self.op(l, kind, String(t"cvt.rzi.{ty}.{ty}"), a)
+            case == OP_EXP:
+                r = self.exp(l, ty, a)
+            case == OP_LOG:
+                r = self.log(l, ty, a)
+            case _:
+                r = self.sin(l, ty, a)
         return self.round_half(l, dt, r)
 
     def binary(
@@ -434,37 +458,41 @@ struct _Renderer(Movable):
             return self.op(l, kind, "max." + ty, args)
         if dt.is_float():
             var r: String
-            if op == OP_ADD:
-                # No rounding mode given: the driver may fuse a product
-                # and a sum, as the CPU's compiler does.
-                r = self.op(l, kind, "add." + ty, args)
-            elif op == OP_SUB:
-                r = self.op(l, kind, "sub." + ty, args)
-            elif op == OP_MUL:
-                r = self.op(l, kind, "mul." + ty, args)
-            elif op == OP_DIV:
-                r = self.op(l, kind, "div.rn." + ty, args)
-            elif op == OP_MOD:
-                var q = self.op(l, kind, "div.rn." + ty, args)
-                q = self.op(l, kind, String(t"cvt.rzi.{ty}.{ty}"), q)
-                q = self.op(l, kind, "neg." + ty, q)
-                r = self.op(l, kind, "fma.rn." + ty, String(t"{q}, {b}, {a}"))
-            else:
-                r = self.pow(l, dt, a, b)
+            match op:
+                case == OP_ADD:
+                    # No rounding mode given: the driver may fuse a product
+                    # and a sum, as the CPU's compiler does.
+                    r = self.op(l, kind, "add." + ty, args)
+                case == OP_SUB:
+                    r = self.op(l, kind, "sub." + ty, args)
+                case == OP_MUL:
+                    r = self.op(l, kind, "mul." + ty, args)
+                case == OP_DIV:
+                    r = self.op(l, kind, "div.rn." + ty, args)
+                case == OP_MOD:
+                    var q = self.op(l, kind, "div.rn." + ty, args)
+                    q = self.op(l, kind, String(t"cvt.rzi.{ty}.{ty}"), q)
+                    q = self.op(l, kind, "neg." + ty, q)
+                    r = self.op(
+                        l, kind, "fma.rn." + ty, String(t"{q}, {b}, {a}")
+                    )
+                case _:
+                    r = self.pow(l, dt, a, b)
             return self.round_half(l, dt, r)
         var r: String
-        if op == OP_ADD:
-            r = self.op(l, kind, "add." + ty, args)
-        elif op == OP_SUB:
-            r = self.op(l, kind, "sub." + ty, args)
-        elif op == OP_MUL:
-            r = self.op(l, kind, "mul.lo." + ty, args)
-        else:
-            # Both truncate toward zero; by zero they give 0.
-            var name = String("div.") if op == OP_DIV else String("rem.")
-            r = self.op(l, kind, name + ty, args)
-            var p = self.nonzero(l, dt, b)
-            r = self.select(l, dt, r, "0", p)
+        match op:
+            case == OP_ADD:
+                r = self.op(l, kind, "add." + ty, args)
+            case == OP_SUB:
+                r = self.op(l, kind, "sub." + ty, args)
+            case == OP_MUL:
+                r = self.op(l, kind, "mul.lo." + ty, args)
+            case _:
+                # Both truncate toward zero; by zero they give 0.
+                var name = String("div.") if op == OP_DIV else String("rem.")
+                r = self.op(l, kind, name + ty, args)
+                var p = self.nonzero(l, dt, b)
+                r = self.select(l, dt, r, "0", p)
         return self.wrap(l, dt, r)
 
     def compare(
@@ -911,6 +939,15 @@ def render(plan: Plan, tiling: Tiling) -> String:
     `computes_indices`, the address for a bad index (`Cuda.index_note`),
     all as 64 bits. `combine` takes the output's address and that of the
     parts.
+
+    Args:
+        plan: The plan. It is taken as elementwise, a reduction, or a
+            scatter: `contraction_ptx` and `dense_ptx` are for tiles of
+            products.
+        tiling: How to divide it, from `choose_tiling`.
+
+    Returns:
+        A PTX module for `sm_60` and later.
     """
     var w = _Renderer()
     var dims = _thread_dims(plan)

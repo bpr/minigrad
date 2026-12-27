@@ -18,7 +18,7 @@ converts the weights as it reads them, so lower precision means less
 memory traffic and nothing else.
 """
 
-from std.math import exp
+from std.math import align_up, exp
 from std.utils.numerics import inf
 
 from minigrad.dtype import DT
@@ -33,9 +33,13 @@ struct GPT2Config(Copyable, Writable):
     """The sizes of a GPT-2 model."""
 
     var n_layer: Int
+    """The number of transformer layers."""
     var n_head: Int
+    """The attention heads of each layer, 64 dimensions wide each."""
     var n_embd: Int
+    """The width of the embeddings and of every layer's output."""
     var vocab_size: Int
+    """The number of tokens, and so of logits."""
     var n_ctx: Int
     """The longest sequence the position embedding covers."""
 
@@ -53,13 +57,16 @@ struct Weight(Copyable):
     """For `int8`: the scale of each output, shaped to broadcast."""
 
     def __init__(out self, w: Tensor, dtype: DT, out_axis: Int) raises:
-        """Converts `w` to `dtype`.
+        """Converts `w` to `dtype`, and realizes the result.
 
         Args:
             w: The weight, in `float32`.
             dtype: How to store it.
             out_axis: The dimension indexing outputs, which `int8` gives
                 a scale each.
+
+        Raises:
+            Error: If `w` is lazy and realizing it fails.
         """
         if dtype == DT.int8:
             var qs = quantize_int8(w, out_axis)
@@ -70,10 +77,20 @@ struct Weight(Copyable):
             self.scale = None
 
     def __call__(self, x: Tensor) raises -> Tensor:
-        """`x @ w`, for weights stored `(in, out)`."""
+        """Multiplies by the weight: `x @ w`, for one stored `(in, out)`.
+
+        Args:
+            x: The inputs, of shape `(..., in)`.
+
+        Returns:
+            The products, of shape `(..., out)`, with any scale applied.
+
+        Raises:
+            Error: If the last dimension of `x` is not `in`.
+        """
         var y = x.dot(self.w)
-        if self.scale:
-            return y * self.scale.value()
+        if case .some(scale) = self.scale:
+            return y * scale
         return y
 
 
@@ -81,23 +98,36 @@ struct Block(Copyable):
     """One transformer layer, with its key-value cache."""
 
     var ln1_w: Tensor
+    """The gain of the normalization before attention, `(n_embd,)`."""
     var ln1_b: Tensor
+    """The bias of the normalization before attention, `(n_embd,)`."""
     var attn_w: Weight
     """`(n_embd, 3 n_embd)`: queries, keys, values side by side."""
     var attn_b: Tensor
+    """The bias added to queries, keys, and values, `(3 n_embd,)`."""
     var proj_w: Weight
+    """The projection of attention's output, `(n_embd, n_embd)`."""
     var proj_b: Tensor
+    """The bias of the projection of attention's output, `(n_embd,)`."""
     var ln2_w: Tensor
+    """The gain of the normalization before the MLP, `(n_embd,)`."""
     var ln2_b: Tensor
+    """The bias of the normalization before the MLP, `(n_embd,)`."""
     var fc_w: Weight
+    """The MLP's first matrix, `(n_embd, 4 n_embd)`."""
     var fc_b: Tensor
+    """The bias of the MLP's first matrix, `(4 n_embd,)`."""
     var fc_proj_w: Weight
+    """The MLP's second matrix, `(4 n_embd, n_embd)`."""
     var fc_proj_b: Tensor
+    """The bias of the MLP's second matrix, `(n_embd,)`."""
     var k_cache: Tensor
     """`(slots * max_context, n_embd)`: the keys of every position so
     far, `max_context` rows per sequence."""
     var v_cache: Tensor
+    """The values of every position so far, laid out as `k_cache` is."""
     var max_context: Int
+    """The cache rows of each sequence."""
 
     def __init__(
         out self,
@@ -108,6 +138,20 @@ struct Block(Copyable):
         n_embd: Int,
         dtype: DT,
     ) raises:
+        """Takes a layer's weights out of `w`, and allocates its cache.
+
+        Args:
+            w: The model's weights by name; the layer's are removed.
+            prefix: What the names of the layer's weights start with, such
+                as `h.0.`.
+            max_context: The longest sequence, in tokens.
+            slots: The number of sequences the cache holds.
+            n_embd: The width of the embeddings.
+            dtype: How to store the layer's matrices.
+
+        Raises:
+            Error: If one of the layer's weights is not in `w`.
+        """
         self.ln1_w = w.pop(prefix + "ln_1.weight")
         self.ln1_b = w.pop(prefix + "ln_1.bias")
         self.attn_w = Weight(w.pop(prefix + "attn.c_attn.weight"), dtype, 1)
@@ -136,11 +180,25 @@ struct Block(Copyable):
         start: Tensor,
         n_head: Int,
     ) raises -> Tensor:
-        """The layer applied to `x`, `(T, n_embd)`: one sequence's
-        tokens, whose keys and values go to cache rows `start ...`
-        (`start`, a tensor, holds `row`; the sequence's slot begins at a
-        multiple of `max_context`). They attend to the slot's rows up to
-        their own, causally."""
+        """Applies the layer to consecutive tokens of one sequence.
+
+        Their keys and values go to the cache, at rows `row ...`. The tokens
+        attend, causally, to the rows of their slot up to their own; the slot
+        begins at a multiple of `max_context`.
+
+        Args:
+            x: The layer's inputs, `(T, n_embd)`.
+            row: The cache row of the first token.
+            start: The same row, as a one-element integer tensor.
+            n_head: The number of attention heads.
+
+        Returns:
+            The layer's outputs, `(T, n_embd)`.
+
+        Raises:
+            Error: If `x` is not `n_embd` wide, or the rows run past the end
+                of the cache.
+        """
         var t = x.shape()[0]
         var c = x.shape()[1]
         var hd = c // n_head
@@ -165,11 +223,25 @@ struct Block(Copyable):
         n_head: Int,
         mask: Tensor,
     ) raises -> Tensor:
-        """The layer applied to `x`, `(B, n_embd)`: one new token for
-        each of the sequences in slots `0 .. B-1`, whose keys and values
-        go to cache rows `rows`. Each attends to the first `n` rows of
-        its slot, of which `mask`, `(slots, max_context)`, hides those
-        not yet written."""
+        """Applies the layer to one new token of each of several sequences,
+        those in slots `0 .. B-1`.
+
+        Args:
+            x: The layer's inputs, `(B, n_embd)`.
+            rows: The cache row for each token's keys and values: a `(B,)`
+                integer tensor.
+            n: How many rows of its slot each token attends to.
+            n_head: The number of attention heads.
+            mask: What to add to the attention scores, `(slots,
+                max_context)`: -inf hides a row not yet written.
+
+        Returns:
+            The layer's outputs, `(B, n_embd)`.
+
+        Raises:
+            Error: If the shapes do not fit, or a row is past the end of the
+                cache.
+        """
         var b = x.shape()[0]
         var c = x.shape()[1]
         var hd = c // n_head
@@ -200,14 +272,20 @@ struct GPT2(Movable):
     """A GPT-2 model with its key-value caches."""
 
     var config: GPT2Config
+    """The model's sizes, read from its weights."""
     var wte: Weight
     """The token embedding, `(vocab_size, n_embd)`, also the output
     projection (so its `int8` scales are per token)."""
     var wpe: Tensor
+    """The position embedding, `(n_ctx, n_embd)`."""
     var blocks: List[Block]
+    """The transformer layers, first to last."""
     var lnf_w: Tensor
+    """The gain of the final normalization, `(n_embd,)`."""
     var lnf_b: Tensor
+    """The bias of the final normalization, `(n_embd,)`."""
     var max_context: Int
+    """The longest sequence, in tokens: the cache rows of each slot."""
     var batch: Int
     """The most sequences generated at once: the caches' slots."""
     var mask: Tensor
@@ -231,13 +309,18 @@ struct GPT2(Movable):
 
         Args:
             path: The weights file.
-            max_context: The longest sequence to generate; the caches
+            max_context: The longest sequence to generate (defaults to
+                1024), cut to the positions the weights cover; the caches
                 take `2 * n_layer * batch * max_context * n_embd` floats.
             dtype: How to store the token embedding and the layers'
                 matrices: `float32`, `float16`, `bfloat16`, or `int8`.
                 Biases, normalizations, and the position embedding stay
-                `float32`.
-            batch: The most sequences to generate at once.
+                `float32` (defaults to `float32`).
+            batch: The most sequences to generate at once (defaults to 1).
+
+        Raises:
+            Error: If `dtype` is none of those, or the file cannot be read,
+                is malformed, or lacks one of GPT-2's weights.
         """
         if not (dtype == DT.float32 or dtype.is_half() or dtype == DT.int8):
             raise Error(t"GPT2: cannot store weights as {dtype}")
@@ -253,7 +336,7 @@ struct GPT2(Movable):
                     renamed[e.key] = e.value
             w = renamed^
         var n_layer = 0
-        while ("h." + String(n_layer) + ".ln_1.weight") in w:
+        while String(t"h.{n_layer}.ln_1.weight") in w:
             n_layer += 1
         var wte = w.pop("wte.weight")
         self.wpe = w.pop("wpe.weight")
@@ -272,7 +355,7 @@ struct GPT2(Movable):
             self.blocks.append(
                 Block(
                     w,
-                    "h." + String(i) + ".",
+                    String(t"h.{i}."),
                     self.max_context,
                     batch,
                     n_embd,
@@ -292,20 +375,27 @@ struct GPT2(Movable):
         all_positions: Bool = False,
         slot: Int = 0,
     ) raises -> Tensor:
-        """The logits of the token after `tokens`, which sit at
-        positions `start_pos ...` of the sequence in `slot`; the cache
-        must hold every earlier position of it.
+        """Computes the logits of the token after `tokens`.
+
+        The tokens sit at positions `start_pos ...` of the sequence in
+        `slot`, and the cache must hold every earlier position of it.
 
         Args:
-            tokens: The new tokens.
+            tokens: The new tokens, at least one.
             start_pos: The position of the first.
-            all_positions: Return the logits after every token, not
-                just the last (for measuring perplexity).
-            slot: Which of the `batch` sequences these tokens belong to.
+            all_positions: Whether to return the logits after every token,
+                not only the last, as for measuring perplexity (defaults to
+                `False`).
+            slot: Which of the `batch` sequences these tokens belong to
+                (defaults to 0).
 
         Returns:
             A realized `(vocab_size,)` tensor, or `(T, vocab_size)` with
             `all_positions`.
+
+        Raises:
+            Error: If the tokens run past `max_context`, `slot` is not in
+                `[0, batch)`, or a token is outside the vocabulary.
         """
         var t = len(tokens)
         if start_pos + t > self.max_context:
@@ -323,7 +413,7 @@ struct GPT2(Movable):
             self.mask.write_(
                 0,
                 row,
-                Tensor.full([self.max_context], -inf[DType.float64]()),
+                Tensor.full([self.max_context], -inf[.float64]()),
             )
         self.mask.write_(0, row, Tensor.zeros(t))
         var x = self._embed(Tensor(tokens), Tensor(positions))
@@ -338,21 +428,32 @@ struct GPT2(Movable):
         return logits.realize()
 
     def decode(mut self, token: Int, pos: Int) raises -> Tensor:
-        """`forward([token], pos)` for the sequence in slot 0, through a
-        `MiniJit`; see `decode_batch`.
+        """Computes `forward([token], pos)` for the sequence in slot 0,
+        through a `MiniJit`; see `decode_batch()`.
+
+        Args:
+            token: The new token.
+            pos: Its position in the sequence, at least 1; the cache must
+                hold every earlier one.
 
         Returns:
             The `(vocab_size,)` logits, in a buffer the next decode
             overwrites: read them first.
+
+        Raises:
+            Error: If `pos` is not in `[1, max_context)`, or the token is
+                outside the vocabulary.
         """
         return self.decode_batch([token], [pos]).reshape(self.config.vocab_size)
 
     def decode_batch(
         mut self, tokens: List[Int], positions: List[Int]
     ) raises -> Tensor:
-        """One step for the sequences in slots `0 .. B-1`: the logits of
-        the token after `tokens[b]`, which sits at `positions[b]` of
-        sequence `b`. The sequences may be of different lengths.
+        """Advances the sequences in slots `0 .. B-1` by one token each.
+
+        The logits are those of the token after `tokens[b]`, which sits at
+        `positions[b]` of sequence `b`. The sequences may be of different
+        lengths.
 
         Runs through a `MiniJit` per batch size and block of
         `DECODE_ROWS` positions (of the longest sequence): after two
@@ -360,9 +461,19 @@ struct GPT2(Movable):
         scheduling a graph. The weights are read once for the whole
         batch, so a step of `B` sequences costs little more than one.
 
+        Args:
+            tokens: The new token of each sequence, 1 to `batch` of them.
+            positions: Each token's position in its sequence, at least 1;
+                the cache must hold every earlier one.
+
         Returns:
             `(B, vocab_size)` logits, in a buffer the next decode
             overwrites: read them first.
+
+        Raises:
+            Error: If `tokens` is empty, longer than `batch`, or not as long
+                as `positions`; a position is not in `[1, max_context)`; or
+                a token is outside the vocabulary.
         """
         var b = len(tokens)
         if b < 1 or b > self.batch or len(positions) != b:
@@ -379,9 +490,7 @@ struct GPT2(Movable):
                 )
             longest = max(longest, positions[i])
             rows.append(i * self.max_context + positions[i])
-        var n = min(
-            (longest // DECODE_ROWS + 1) * DECODE_ROWS, self.max_context
-        )
+        var n = min(align_up(longest + 1, DECODE_ROWS), self.max_context)
         var key = b * 65536 + n
         var jit = self.jits.pop(key, MiniJit())
 
@@ -400,24 +509,35 @@ struct GPT2(Movable):
     def _embed(self, tokens: Tensor, positions: Tensor) raises -> Tensor:
         """The token plus position embeddings; both are `int32` tensors."""
         var x = self.wte.w.take_rows(tokens).float()
-        if self.wte.scale:
-            x = x * self.wte.scale.value().take_rows(tokens)
+        if case .some(scale) = self.wte.scale:
+            x = x * scale.take_rows(tokens)
         return x + self.wpe.take_rows(positions)
 
     def _logits(self, x: Tensor) raises -> Tensor:
         """The final normalization and the output projection."""
         var h = x.layernorm(-1, 1e-5) * self.lnf_w + self.lnf_b
         var logits = h.dot(self.wte.w.T())
-        if self.wte.scale:
-            logits = logits * self.wte.scale.value().reshape(
-                1, self.config.vocab_size
-            )
+        if case .some(scale) = self.wte.scale:
+            logits = logits * scale.reshape(1, self.config.vocab_size)
         return logits
 
     def perplexity(self, tokens: List[Int]) raises -> Float64:
-        """The model's perplexity on `tokens`: `exp` of the mean
-        negative log-likelihood of each token after the first, given
-        those before it. Uses the cache from position 0."""
+        """Measures the model's perplexity on `tokens`: `exp` of the mean
+        negative log-likelihood of each token after the first, given those
+        before it.
+
+        Overwrites the cache of slot 0, from position 0.
+
+        Args:
+            tokens: The text, at least two tokens.
+
+        Returns:
+            The perplexity.
+
+        Raises:
+            Error: If there are more than `max_context` tokens, or one is
+                outside the vocabulary.
+        """
         var logits = self.forward(tokens, 0, all_positions=True)
         var t = len(tokens)
         var targets = List[Int]()
@@ -442,13 +562,18 @@ struct GPT2(Movable):
             count: How many tokens to add.
             temperature: 0 picks the most likely token every time;
                 otherwise tokens are sampled from the softmax of
-                `logits / temperature`, with the generator
-                `Tensor.manual_seed` seeds.
-            top_k: When sampling, only the `top_k` most likely tokens
-                are considered (0: all).
+                `logits / temperature`, with the generator that
+                `Tensor.manual_seed()` seeds (defaults to 0.0).
+            top_k: When sampling, how many of the most likely tokens to
+                consider; 0 is all (defaults to 0).
 
         Returns:
             The new tokens.
+
+        Raises:
+            Error: If the prompt and all but the last new token do not fit in
+                `max_context`, or a token of the prompt is outside the
+                vocabulary.
         """
         var out = List[Int]()
         var logits = self.forward(prompt, 0)
@@ -478,11 +603,16 @@ struct GPT2(Movable):
             prompts: Up to `batch` prompts, each at least one token,
                 each with room for `count` more within `max_context`.
             count: How many tokens to add to each.
-            temperature: As for `generate`.
-            top_k: As for `generate`.
+            temperature: As for `generate()` (defaults to 0.0).
+            top_k: As for `generate()` (defaults to 0).
 
         Returns:
             The new tokens of each prompt.
+
+        Raises:
+            Error: If there are no prompts or more than `batch`, one does not
+                fit in `max_context` with all but the last of its new tokens,
+                or a token is outside the vocabulary.
         """
         var b = len(prompts)
         if b < 1 or b > self.batch:
@@ -509,9 +639,19 @@ struct GPT2(Movable):
 
 
 def sample(logits: List[Float64], temperature: Float64, top_k: Int) -> Int:
-    """A token chosen from `logits`: the most likely at temperature 0,
-    else a sample from `softmax(logits / temperature)` over the `top_k`
-    most likely (all if 0)."""
+    """Chooses a token from its logits.
+
+    Args:
+        logits: The logit of each token, at least one.
+        temperature: At 0 or below, the most likely token is chosen;
+            otherwise one is sampled from `softmax(logits / temperature)`,
+            with the generator that `Tensor.manual_seed()` seeds.
+        top_k: When sampling, how many of the most likely tokens to consider;
+            0 is all.
+
+    Returns:
+        The chosen token's id.
+    """
     var best = 0
     for i in range(1, len(logits)):
         if logits[i] > logits[best]:

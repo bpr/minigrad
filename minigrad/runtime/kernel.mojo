@@ -99,12 +99,25 @@ struct Instr(Copyable):
     """The element type of the first operand (it differs from `dtype`
     for casts and comparisons)."""
     var a: Int
+    """The first operand, or what the `K_*` codes say."""
     var b: Int
+    """The second operand, or as for `a`; -1 if there is none."""
     var c: Int
+    """The third operand, or -1 if there is none."""
 
     def __init__(
         out self, op: Int, dtype: DT, src_dtype: DT, a: Int, b: Int, c: Int
     ):
+        """Initializes every field.
+
+        Args:
+            op: An elementwise `OP_*` code or a `K_*` one.
+            dtype: The element type of the result.
+            src_dtype: The element type of the first operand.
+            a: The first operand, or what the `K_*` codes say.
+            b: The second operand, or -1.
+            c: The third operand, or -1.
+        """
         self.op = op
         self.dtype = dtype
         self.src_dtype = src_dtype
@@ -140,7 +153,9 @@ struct Load(Copyable):
     var node: Int
     """The graph node to read: a `BUFFER` by the time the kernel runs."""
     var view: View
+    """Where each element of the iteration shape is in the buffer."""
     var dtype: DT
+    """The type of the buffer's elements."""
     var scale: Int
     """For a load a `K_GATHER` reads, the buffer elements per step of the
     index, which add to the position the view gives."""
@@ -155,6 +170,17 @@ struct Load(Copyable):
         scale: Int = 0,
         limit: Int = 0,
     ):
+        """Initializes every field.
+
+        Args:
+            node: The graph node to read.
+            view: The view, whose shape is the kernel's iteration shape.
+            dtype: The type of the buffer's elements.
+            scale: For a load a `K_GATHER` reads, the buffer elements per
+                step of the index (defaults to 0).
+            limit: For a load a `K_GATHER` reads, the number of indices
+                (defaults to 0).
+        """
         self.node = node
         self.view = view^
         self.dtype = dtype
@@ -183,10 +209,19 @@ struct Kernel(Movable):
     """The element type of the output: `dtype`, or the 16-bit float a
     `float32` reduction ends in."""
     var loads: List[Load]
+    """The reads, which `K_LOAD` and `K_GATHER` instructions number."""
     var instrs: List[Instr]
     """The program; the last instruction is the value."""
 
     def __init__(out self, root: Int, var shape: List[Int], dtype: DT):
+        """Initializes a kernel without loads, instructions, or a reduction.
+
+        Args:
+            root: The graph node it realizes.
+            shape: The iteration shape.
+            dtype: The element type of the value and, until `stored` is
+                set, of the output.
+        """
         self.root = root
         self.shape = shape^
         self.reduce_op = -1
@@ -198,7 +233,12 @@ struct Kernel(Movable):
         self.instrs = List[Instr]()
 
     def out_size(self) -> Int:
-        """The number of elements in the output."""
+        """The number of elements in the output.
+
+        Returns:
+            The product of the dimensions that are not reduced, and of
+            `scatter_size` for a scatter.
+        """
         var n = prod(self.shape)
         for a in self.reduce_axes:
             n //= self.shape[a]
@@ -208,7 +248,11 @@ struct Kernel(Movable):
         """The kernel's structure, without the identity of the buffers it
         reads or the values of its constants: kernels with equal keys
         share one plan, so a constant that changes every step (a decayed
-        learning rate, say) does not build a new plan every step."""
+        learning rate, say) does not build a new plan every step.
+
+        Returns:
+            A key for `Runtime.index`.
+        """
         var d = List[Int]()
         d.append(len(self.shape))
         for s in self.shape:
@@ -246,6 +290,7 @@ struct PlanLoad(Copyable):
     """A load, re-expressed over the plan's loop dimensions."""
 
     var dtype: DT
+    """The type of the buffer's elements."""
     var offset: Int
     """The buffer element read at loop index zero."""
     var strides: List[Int]
@@ -272,6 +317,12 @@ struct PlanLoad(Copyable):
     an ordinary load does."""
 
     def __init__(out self, load: Load):
+        """Copies what does not depend on the loops; `make_plan` sets the
+        rest.
+
+        Args:
+            load: The kernel's load.
+        """
         self.dtype = load.dtype
         self.offset = load.view.offset
         self.scale = load.scale
@@ -290,7 +341,10 @@ struct Dims(Copyable):
     generated from."""
 
     var sizes: List[Int]
+    """The size of each dimension; at least one dimension, `[1]` for a
+    single element."""
     var reduced: List[Bool]
+    """Whether each dimension is reduced."""
     var out_strides: List[Int]
     """Output elements per step of each dimension (0 if reduced)."""
     var offsets: List[Int]
@@ -304,6 +358,7 @@ struct Dims(Copyable):
     """Per load, whether nothing is inside its mask."""
 
     def __init__(out self):
+        """Initializes a space without dimensions or loads."""
         self.sizes = List[Int]()
         self.reduced = List[Bool]()
         self.out_strides = List[Int]()
@@ -328,16 +383,24 @@ struct Plan(Movable):
     and the innermost of them are reduced, the number of consecutive
     vector elements that fold into one output element; else 1."""
     var reduce_op: Int
+    """As in `Kernel`."""
     var dtype: DT
+    """As in `Kernel`: the type it computes in."""
     var stored: DT
     """As in `Kernel`."""
     var out_size: Int
+    """The number of elements in the output."""
     var loads: List[PlanLoad]
+    """The kernel's loads, in its order; empty if `gemm` is set."""
     var instrs: List[Instr]
+    """The kernel's program. Its constants have the values of the kernel
+    the plan was made from."""
     var slots: List[Int]
     """The block temporary each instruction writes."""
     var nslots: Int
+    """The number of block temporaries."""
     var dims: Dims
+    """The dimensions before loops were chosen, for the GPU."""
     var scatter_size: Int
     """As in `Kernel`."""
     var scatter_scale: Int
@@ -356,6 +419,7 @@ struct Plan(Movable):
     var gemm_a: Int
     """The load that is operand A."""
     var gemm_b: Int
+    """The load that is operand B."""
     var gemm_adt: DT
     """How operand A is stored: the plan's type, or a narrower one if B is
     narrower too."""
@@ -363,18 +427,35 @@ struct Plan(Movable):
     """How operand B is stored: the plan's type, or a narrower one that
     gemm converts as it reads (bfloat16 weights, say)."""
     var ci: List[Int]
+    """The offset of each row of C, in elements."""
     var cj: List[Int]
+    """The offset of each column of C."""
     var ai: List[Int]
+    """The offset of each row of A."""
     var ak: List[Int]
+    """The offset of each term in A."""
     var bk: List[Int]
+    """The offset of each term in B."""
     var bj: List[Int]
+    """The offset of each column of B."""
     var cb: List[Int]
     """For a batch of contractions (dimensions shared by both operands
     and the output), the offset of each one in C; `[0]` for one."""
     var ab: List[Int]
+    """The offset of each contraction of the batch in A."""
     var bb: List[Int]
+    """The offset of each contraction of the batch in B."""
 
     def __init__(out self, dtype: DT, reduce_op: Int, out_size: Int):
+        """Initializes a plan without loops, loads, or instructions, which
+        `make_plan` adds.
+
+        Args:
+            dtype: The type it computes in and, until `stored` is set, that
+                of the output.
+            reduce_op: `REDUCE_SUM`, `REDUCE_MAX`, or -1 for no reduction.
+            out_size: The number of elements in the output.
+        """
         self.sizes = List[Int]()
         self.out_strides = List[Int]()
         self.vec_reduced = False
@@ -979,6 +1060,18 @@ struct CachedKernel(Copyable):
         var label: String,
         again: Bool,
     ):
+        """Initializes a kernel after which nothing is dropped.
+
+        Args:
+            plan: The plan, or -1 for a kernel with no elements.
+            root: The position of the node it realizes.
+            inputs: The position of the node each load reads, or `-1 - b`
+                for buffer `b`.
+            nbytes: The size of the output.
+            instrs: The kernel's program.
+            label: A description, for `MINIGRAD_DEBUG`.
+            again: Whether the kernel ran before in this schedule.
+        """
         self.plan = plan
         self.root = root
         self.inputs = inputs^
@@ -991,8 +1084,11 @@ struct CachedKernel(Copyable):
 
 
 comptime STEP_KERNEL = 0
+"""A `JitStep` that runs a kernel."""
 comptime STEP_COPY = 1
+"""A `JitStep` that copies a range in place: `run_copy`."""
 comptime STEP_SCATTER = 2
+"""A `JitStep` that copies rows in place: `run_scatter`."""
 
 
 struct JitStep(Copyable):
@@ -1001,9 +1097,11 @@ struct JitStep(Copyable):
     (`put_rows_`)."""
 
     var kind: Int
+    """`STEP_KERNEL`, `STEP_COPY`, or `STEP_SCATTER`."""
     var plan: Int
     """`STEP_KERNEL`: the plan, or -1 for a kernel with no elements."""
     var instrs: List[Instr]
+    """`STEP_KERNEL`: the program, for the values of its constants."""
     var ins: List[Int]
     """Buffers read: a kernel's loads; `[source, start]` for a copy;
     `[source, index]` for a scatter."""
@@ -1030,6 +1128,16 @@ struct JitStep(Copyable):
         var ins: List[Int],
         dst: Int,
     ):
+        """Initializes a step; a copy or a scatter then sets the fields from
+        `index_dt` on.
+
+        Args:
+            kind: `STEP_KERNEL`, `STEP_COPY`, or `STEP_SCATTER`.
+            plan: The plan of a kernel, else -1.
+            instrs: The program of a kernel, else empty.
+            ins: The buffers read.
+            dst: The buffer written.
+        """
         self.kind = kind
         self.plan = plan
         self.instrs = instrs^
@@ -1043,7 +1151,21 @@ struct JitStep(Copyable):
 
 
 def read_index(p: BytePtr, dt: DT, i: Int) raises -> Int:
-    """Element `i` of an integer index buffer."""
+    """Element `i` of an integer index buffer.
+
+    Args:
+        p: The buffer.
+        dt: The type of its elements.
+        i: Which element.
+
+    Returns:
+        The index there.
+
+    Raises:
+        Error: If `dt` is not `int32` or `int64`.
+    """
+    # SAFETY: the callers' buffers hold more than `i` elements of `dt`, which
+    # they were allocated for.
     if dt == DT.int32:
         return Int(p.unsafe_bitcast[Int32]().unsafe_offset(i)[])
     if dt == DT.int64:
@@ -1053,12 +1175,28 @@ def read_index(p: BytePtr, dt: DT, i: Int) raises -> Int:
 
 def run_copy(src: BytePtr, start: BytePtr, dst: BytePtr, s: JitStep) raises:
     """Writes `src` over indices `[start, start + n)` of the copied
-    dimension of `dst`."""
+    dimension of `dst`.
+
+    Args:
+        src: The elements to write.
+        start: A buffer with the first index to write, of type
+            `s.index_dt`.
+        dst: The memory to change.
+        s: The sizes, of kind `STEP_COPY`.
+
+    Raises:
+        Error: If the range is not inside the dimension, or the index is not an
+            `int32` or `int64`.
+    """
     var at = read_index(start, s.index_dt, 0)
     if at < 0 or at + s.n > s.limit:
         raise Error(
             t"write_() of {s.n} indices at {at} into a dimension of {s.limit}"
         )
+    # SAFETY: `src` has `outer * n` times `row` bytes and `dst` `outer *
+    # limit` times as many, and `at` to `at + n` was checked above.
+    # Not shown: that they do not overlap. They are the same memory if a
+    # tensor is written over all of itself.
     for o in range(s.outer):
         unsafe_memcpy(
             dest=dst.unsafe_offset((o * s.limit + at) * s.row),
@@ -1069,13 +1207,28 @@ def run_copy(src: BytePtr, start: BytePtr, dst: BytePtr, s: JitStep) raises:
 
 def run_scatter(src: BytePtr, index: BytePtr, dst: BytePtr, s: JitStep) raises:
     """Copies row `i` of `src` to row `index[i]` of `dst`, for each of
-    the `n` indices."""
+    the `n` indices.
+
+    Args:
+        src: The rows to write, `s.n` of them.
+        index: A buffer with their places, of type `s.index_dt`.
+        dst: The memory to change.
+        s: The sizes, of kind `STEP_SCATTER`.
+
+    Raises:
+        Error: If an index is out of range, when the rows before it have been
+            written, or the indices are not `int32` or `int64`.
+    """
     for i in range(s.n):
         var r = read_index(index, s.index_dt, i)
         if r < 0 or r >= s.limit:
             raise Error(
                 t"put_rows_(): index {r} out of range for {s.limit} rows"
             )
+        # SAFETY: `src` has `n` rows and `dst` `limit`, of `row` bytes each,
+        # and `r` was checked above.
+        # Not shown: that they do not overlap. They are the same memory if a
+        # tensor's rows are written over its own.
         unsafe_memcpy(
             dest=dst.unsafe_offset(r * s.row),
             src=src.unsafe_offset(i * s.row),
@@ -1096,11 +1249,14 @@ struct Runtime(Movable):
     executor."""
 
     var plans: List[Plan]
+    """Every plan made so far, never removed."""
     var index: Dict[NodeKey, Int]
+    """The place in `plans` of the plan for each `Kernel.key()`."""
     var schedules: List[List[CachedKernel]]
     """Schedules by the structure of the graph they were made for; see
     `minigrad.schedule`."""
     var schedule_index: Dict[NodeKey, Int]
+    """The place in `schedules` of the schedule for each structure."""
     var schedule_constants: List[Int]
     """The buffers of padded constants that `schedules` read, each held."""
     var cache_schedules: Bool
@@ -1120,9 +1276,11 @@ struct Runtime(Movable):
     """Whether a `MiniJit` is capturing: kernels and eager operations
     are appended to `tape`, and their buffers held."""
     var tape: List[JitStep]
+    """What the capture has recorded so far, in order."""
     var scratch: BytePtr
     """Block temporaries: `scratch_slots` of `SLOT_BYTES` each."""
     var scratch_slots: Int
+    """The block temporaries there is room for."""
     var zeros: BytePtr
     """One block of zero bytes."""
     var threads: Int
@@ -1134,6 +1292,11 @@ struct Runtime(Movable):
     above, every kernel run is printed with its time."""
 
     def __init__(out self):
+        """Initializes empty caches, with settings from the environment.
+
+        Aborts if `MINIGRAD_MATMUL_PRECISION` is set to something that
+        `set_precision` rejects.
+        """
         self.plans = List[Plan]()
         self.index = Dict[NodeKey, Int]()
         self.schedules = List[List[CachedKernel]]()
@@ -1146,6 +1309,9 @@ struct Runtime(Movable):
         self.recording = False
         self.tape = List[JitStep]()
         self.scratch_slots = 32
+        # SAFETY: neither size is 0. `zeros` is filled here, and kernels write
+        # to a block temporary before they read it. Both are kept as long as
+        # the runtime, except that `reserve` replaces `scratch`.
         self.scratch = unsafe_alloc[Byte](
             self.scratch_slots * SLOT_BYTES, alignment=64
         )
@@ -1172,7 +1338,7 @@ struct Runtime(Movable):
             precision: "highest", "high", or "medium".
 
         Raises:
-            If it is none of these.
+            Error: If it is none of these.
         """
         if precision == "highest":
             self.product_precision = 0
@@ -1187,9 +1353,20 @@ struct Runtime(Movable):
             )
 
     def reserve(mut self, nslots: Int):
-        """Makes room for `nslots` block temporaries."""
+        """Makes room for `nslots` block temporaries.
+
+        What they held is lost if there was too little room. Must not be
+        called while a kernel runs.
+
+        Args:
+            nslots: The number of temporaries that all threads need
+                together.
+        """
         if nslots <= self.scratch_slots:
             return
+        # SAFETY: `scratch` is from `unsafe_alloc`, and no kernel is using it:
+        # `_run_plan` calls this before it starts one, and one runs at a time.
+        # The new size is more than 0.
         self.scratch.unsafe_free()
         self.scratch_slots = nslots * 2
         self.scratch = unsafe_alloc[Byte](
@@ -1204,9 +1381,14 @@ def _init_runtime() -> Runtime:
 comptime _RUNTIME = _Global["minigrad_runtime", _init_runtime]
 
 
-@always_inline
+@inline(.always)
 def runtime() -> Pointer[Runtime, MutUnsafeUntrackedOrigin]:
-    """The process-wide CPU runtime."""
+    """The process-wide CPU runtime.
+
+    Returns:
+        A pointer that stays valid until the process ends. References to its
+        `plans` do not outlive the addition of a plan.
+    """
     try:
         return _RUNTIME.get_or_create_ptr()
     except:
@@ -1232,6 +1414,8 @@ struct _Batch(Copyable):
 
 def _batch_task(ctx: Int, i: Int):
     """Contraction `i` of a batch, on one thread."""
+    # SAFETY: `ctx` is the address of a `_Batch` that is kept until every task
+    # is done.
     var job = Pointer[_Batch, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
     _contract(job[].plan, job[].c, job[].a, job[].b, i, job[].threads)
 
@@ -1239,6 +1423,11 @@ def _batch_task(ctx: Int, i: Int):
 def _contract(plan_addr: Int, c0: Int, a0: Int, b0: Int, i: Int, threads: Int):
     """Contraction `i` of the plan at `plan_addr`, on buffers at `c0`,
     `a0`, `b0`, using up to `threads` threads."""
+    # SAFETY: the plan and the buffers are arguments of `_run_plan`, which
+    # waits for this, and `i` is less than the length of `cb`, `ab`, and `bb`.
+    # Not shown: that `a` and `b` are inside the buffers before `gemm` adds
+    # the offsets of rows and terms. They are not if an operand is flipped
+    # along a dimension of the batch.
     var plan = Pointer[Plan, MutUnsafeUntrackedOrigin](
         unsafe_from_address=plan_addr
     )
@@ -1248,18 +1437,18 @@ def _contract(plan_addr: Int, c0: Int, a0: Int, b0: Int, i: Int, threads: Int):
     var bsz = plan[].gemm_bdt.itemsize()
     var b = BytePtr(unsafe_from_address=b0 + plan[].bb[i] * bsz)
     if plan[].dtype == DT.float64:
-        _gemm[DType.float64, DType.float64](c, a, b, plan, threads)
+        _gemm[.float64, .float64](c, a, b, plan, threads)
     elif plan[].gemm_bdt == DT.float16:
-        _gemm[DType.float32, DType.float16](c, a, b, plan, threads)
+        _gemm[.float32, .float16](c, a, b, plan, threads)
     elif plan[].gemm_bdt == DT.bfloat16:
-        _gemm[DType.float32, DType.bfloat16](c, a, b, plan, threads)
+        _gemm[.float32, .bfloat16](c, a, b, plan, threads)
     elif plan[].gemm_bdt == DT.int8:
-        _gemm[DType.float32, DType.int8](c, a, b, plan, threads)
+        _gemm[.float32, .int8](c, a, b, plan, threads)
     else:
-        _gemm[DType.float32, DType.float32](c, a, b, plan, threads)
+        _gemm[.float32, .float32](c, a, b, plan, threads)
 
 
-@always_inline
+@inline(.always)
 def _gemm[
     dt: DType, bdt: DType
 ](
@@ -1300,6 +1489,11 @@ struct _Conversion(Copyable):
 
 def _convert_task(ctx: Int, i: Int):
     """Converts part `i` of a `_Conversion`."""
+    # SAFETY: `ctx` is the address of a `_Conversion` that is kept until every
+    # task is done. Part `i` starts before `count`, the length of both arrays,
+    # which do not overlap. `whole` elements are whole vectors, so nothing
+    # beyond them is touched, and the rest, less than a block, fits in each
+    # half of `blocks`, which is kept to the end.
     ref job = Pointer[_Conversion, MutUnsafeUntrackedOrigin](
         unsafe_from_address=ctx
     )[]
@@ -1331,6 +1525,7 @@ def _convert(var job: _Conversion):
     """Converts elements, on several threads if there are many."""
     var jobs: List[_Conversion] = [job^]
     var tasks = (jobs[0].count + _CONVERT - 1) // _CONVERT
+    # SAFETY: `jobs` is kept until every task is done.
     run_parallel[_convert_task](Int(jobs.unsafe_ptr()), tasks)
     _ = jobs^  # reached only through its address
 
@@ -1356,9 +1551,9 @@ def run_plan(
             from a kernel with other values).
 
     Raises:
-        If the kernel gathers or scatters by an index that is out of
-        range. What it reads there is zero, and what it adds there is
-        dropped.
+        Error: If the kernel gathers or scatters by an index that is out of
+            range. What it reads there is zero, and what it adds there is
+            dropped.
     """
     # `gemm` and the block loops store what they compute in, and `gemm`
     # reads its operand A in that type. The GPU converts as it goes.
@@ -1374,6 +1569,10 @@ def run_plan(
         a_count = 1 + (
             _greatest(plan.ab) + _greatest(plan.ai) + _greatest(plan.ak)
         )
+    # SAFETY: the size is at least 64. The output is at the start, and operand
+    # A after it, at the next multiple of 64, which the 64 bytes more make
+    # room for. Each is written before it is read, and the memory is freed
+    # once, when nothing reads it any more.
     var wide = unsafe_alloc[Byte](out_bytes + 64 + a_count * size, alignment=64)
     try:
         var wide_ins = ins.copy()
@@ -1420,6 +1619,8 @@ def _run_plan(
             # tasks read the arguments through an address, so they live
             # in a list kept alive past the call (a struct on the stack
             # reached that way was seen with stale fields).
+            # SAFETY: `batch` is kept until every task is done, and `plan`
+            # and the buffers are arguments.
             var batch = List[_Batch]()
             batch.append(_Batch(p, c, a, b, 1))
             run_parallel[_batch_task](Int(batch.unsafe_ptr()), nb)
@@ -1471,6 +1672,10 @@ def _run_plan(
         and positions * length > COMPENSATED_TERMS * plan.out_size
     ):
         carries.resize(plan.out_size * plan.dtype.itemsize(), 0)
+    # SAFETY: for all that follows, `carries`, `bad`, and `blocks` are kept
+    # until every task is done, and do not change size. The others are
+    # arguments, or the runtime's memory, which `reserve` replaced before its
+    # address was taken.
     var carry = Int(carries.unsafe_ptr()) if len(carries) > 0 else 0
     # Tasks cannot raise: each notes the first bad index it meets.
     var bad = List[_BadIndex](length=chunks, fill=_BadIndex(0, -1))
@@ -1591,6 +1796,9 @@ struct _Blocks(Copyable):
 
 def _blocks_task(ctx: Int, i: Int):
     """Chunk `i` of a block kernel, with its own block temporaries."""
+    # SAFETY: `ctx` is the address of a `_Blocks` that is kept, with all it
+    # points to, until every task is done. There are `chunks * nslots` block
+    # temporaries and `chunks` entries at `bad`, and `i < chunks`.
     var job = Pointer[_Blocks, MutUnsafeUntrackedOrigin](
         unsafe_from_address=ctx
     )
@@ -1653,6 +1861,20 @@ def _run_blocks(
     `carry` is as in `_Blocks`. Sets `bad` if an index is out of range."""
     if p_lo >= p_hi or j_lo >= j_hi:
         return
+    # SAFETY: for all that follows, unless a comment says otherwise.
+    # - `ins` has a buffer for each load and `instrs` as many instructions as
+    #   the plan. `cur`, `idx`, and `out_off` follow the odometer, so with the
+    #   offsets added to them they lead to elements of the buffers. Masked
+    #   elements are not read: the bounds `lo` and `hi` leave them out before
+    #   a pointer is made.
+    # - `scratch` has `nslots` temporaries of `SLOT_BYTES`, enough for a block
+    #   and a vector more, and so has `zeros`. No instruction writes to the
+    #   temporary of a value that is still needed. Buffers have `PAD_BYTES`
+    #   after their last element, for loads that are read in place.
+    # - The output and `carry` have `out_size` elements. No other chunk
+    #   writes to those of this one, and no load reads the output's buffer.
+    # - `runs` has an element of 8 bytes for each of a block, and is kept to
+    #   the end.
     ref plan = pp[]
     var nd = len(plan.sizes)
     var nouter = nd - 1
@@ -1748,6 +1970,11 @@ def _run_blocks(
                         continue
                     var isz = ins_i.dtype.itemsize()
                     if len(ld.table) > 0:
+                        # SAFETY: the table has `length` offsets, more than
+                        # `j0`, and is not changed.
+                        # Not shown: that the element for offset 0, at
+                        # `cur[l]`, is inside the buffer. If a mask hides it,
+                        # it can be before the start; it is not read then.
                         gather_table_block(
                             ins_i.dtype,
                             ins.unsafe_offset(l)[].unsafe_offset(cur[l] * isz),

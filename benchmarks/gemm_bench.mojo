@@ -1,4 +1,4 @@
-"""The matrix-multiply kernel alone (`minigrad.runtime.gemm`), float32.
+"""Times the matrix-multiply kernel alone (`minigrad.runtime.gemm`), float32.
 
     mojo build -I . -o build/gemm_bench benchmarks/gemm_bench.mojo
     build/gemm_bench [REPEATS]
@@ -8,7 +8,6 @@ the median and best time over REPEATS runs (default 21) and the best
 rate in GFLOPS.
 """
 
-from std.memory.alloc import unsafe_alloc
 from std.sys import argv
 from std.time import perf_counter_ns
 
@@ -34,26 +33,28 @@ def _time(
 ) raises:
     """Times C (n, m) = A (n, k) times B, where B is (k, m), or (m, k)
     read transposed."""
-    var a = unsafe_alloc[Float32](n * k)
-    var b = unsafe_alloc[Float32](k * m)
-    var c = unsafe_alloc[Float32](n * m)
+    var a = List(length=n * k, fill=Float32(0))
+    var b = List(length=k * m, fill=Float32(0))
+    var c = List(length=n * m, fill=Float32(0))
     for i in range(n * k):
-        a.unsafe_offset(i)[] = Float32(i % 7) * 0.1
+        a[i] = Float32(i % 7) * 0.1
     for i in range(k * m):
-        b.unsafe_offset(i)[] = Float32(i % 5) * 0.1
+        b[i] = Float32(i % 5) * 0.1
     var bk = _arange(k, 1) if transposed_b else _arange(k, m)
     var bj = _arange(m, k) if transposed_b else _arange(m, 1)
     var times = List[Int]()
     for _ in range(repeats):
         var t0 = perf_counter_ns()
-        gemm[DType.float32](
-            BytePtr(unsafe_from_address=Int(c)),
+        # SAFETY: the offset tables stay inside the three lists, which are
+        # separate and live to the end of this function.
+        gemm[.float32](
+            BytePtr(unsafe_from_address=Int(c.unsafe_ptr())),
             _arange(n, m),
             _arange(m, 1),
-            BytePtr(unsafe_from_address=Int(a)),
+            BytePtr(unsafe_from_address=Int(a.unsafe_ptr())),
             _arange(n, k),
             _arange(k, 1),
-            BytePtr(unsafe_from_address=Int(b)),
+            BytePtr(unsafe_from_address=Int(b.unsafe_ptr())),
             bk,
             bj,
             threads,
@@ -66,9 +67,10 @@ def _time(
         t" {Float64(times[len(times) // 2]) / 1e3} us  best {best / 1e3} us "
         t" {2.0 * Float64(n * k * m) / best} GFLOPS"
     )
-    a.unsafe_free()
-    b.unsafe_free()
-    c.unsafe_free()
+    # The kernel had only the addresses: keep the lists to here.
+    _ = a^
+    _ = b^
+    _ = c^
 
 
 def main() raises:

@@ -1,6 +1,6 @@
 """Shared test helpers."""
 
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal
 
 from minigrad.tensor import Tensor
 

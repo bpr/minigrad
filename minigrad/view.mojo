@@ -16,7 +16,14 @@ The algebra follows tinygrad's original `View`.
 
 
 def prod(xs: List[Int]) -> Int:
-    """The product of the entries of `xs` (1 when empty)."""
+    """Multiplies the entries of a list.
+
+    Args:
+        xs: The factors, for example a shape.
+
+    Returns:
+        The product, which is 1 when `xs` is empty.
+    """
     var p = 1
     for x in xs:
         p *= x
@@ -24,7 +31,8 @@ def prod(xs: List[Int]) -> Int:
 
 
 def strides_for_shape(shape: List[Int]) -> List[Int]:
-    """Row-major strides of a contiguous array, with 0 for size-1 dims.
+    """Returns the row-major strides of a contiguous array, with 0 for
+    size-1 dimensions.
 
     Args:
         shape: The array shape.
@@ -132,23 +140,49 @@ struct View(Copyable, Equatable, Hashable, Writable):
 
     @staticmethod
     def identity(shape: List[Int]) -> View:
-        """The contiguous view of a row-major array of `shape`."""
+        """Creates the contiguous view of a row-major array.
+
+        Args:
+            shape: The size of each dimension.
+
+        Returns:
+            The view that reads the array in order, from its first element.
+        """
         return View(shape.copy(), strides_for_shape(shape), 0, List[Int]())
 
     def ndim(self) -> Int:
-        """The number of dimensions."""
+        """Returns the number of dimensions.
+
+        Returns:
+            The length of `shape`: 0 for a scalar.
+        """
         return len(self.shape)
 
     def size(self) -> Int:
-        """The number of elements the view addresses."""
+        """Returns the number of elements the view addresses.
+
+        Returns:
+            The product of `shape`, masked and repeated elements included.
+        """
         return prod(self.shape)
 
     def has_mask(self) -> Bool:
-        """Whether some indices are masked out (read as zero)."""
+        """Tells whether some indices are masked out (read as zero).
+
+        Returns:
+            True if `mask` is not empty.
+        """
         return len(self.mask) > 0
 
     def permute(self, axes: List[Int]) -> View:
-        """Reorders dimensions: dimension `i` of the result is `axes[i]`."""
+        """Reorders dimensions: dimension `i` of the result is `axes[i]`.
+
+        Args:
+            axes: Every dimension of this view, once each.
+
+        Returns:
+            The permuted view.
+        """
         var n = len(axes)
         var shape = List[Int](capacity=n)
         var strides = List[Int](capacity=n)
@@ -163,7 +197,15 @@ struct View(Copyable, Equatable, Hashable, Writable):
         return View(shape^, strides^, self.offset, mask^)
 
     def expand(self, new_shape: List[Int]) -> View:
-        """Broadcasts size-1 dimensions to the sizes in `new_shape`."""
+        """Broadcasts size-1 dimensions to the sizes in `new_shape`.
+
+        Args:
+            new_shape: The new shape, with as many dimensions as this view.
+                It may differ only where this view's size is 1.
+
+        Returns:
+            The expanded view.
+        """
         var n = len(new_shape)
         for d in range(n):
             if self.shape[d] == 0:
@@ -210,7 +252,14 @@ struct View(Copyable, Equatable, Hashable, Writable):
 
     def pad(self, arg: List[Int]) -> View:
         """Pads with zeros: `arg[2d]` before and `arg[2d+1]` after
-        dimension `d`."""
+        dimension `d`.
+
+        Args:
+            arg: The padding, two entries for each dimension, none negative.
+
+        Returns:
+            The padded view, which masks what it adds.
+        """
         var n = len(self.shape)
         var nonzero = False
         for x in arg:
@@ -228,11 +277,25 @@ struct View(Copyable, Equatable, Hashable, Writable):
         return self._resize(zvarg, mask^)
 
     def shrink(self, arg: List[Int]) -> View:
-        """Keeps indices `[arg[2d], arg[2d+1])` of each dimension `d`."""
+        """Keeps indices `[arg[2d], arg[2d+1])` of each dimension `d`.
+
+        Args:
+            arg: The ranges, two entries for each dimension, inside it.
+
+        Returns:
+            The view of the elements inside the ranges.
+        """
         return self._resize(arg, List[Int]())
 
     def flip(self, axes: List[Int]) -> View:
-        """Reverses each dimension `d` with `axes[d] != 0`."""
+        """Reverses each dimension `d` with `axes[d] != 0`.
+
+        Args:
+            axes: One flag for each dimension, not a list of dimensions.
+
+        Returns:
+            The reversed view, with negative strides in those dimensions.
+        """
         var n = len(self.shape)
         var strides = List[Int](capacity=n)
         var offset = self.offset
@@ -256,7 +319,7 @@ struct View(Copyable, Equatable, Hashable, Writable):
     def window(
         self, kernel: List[Int], stride: List[Int], dilation: List[Int]
     ) -> Optional[View]:
-        """Sliding windows over the last `len(kernel)` dimensions.
+        """Slides windows over the last `len(kernel)` dimensions.
 
         Each of those dimensions, of size `i`, becomes two: the window
         position, of size `o = (i - d (k - 1) - 1) // s + 1`, and the
@@ -338,10 +401,10 @@ struct View(Copyable, Equatable, Hashable, Writable):
             return None
         while len(rstrides) < nnew:
             rstrides.append(0)
-        var new_mask = _reshape_mask(self.mask, self.shape, new_shape)
-        if not new_mask:
+        guard case .some(nm) = _reshape_mask(
+            self.mask, self.shape, new_shape
+        ) else:
             return None
-        ref nm = new_mask.value()
         var new_strides = List[Int](capacity=nnew)
         for d in range(nnew):
             var st = rstrides[nnew - 1 - d]
@@ -357,16 +420,14 @@ struct View(Copyable, Equatable, Hashable, Writable):
         )
 
     def write_to(self, mut writer: Some[Writer]):
+        """Writes the view's shape, strides, offset, and mask.
+
+        Args:
+            writer: The writer to write to.
+        """
         writer.write(
-            "View(shape=",
-            self.shape,
-            ", strides=",
-            self.strides,
-            ", offset=",
-            self.offset,
-            ", mask=",
-            self.mask,
-            ")",
+            t"View(shape={self.shape}, strides={self.strides},"
+            t" offset={self.offset}, mask={self.mask})"
         )
 
 

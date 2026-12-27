@@ -21,29 +21,36 @@ struct Random:
         return Int((self.state >> 33) % UInt64(n))
 
 
+def _take(mut arena: Arena, size: Int) raises -> Int:
+    """The address of a block for which there must be space."""
+    guard case .some(address) = arena.take(size) else:
+        raise Error(t"no space for {size} bytes")
+    return address
+
+
 def test_first_fit() raises:
     var arena = Arena(SIZE, PAGE)
-    var a = arena.take(3 * PAGE).value()
-    var b = arena.take(PAGE).value()
-    var c = arena.take(1).value()
+    var a = _take(arena, 3 * PAGE)
+    var b = _take(arena, PAGE)
+    var c = _take(arena, 1)
     assert_equal(a, 0)
     assert_equal(b, 3 * PAGE)
     assert_equal(c, 4 * PAGE)
     arena.give(a, 3 * PAGE)
     # Too large for the hole, then not.
-    assert_equal(arena.take(4 * PAGE).value(), 4 * PAGE + BLOCK_ALIGNMENT)
-    assert_equal(arena.take(2 * PAGE).value(), 0)
-    assert_equal(arena.take(PAGE).value(), 2 * PAGE)
+    assert_equal(_take(arena, 4 * PAGE), 4 * PAGE + BLOCK_ALIGNMENT)
+    assert_equal(_take(arena, 2 * PAGE), 0)
+    assert_equal(_take(arena, PAGE), 2 * PAGE)
 
 
 def test_full() raises:
     var arena = Arena(SIZE, PAGE)
     assert_false(arena.take(SIZE + 1))
-    assert_equal(arena.take(SIZE).value(), 0)
+    assert_equal(_take(arena, SIZE), 0)
     assert_equal(len(arena.spaces), 0)
     assert_false(arena.take(1))
     arena.give(0, SIZE)
-    assert_equal(arena.take(SIZE).value(), 0)
+    assert_equal(_take(arena, SIZE), 0)
 
 
 def test_random_blocks() raises:

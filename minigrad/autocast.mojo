@@ -53,11 +53,13 @@ struct autocast(Movable):
         """Creates the context; entering it has the effect.
 
         Args:
-            dtype: The type for products, `bfloat16` or `float16`.
-            enabled: False to turn autocasting off within an outer context.
+            dtype: The type for products, `bfloat16` (the default) or
+                `float16`.
+            enabled: False to turn autocasting off within an outer context
+                (defaults to true).
 
         Raises:
-            If `dtype` is another type.
+            Error: If `dtype` is another type.
         """
         if not dtype.is_half():
             raise Error(t"autocast to {dtype}, not to a 16-bit float")

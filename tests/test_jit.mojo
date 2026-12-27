@@ -2,9 +2,8 @@
 pure functions, training steps (state through `assign`), and eager
 operations indexed by tensors."""
 
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import TestSuite, assert_equal, assert_true
 
-from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.jit import MiniJit
 from minigrad.nn import Adam, Linear, SGD, collect

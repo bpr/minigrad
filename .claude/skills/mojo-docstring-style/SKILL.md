@@ -84,20 +84,15 @@ doc strings here open by naming the module ("The tensor API
 (`minigrad.tensor`).") and explain how its parts work together; keep
 that form in existing modules, and follow the guide elsewhere.
 
-There is no doc-check task, and the code base already carries about
-800 `mojo doc` warnings. Add none: every public symbol you write or
-change gets a complete doc string. To see one file's warnings:
-
-```sh
-pixi run mojo doc --diagnose-missing-doc-strings -o /dev/null minigrad \
-    2>&1 | grep -A2 'minigrad/tensor.mojo'
-```
+The package has no `mojo doc` warnings. Keep it so: every public symbol
+gets a complete doc string, and `pixi run doc-check` fails on any that
+doesn't.
 
 ## Refreshing the guide
 
 `references/docstring-style-guide.md` is the upstream
-[`docstring-style-guide.md`](https://github.com/modular/modular/blob/main/Mojo/docs/contributing/stdlib/docstring-style-guide.md) at modular/modular `88c25bf02d9`
-(2026-12-16), unchanged. To update it, from the repository root:
+[`docstring-style-guide.md`](https://github.com/modular/modular/blob/main/Mojo/docs/contributing/stdlib/docstring-style-guide.md) at modular/modular `30aec897270`
+(2026-12-27), unchanged. To update it, from the repository root:
 
 ```sh
 git -C ~/src/mojo/repos/modular fetch origin main

@@ -1,16 +1,10 @@
 """Sliding windows, convolution, and pooling against direct loops."""
 
-from std.testing import (
-    TestSuite,
-    assert_equal,
-    assert_false,
-    assert_raises,
-    assert_true,
-)
+from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.dtype import DT
 from minigrad.graph import graph
-from minigrad.nn import Conv2d, BatchNorm
+from minigrad.nn import BatchNorm, Conv2d
 from minigrad.tensor import Tensor
 from helpers import assert_close, assert_shape
 
@@ -452,9 +446,9 @@ def test_gradient_after_an_error() raises:
     var w = Tensor.randn(1, 1, 3, 3).realize()
     var index = Tensor.from_list([99], [1, 1], DT.int32)
     var loss = x.conv2d(w).reshape(1, 4).gather(1, index).sum()
-    with assert_raises():
+    with assert_raises(contains="index 99 out of range"):
         _ = loss.item()
-    with assert_raises():
+    with assert_raises(contains="does not depend on a target"):
         _ = loss.gradient([w])[0].tolist()
 
 

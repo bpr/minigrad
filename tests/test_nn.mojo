@@ -1,18 +1,18 @@
 """Layers and optimizers: small problems with known answers."""
 
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import TestSuite, assert_equal, assert_true
 
+from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.nn import (
-    Linear,
-    LayerNorm,
-    SGD,
     Adam,
     AdamW,
+    LayerNorm,
+    Linear,
+    SGD,
     collect,
     quantize_int8,
 )
-from minigrad.dtype import DT
 from minigrad.tensor import Tensor
 from helpers import assert_close, assert_shape
 

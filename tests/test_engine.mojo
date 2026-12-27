@@ -3,17 +3,10 @@
 values come from plain loops over `tolist()` data."""
 
 from std.math import exp
-from std.testing import (
-    TestSuite,
-    assert_equal,
-    assert_false,
-    assert_raises,
-    assert_true,
-)
+from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.dtype import DT
-from minigrad.graph import graph, OP_CAST, OP_EXPAND
-from minigrad.graph import BytePtr
+from minigrad.graph import BytePtr, OP_CAST, OP_EXPAND, graph
 from minigrad.runtime.gemm import gemm
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor
@@ -596,7 +589,9 @@ def _gemm_check(
             for k in range(len(ak)):
                 sum += Float64(a[ai[i] + ak[k]]) * Float64(b[bk[k] + bj[j]])
             expect[ci[i] + cj[j]] = sum
-    gemm[DType.float32](
+    # SAFETY: callers give sizes that cover the offset tables; the lists are
+    # separate, and all are used below, so they outlive the call.
+    gemm[.float32](
         BytePtr(unsafe_from_address=Int(c.unsafe_ptr())),
         ci,
         cj,
@@ -834,22 +829,20 @@ def test_shared_weight_gradient() raises:
     products, not one sum over all their terms."""
     var w = Tensor.randn(20, 30).realize().requires_grad_()
     var inputs = List[Tensor]()
-    var total: Optional[Tensor] = None
+    var losses = List[Tensor]()
     for i in range(3):
         inputs.append(Tensor.randn(8 + i, 20).realize())
-        var y = inputs[i].dot(w).square().sum()
-        total = total.value() + y if total else y
-    total.value().backward()
+        losses.append(inputs[i].dot(w).square().sum())
+    (losses[0] + losses[1] + losses[2]).backward()
     var before = graph()[].stats.gemm_kernels
     var got = w.grad().realize()
     # Each output, and each term of the gradient.
     assert_equal(graph()[].stats.gemm_kernels, before + 6)
-    var want: Optional[Tensor] = None
+    var terms = List[Tensor]()
     for x in inputs:
-        var term = x.transpose().dot(x.dot(w.detach()).realize()) * 2.0
-        want = want.value() + term if want else term
+        terms.append(x.transpose().dot(x.dot(w.detach()).realize()) * 2.0)
     var a = got.tolist()
-    var b = want.value().tolist()
+    var b = (terms[0] + terms[1] + terms[2]).tolist()
     for i in range(len(a)):
         assert_true(abs(a[i] - b[i]) < 1e-3)
 

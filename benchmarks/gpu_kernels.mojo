@@ -1,7 +1,8 @@
 """Times elementwise kernels, reductions, convolutions, and lookups on the
-CPU and the GPU, each the best of several runs after the first, which compiles.
+CPU and the GPU.
 
-The activations are larger than the GPU's cache, as in training.
+Each time is the best of several runs after the first, which compiles. The
+activations are larger than the GPU's cache, as in training.
 
 Run: `mojo run -I . benchmarks/gpu_kernels.mojo`. Takes about 1 GB on
 each.
@@ -60,39 +61,41 @@ def main() raises:
             var f = found.to(device).realize()
 
             def run() raises {ref name, imm} -> Tensor:
-                if k == 0:
-                    name = "relu"
-                    return x.relu()
-                if k == 1:
-                    name = "momentum update"
-                    return x * 0.9 + y * 0.1
-                if k == 2:
-                    name = "exp, log, sin"
-                    return x.exp() + (x * x + 1.0).log() + x.sin()
-                if k == 3:
-                    name = "sum of all"
-                    return (x * y).sum()
-                if k == 4:
-                    name = "mean per channel"
-                    return x.mean(0, 2, 3)
-                if k == 5:
-                    name = "sum over the batch"
-                    return x.sum(0)
-                if k == 6:
-                    name = "softmax 256 x 512"
-                    return s.softmax()
-                if k == 7:
-                    name = "conv 3 x 3, batch 32"
-                    return im.conv2d(w, padding=1)
-                if k == 9:
-                    name = "embedding, 65,536 tokens of width 768"
-                    return e.gather(0, rows)
-                if k == 10:
-                    name = "gradient of that embedding"
-                    var g = f.uop().scatter_add(0, rows.uop(), 50257)
-                    return Tensor(g)
-                name = "conv 3 x 3, 16 channels, batch 256"
-                return im16.conv2d(w16, padding=1)
+                match k:
+                    case 0:
+                        name = "relu"
+                        return x.relu()
+                    case 1:
+                        name = "momentum update"
+                        return x * 0.9 + y * 0.1
+                    case 2:
+                        name = "exp, log, sin"
+                        return x.exp() + (x * x + 1.0).log() + x.sin()
+                    case 3:
+                        name = "sum of all"
+                        return (x * y).sum()
+                    case 4:
+                        name = "mean per channel"
+                        return x.mean(0, 2, 3)
+                    case 5:
+                        name = "sum over the batch"
+                        return x.sum(0)
+                    case 6:
+                        name = "softmax 256 x 512"
+                        return s.softmax()
+                    case 7:
+                        name = "conv 3 x 3, batch 32"
+                        return im.conv2d(w, padding=1)
+                    case 9:
+                        name = "embedding, 65,536 tokens of width 768"
+                        return e.gather(0, rows)
+                    case 10:
+                        name = "gradient of that embedding"
+                        var g = f.uop().scatter_add(0, rows.uop(), 50257)
+                        return Tensor(g)
+                    case _:
+                        name = "conv 3 x 3, 16 channels, batch 256"
+                        return im16.conv2d(w16, padding=1)
 
             times.append(_best(run))
-        print(name, times[0], times[1], times[0] / times[1])
+        print(t"{name} {times[0]} {times[1]} {times[0] / times[1]}")

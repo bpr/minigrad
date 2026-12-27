@@ -11,10 +11,16 @@ struct JsonCursor(Movable):
     """A position in a JSON text."""
 
     var data: List[UInt8]
+    """The bytes of the text."""
     var pos: Int
+    """The index in `data` of the next byte to read."""
 
     def __init__(out self, var data: List[UInt8]):
-        """Starts at the beginning of `data`."""
+        """Starts at the beginning of a text.
+
+        Args:
+            data: The bytes of the text.
+        """
         self.data = data^
         self.pos = 0
 
@@ -31,26 +37,52 @@ struct JsonCursor(Movable):
                 return
 
     def peek(mut self) -> UInt8:
-        """The next byte after whitespace, or 0 at the end."""
+        """Skips whitespace and returns the next byte, without consuming it.
+
+        Returns:
+            The byte, or 0 at the end of the text.
+        """
         self.ws()
         if self.pos < len(self.data):
             return self.data[self.pos]
         return 0
 
     def accept(mut self, c: StaticString) -> Bool:
-        """Consumes the one-byte token `c` if it comes next."""
+        """Consumes the one-byte token `c` if it comes next.
+
+        Args:
+            c: The token, of one byte.
+
+        Returns:
+            Whether it came next, after any whitespace.
+        """
         if self.peek() == c.as_bytes()[0]:
             self.pos += 1
             return True
         return False
 
     def expect(mut self, c: StaticString) raises:
-        """Consumes the one-byte token `c`, which must come next."""
+        """Consumes the one-byte token `c`, which must come next.
+
+        Args:
+            c: The token, of one byte.
+
+        Raises:
+            Error: If something else comes next, or the text ends.
+        """
         if not self.accept(c):
             self._fail(String(t"expected '{c}'"))
 
     def string(mut self) raises -> String:
-        """Reads a string, decoding escapes into UTF-8."""
+        """Reads a string, decoding escapes into UTF-8.
+
+        Returns:
+            The string, without its quotes.
+
+        Raises:
+            Error: If no string comes next, the text ends inside it, or a
+                Unicode escape in it does not have four hexadecimal digits.
+        """
         self.expect('"')
         var out = List[UInt8]()
         while True:
@@ -67,31 +99,32 @@ struct JsonCursor(Movable):
                 self._fail("unterminated escape")
             var e = self.data[self.pos]
             self.pos += 1
-            if e == 117:  # u
-                var cp = self._hex4()
-                if cp >= 0xD800 and cp < 0xDC00:
-                    # A surrogate pair.
-                    if (
-                        self.pos + 1 < len(self.data)
-                        and self.data[self.pos] == 92
-                        and self.data[self.pos + 1] == 117
-                    ):
-                        self.pos += 2
-                        var lo = self._hex4()
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                _append_utf8(out, cp)
-            elif e == 110:
-                out.append(10)
-            elif e == 116:
-                out.append(9)
-            elif e == 114:
-                out.append(13)
-            elif e == 98:
-                out.append(8)
-            elif e == 102:
-                out.append(12)
-            else:  # \" \\ \/
-                out.append(e)
+            match e:
+                case 117:  # u
+                    var cp = self._hex4()
+                    if cp >= 0xD800 and cp < 0xDC00:
+                        # A surrogate pair.
+                        if (
+                            self.pos + 1 < len(self.data)
+                            and self.data[self.pos] == 92
+                            and self.data[self.pos + 1] == 117
+                        ):
+                            self.pos += 2
+                            var lo = self._hex4()
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    _append_utf8(out, cp)
+                case 110:  # n
+                    out.append(10)
+                case 116:  # t
+                    out.append(9)
+                case 114:  # r
+                    out.append(13)
+                case 98:  # b
+                    out.append(8)
+                case 102:  # f
+                    out.append(12)
+                case _:  # \" \\ \/
+                    out.append(e)
         return String(unsafe_from_utf8=Span(out))
 
     def _hex4(mut self) raises -> Int:
@@ -115,7 +148,14 @@ struct JsonCursor(Movable):
         return v
 
     def int(mut self) raises -> Int:
-        """Reads an integer."""
+        """Reads an integer.
+
+        Returns:
+            The value. A fraction or an exponent is left unread.
+
+        Raises:
+            Error: If no integer comes next.
+        """
         self.ws()
         var neg = False
         if self.pos < len(self.data) and self.data[self.pos] == 45:
@@ -134,7 +174,14 @@ struct JsonCursor(Movable):
         return -v if neg else v
 
     def int_list(mut self) raises -> List[Int]:
-        """Reads an array of integers."""
+        """Reads an array of integers.
+
+        Returns:
+            The integers, in order.
+
+        Raises:
+            Error: If something else comes next, or the text ends inside it.
+        """
         var out = List[Int]()
         self.expect("[")
         if self.accept("]"):
@@ -146,7 +193,14 @@ struct JsonCursor(Movable):
             self.expect(",")
 
     def skip_value(mut self) raises:
-        """Skips one value of any kind."""
+        """Skips one value of any kind.
+
+        Numbers and names (`true`, `null`) are not checked.
+
+        Raises:
+            Error: If no value comes next, or a string, an array, or an object
+                is malformed.
+        """
         var c = self.peek()
         if c == 34:
             _ = self.string()

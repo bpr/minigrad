@@ -6,7 +6,7 @@ from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 from minigrad import DT, Tensor, autocast
 from minigrad.device import Device
 from minigrad.graph import graph
-from minigrad.nn import SGD, BatchNorm, Conv2d, LayerNorm, Linear, collect
+from minigrad.nn import BatchNorm, Conv2d, LayerNorm, Linear, SGD
 from minigrad.runtime.cuda import cuda
 from helpers import assert_close
 

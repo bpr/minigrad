@@ -25,16 +25,18 @@ A batch of contractions is one launch, with more blocks. Operands stored as
 rounded as they are written if the output is a 16-bit float.
 
 **Tensor cores.** If the operands may be rounded to TF32 or `bfloat16`, or are
-stored in no more bits than that (`Rounding`), 32 threads together (a warp) add the product of a 16 x 8 or
-16 x 16 piece of A and a piece of B of 8 columns to a 16 x 8 piece of C, in
-one instruction, `mma`. The sums stay in `float32`. Tiles and slices are
-divided as before, but which elements a thread holds is up to the
-instruction: of a piece of C, rows g and g + 8 and columns 2 t and 2 t + 1,
-where g is the thread's number in its warp divided by 4, and t the rest.
-Shared memory holds the pieces of A and B in the order in which the threads
-of a warp need them, 16 bytes for each, so one load per thread gets a piece
-of A or two of B.
+stored in no more bits than that (`Rounding`), 32 threads together (a warp)
+add the product of a 16 x 8 or 16 x 16 piece of A and a piece of B of 8
+columns to a 16 x 8 piece of C, in one instruction, `mma`. The sums stay in
+`float32`. Tiles and slices are divided as before, but which elements a
+thread holds is up to the instruction: of a piece of C, rows g and g + 8 and
+columns 2 t and 2 t + 1, where g is the thread's number in its warp divided
+by 4, and t the rest. Shared memory holds the pieces of A and B in the order
+in which the threads of a warp need them, 16 bytes for each, so one load per
+thread gets a piece of A or two of B.
 """
+
+from std.math import align_up, ceildiv
 
 from minigrad.dtype import DT
 
@@ -57,8 +59,10 @@ struct Rounding(Equatable, ImplicitlyCopyable, Writable):
     """What a contraction may round its operands to."""
 
     var code: Int
+    """0, 1, or 2, greater for fewer bits: see the `comptime` members."""
 
     comptime NONE = Rounding(0)
+    """Not at all: products are computed in `float32`."""
     comptime TF32 = Rounding(1)
     """`float32` with 10 bits after the point instead of 23."""
     comptime BFLOAT16 = Rounding(2)
@@ -66,13 +70,25 @@ struct Rounding(Equatable, ImplicitlyCopyable, Writable):
 
     @staticmethod
     def exact_for(dt: DT) -> Rounding:
-        """The most rounding that changes no `dt`."""
+        """The most rounding that changes no `dt`.
+
+        Args:
+            dt: The type an operand is stored in.
+
+        Returns:
+            `BFLOAT16` for `bfloat16` and `int8`, `TF32` for `float16`, and
+            `NONE` for the others.
+        """
         if dt == DT.bfloat16 or dt == DT.int8:
             return Rounding.BFLOAT16
         return Rounding.TF32 if dt == DT.float16 else Rounding.NONE
 
     def per_word(self) -> Int:
-        """The operands' elements in 32 bits of shared memory."""
+        """The operands' elements in 32 bits of shared memory.
+
+        Returns:
+            2 for `BFLOAT16`, else 1.
+        """
         return 2 if self == Rounding.BFLOAT16 else 1
 
 
@@ -85,7 +101,9 @@ struct Tiles(Copyable):
     var tc: Int
     """Threads across: it has `8 tc` columns."""
     var blocks_m: Int
+    """The number of tiles down C."""
     var blocks_n: Int
+    """The number of tiles across C."""
     var blocks_k: Int
     """The number of parts the terms are divided into."""
     var chunk: Int
@@ -107,25 +125,52 @@ struct Tiles(Copyable):
 
     def warps_across(self) -> Int:
         """How many warps divide the columns of a tile; the others divide
-        its rows."""
+        its rows.
+
+        Returns:
+            The number of warps, at least 1.
+        """
         return max(1, self.tc // 8)
 
     def threads(self) -> Int:
+        """The threads in a block.
+
+        Returns:
+            One for each `RM` x `RN` elements of a tile.
+        """
         return self.tr * self.tc
 
     def blocks(self) -> Int:
+        """The blocks to launch.
+
+        Returns:
+            One for each tile, part of the terms, and contraction.
+        """
         return self.batch * self.blocks_m * self.blocks_n * self.blocks_k
 
     def rows(self) -> Int:
-        """The rows of C in all tiles, beyond its edge included."""
+        """The rows of C in all tiles, beyond its edge included.
+
+        Returns:
+            A multiple of a tile's rows, at least `m`.
+        """
         return self.blocks_m * RM * self.tr
 
     def columns(self) -> Int:
-        """The columns of C in all tiles, beyond its edge included."""
+        """The columns of C in all tiles, beyond its edge included.
+
+        Returns:
+            A multiple of a tile's columns, at least `n`.
+        """
         return self.blocks_n * RN * self.tc
 
     def part_elements(self) -> Int:
-        """The partial sums to add up; 0 if the terms are not divided."""
+        """The partial sums to add up; 0 if the terms are not divided.
+
+        Returns:
+            The number of `float32` elements that the parts take, those
+            beyond the edges of C included.
+        """
         if self.blocks_k == 1:
             return 0
         return self.batch * self.blocks_k * self.rows() * self.columns()
@@ -149,6 +194,18 @@ def choose_tiles(
 
     `rounding` is what the operands may be rounded to. Tiles of fewer than 32
     columns do not round, as they are too narrow for tensor cores.
+
+    Args:
+        m: The rows of C.
+        n: The columns of C.
+        k: The terms of each sum.
+        batch: The number of contractions.
+        processors: The processors of the GPU.
+        rounding: What the operands may be rounded to (defaults to
+            `Rounding.NONE`).
+
+    Returns:
+        The tiles, and in `Tiles.rounding` what the operands are rounded to.
     """
     var tc = 1
     while tc < 16 and RN * tc < n:
@@ -167,7 +224,7 @@ def choose_tiles(
             var bytes = 4 * batch * bm * RM * tr * bn * RN * tc * bk
             if bk > 1 and (bk > 1024 or bytes > PART_BYTES):
                 break
-            var chunk = ceildiv(ceildiv(k, bk), KS) * KS
+            var chunk = align_up(ceildiv(k, bk), KS)
             var blocks = batch * bm * bn * ceildiv(k, chunk)
             # A block's start and end cost it as much as some more terms.
             # Smaller blocks share a processor with more of them, but it
@@ -187,10 +244,6 @@ def choose_tiles(
 def _slice(tc: Int) -> Int:
     """The terms in a slice of a tile of `8 tc` columns."""
     return min(KS, 4 * tc)
-
-
-def ceildiv(a: Int, b: Int) -> Int:
-    return (a + b - 1) // b
 
 
 def _read(dt: DT, to: String, address: String, scratch: String) -> String:
@@ -236,7 +289,19 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT, c_type: DT) -> String:
     `contract` takes the addresses of the output (or of the parts), A, B,
     and the tables ci, cj, ai, ak, bk, bj, and those of each contraction's
     offsets in C, A, and B; then m, n, k, the terms in a part, and the
-    blocks along m, n, and k."""
+    blocks along m, n, and k.
+
+    Args:
+        t: The tiles, from `choose_tiles`.
+        a_type: The type A is stored in: `float32`, `float16`, `bfloat16`, or
+            `int8`.
+        b_type: The type B is stored in, one of the same.
+        c_type: The type to write C in: `float32`, `float16`, or `bfloat16`.
+
+    Returns:
+        A PTX module, for `sm_80` and later if tensor cores do the work, else
+        for `sm_60` and later.
+    """
     var tm = RM * t.tr
     var tn = RN * t.tc
     var threads = t.threads()
@@ -613,7 +678,14 @@ def _multiply_ptx(t: Tiles, pieces_a: Int, pieces_b: Int) -> String:
 def add_parts_ptx(c_type: DT) -> String:
     """`add_parts(parts, c, ci, cj, cb, m, n, rows, columns, count,
     batch)`: one thread per element of C, stored in `c_type`, adds its
-    partial sums."""
+    partial sums.
+
+    Args:
+        c_type: The type to write C in: `float32`, `float16`, or `bfloat16`.
+
+    Returns:
+        The entry point, to append to a module that has the header.
+    """
     var s = String(".visible .entry add_parts(")
     for i in range(11):
         s += String(t"{', ' if i > 0 else ''}.param .u64 p{i}")

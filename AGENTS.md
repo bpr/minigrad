@@ -32,6 +32,7 @@ pixi install                 # Mojo 1.3.0, and molina from Mojo Forge
 pixi run test                # every tests/test_*.mojo
 pixi run test tests/test_view.mojo   # one file
 pixi run format              # mojo format
+pixi run doc-check           # doc string warnings: must be none
 pixi run package             # build/minigrad.mojoc
 pixi run python-build        # python/minigrad/_ext.so, the Python bindings' engine
 pixi run python-test         # python/tests (unittest, against NumPy)

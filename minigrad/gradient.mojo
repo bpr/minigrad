@@ -12,12 +12,10 @@ The rules are tinygrad's, restated for this operation set.
 """
 
 from std.math import pi
+from std.os import abort
 
 from minigrad.dtype import DT
 from minigrad.graph import (
-    graph,
-    is_marker,
-    is_movement,
     OP_ADD,
     OP_CAST,
     OP_CMPEQ,
@@ -31,10 +29,9 @@ from minigrad.graph import (
     OP_FLIP,
     OP_GATHER,
     OP_GELU,
-    OP_MAX_POOL,
-    OP_ROUND_GRAD,
     OP_LOG,
     OP_MAX,
+    OP_MAX_POOL,
     OP_MUL,
     OP_NEG,
     OP_PAD,
@@ -43,6 +40,7 @@ from minigrad.graph import (
     OP_RECIP,
     OP_REDUCE,
     OP_RESHAPE,
+    OP_ROUND_GRAD,
     OP_SCATTER_ADD,
     OP_SHRINK,
     OP_SIN,
@@ -51,6 +49,9 @@ from minigrad.graph import (
     OP_WHERE,
     OP_WINDOW,
     REDUCE_SUM,
+    graph,
+    is_marker,
+    is_movement,
 )
 from minigrad.tensor import Tensor
 from minigrad.uop import UOp
@@ -146,8 +147,8 @@ def _window_grad(ctx: UOp, ret: UOp) raises -> UOp:
                 pad[2 * (p + j) + 1] = after
                 t = t.pad(pad)
                 cur[p + j] = in_shape[p + j]
-        if total:
-            total = total.value().alu2(OP_ADD, t)
+        if case .some(so_far) = total:
+            total = so_far.alu2(OP_ADD, t)
         else:
             total = t
         # Next offset.
@@ -160,7 +161,9 @@ def _window_grad(ctx: UOp, ret: UOp) raises -> UOp:
             j -= 1
         if j < 0:
             break
-    return total.value()
+    guard case .some(sum) = total else:
+        abort("minigrad: the gradient of windows without elements")
+    return sum
 
 
 def _spread(t: Tensor, dim: Int, stride: Int) raises -> Tensor:
@@ -345,154 +348,156 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
         # `realize` drops a marker's inputs before it computes what depends
         # on it, and an error then stopped it.
         raise Error("computing this value failed: it has no gradient")
-    if op == OP_RESHAPE:
-        out.append(ctx.reshape(ret.src(0).shape()))
-    elif op == OP_PERMUTE:
-        var axes = ret.arg()
-        var inv = List[Int](length=len(axes), fill=0)
-        for i in range(len(axes)):
-            inv[axes[i]] = i
-        out.append(ctx.permute(inv))
-    elif op == OP_EXPAND:
-        var src_shape = ret.src(0).shape()
-        var ret_shape = ret.shape()
-        var axes = List[Int]()
-        for d in range(len(src_shape)):
-            if src_shape[d] != ret_shape[d]:
-                axes.append(d)
-        out.append(_sum_terms(ctx, axes))
-    elif op == OP_PAD:
-        var arg = ret.arg()
-        var src_shape = ret.src(0).shape()
-        var sh = List[Int]()
-        for d in range(len(src_shape)):
-            sh.append(arg[2 * d])
-            sh.append(arg[2 * d] + src_shape[d])
-        out.append(ctx.shrink(sh))
-    elif op == OP_SHRINK:
-        var arg = ret.arg()
-        var src_shape = ret.src(0).shape()
-        var pd = List[Int]()
-        for d in range(len(src_shape)):
-            pd.append(arg[2 * d])
-            pd.append(src_shape[d] - arg[2 * d + 1])
-        out.append(ctx.pad(pd))
-    elif op == OP_FLIP:
-        out.append(ctx.flip(ret.arg()))
-    elif op == OP_WINDOW:
-        out.append(_window_grad(ctx, ret))
-    elif op == OP_NEG:
-        out.append(ctx.alu1(OP_NEG))
-    elif op == OP_EXP:
-        out.append(_mul(ctx, ret))
-    elif op == OP_LOG:
-        out.append(ctx.alu2(OP_DIV, ret.src(0)))
-    elif op == OP_SIN:
-        var x = ret.src(0)
-        var cos = x.const_like(pi / 2).alu2(OP_SUB, x).alu1(OP_SIN)
-        out.append(_mul(ctx, cos))
-    elif op == OP_SQRT:
-        out.append(ctx.alu2(OP_DIV, _mul(ret, ret.const_like(2.0))))
-    elif op == OP_RECIP:
-        out.append(_mul(_mul(ctx.alu1(OP_NEG), ret), ret))
-    elif op == OP_CAST:
-        var x = ret.src(0)
-        if x.dtype().is_float():
-            out.append(ctx.cast(x.dtype()))
-        else:
-            out.append(None)
-    elif op == OP_ADD:
-        out.append(ctx)
-        out.append(ctx)
-    elif op == OP_SUB:
-        out.append(ctx)
-        out.append(ctx.alu1(OP_NEG))
-    elif op == OP_MUL:
-        out.append(_mul(ctx, ret.src(1)))
-        out.append(_mul(ctx, ret.src(0)))
-    elif op == OP_DIV:
-        var y = ret.src(1)
-        out.append(ctx.alu2(OP_DIV, y))
-        out.append(_mul(ctx.alu1(OP_NEG), ret).alu2(OP_DIV, y))
-    elif op == OP_MAX:
-        var x = ret.src(0)
-        var y = ret.src(1)
-        var zero = ctx.const_like(0.0)
-        var half = _mul(ctx, ctx.const_like(0.5))
-        var tie = x.alu2(OP_CMPEQ, y).where(half, zero)
-        out.append(y.alu2(OP_CMPLT, x).where(ctx, tie))
-        out.append(x.alu2(OP_CMPLT, y).where(ctx, tie))
-    elif op == OP_POW:
-        var b = ret.src(0)
-        var e = ret.src(1)
-        var zero = ctx.const_like(0.0)
-        var one = ctx.const_like(1.0)
-        # d/db b^e = e b^(e-1), and 0 when e is 0.
-        var db = _mul(e, b.alu2(OP_POW, e.alu2(OP_SUB, one)))
-        out.append(_mul(ctx, e.alu2(OP_CMPEQ, zero).where(zero, db)))
-        # d/de b^e = b^e log(b); at b = 0 it is 0 for e >= 0, -inf below.
-        var ninf = ctx.const_like(-1.0).alu2(OP_DIV, zero)
-        var at_zero = e.alu2(OP_CMPLT, zero).where(ninf, zero)
-        var de = _mul(ret, b.alu1(OP_LOG))
-        out.append(_mul(ctx, b.alu2(OP_CMPEQ, zero).where(at_zero, de)))
-    elif op == OP_WHERE:
-        var c = ret.src(0)
-        var zero = ctx.const_like(0.0)
-        out.append(None)
-        out.append(c.where(ctx, zero))
-        out.append(c.where(zero, ctx))
-    elif op == OP_REDUCE:
-        var x = ret.src(0)
-        var arg = ret.arg()
-        var shape = x.shape()
-        if arg[0] == REDUCE_SUM:
-            out.append(ctx.expand(shape))
-        else:
-            # The gradient of a max is shared equally among the ties.
+    match op:
+        case == OP_RESHAPE:
+            out.append(ctx.reshape(ret.src(0).shape()))
+        case == OP_PERMUTE:
+            var axes = ret.arg()
+            var inv = List[Int](length=len(axes), fill=0)
+            for i in range(len(axes)):
+                inv[axes[i]] = i
+            out.append(ctx.permute(inv))
+        case == OP_EXPAND:
+            var src_shape = ret.src(0).shape()
+            var ret_shape = ret.shape()
             var axes = List[Int]()
-            for i in range(1, len(arg)):
-                axes.append(arg[i])
-            var mask = x.alu2(OP_CMPEQ, ret.expand(shape)).cast(ctx.dtype())
-            var count = mask.reduce(REDUCE_SUM, axes).expand(shape)
-            out.append(_mul(mask.alu2(OP_DIV, count), ctx.expand(shape)))
-    elif op == OP_GATHER:
-        # Each element read passes its gradient back to where it was.
-        var dim = ret.arg()[0]
-        var size = ret.src(0).shape()[dim]
-        out.append(ctx.scatter_add(dim, ret.src(1), size))
-    elif op == OP_SCATTER_ADD:
-        var index = ret.src(1)
-        var c = ctx.const_value()
-        if c:
-            out.append(
-                UOp.const(ctx.dtype(), c.value(), index.shape(), ctx.device())
-            )
-        else:
-            out.append(ctx.gather(ret.arg()[0], index))
-    elif op == OP_CONTIGUOUS:
-        out.append(ctx)
-    elif op == OP_COPY:
-        out.append(ctx.to(ret.src(0).device()))
-    elif op == OP_CONV:
-        # Not through s0, the operations that compute the convolution:
-        # differentiating those costs a tensor the size of the input
-        # times the kernel.
-        out.append(None)
-        out.append(_conv_input_grad(ctx, ret))
-        out.append(_conv_weight_grad(ctx, ret))
-    elif op == OP_GELU:
-        # Nor here: each value those operations pass on to the backward
-        # pass would be kept for it. The slope needs only the input.
-        out.append(None)
-        out.append(_mul(ctx, Tensor(ret.src(1))._gelu_slope().uop()))
-    elif op == OP_MAX_POOL:
-        # Nor here: the gradient of the windows is a tensor the size of the
-        # input times the window.
-        out.append(None)
-        out.append(_max_pool_grad(ctx, ret))
-    elif op == OP_ROUND_GRAD:
-        out.append(None)
-        out.append(ctx.cast(DT(ret.arg()[0])).cast(ctx.dtype()))
+            for d in range(len(src_shape)):
+                if src_shape[d] != ret_shape[d]:
+                    axes.append(d)
+            out.append(_sum_terms(ctx, axes))
+        case == OP_PAD:
+            var arg = ret.arg()
+            var src_shape = ret.src(0).shape()
+            var sh = List[Int]()
+            for d in range(len(src_shape)):
+                sh.append(arg[2 * d])
+                sh.append(arg[2 * d] + src_shape[d])
+            out.append(ctx.shrink(sh))
+        case == OP_SHRINK:
+            var arg = ret.arg()
+            var src_shape = ret.src(0).shape()
+            var pd = List[Int]()
+            for d in range(len(src_shape)):
+                pd.append(arg[2 * d])
+                pd.append(src_shape[d] - arg[2 * d + 1])
+            out.append(ctx.pad(pd))
+        case == OP_FLIP:
+            out.append(ctx.flip(ret.arg()))
+        case == OP_WINDOW:
+            out.append(_window_grad(ctx, ret))
+        case == OP_NEG:
+            out.append(ctx.alu1(OP_NEG))
+        case == OP_EXP:
+            out.append(_mul(ctx, ret))
+        case == OP_LOG:
+            out.append(ctx.alu2(OP_DIV, ret.src(0)))
+        case == OP_SIN:
+            var x = ret.src(0)
+            var cos = x.const_like(pi / 2).alu2(OP_SUB, x).alu1(OP_SIN)
+            out.append(_mul(ctx, cos))
+        case == OP_SQRT:
+            out.append(ctx.alu2(OP_DIV, _mul(ret, ret.const_like(2.0))))
+        case == OP_RECIP:
+            out.append(_mul(_mul(ctx.alu1(OP_NEG), ret), ret))
+        case == OP_CAST:
+            var x = ret.src(0)
+            if x.dtype().is_float():
+                out.append(ctx.cast(x.dtype()))
+            else:
+                out.append(None)
+        case == OP_ADD:
+            out.append(ctx)
+            out.append(ctx)
+        case == OP_SUB:
+            out.append(ctx)
+            out.append(ctx.alu1(OP_NEG))
+        case == OP_MUL:
+            out.append(_mul(ctx, ret.src(1)))
+            out.append(_mul(ctx, ret.src(0)))
+        case == OP_DIV:
+            var y = ret.src(1)
+            out.append(ctx.alu2(OP_DIV, y))
+            out.append(_mul(ctx.alu1(OP_NEG), ret).alu2(OP_DIV, y))
+        case == OP_MAX:
+            var x = ret.src(0)
+            var y = ret.src(1)
+            var zero = ctx.const_like(0.0)
+            var half = _mul(ctx, ctx.const_like(0.5))
+            var tie = x.alu2(OP_CMPEQ, y).where(half, zero)
+            out.append(y.alu2(OP_CMPLT, x).where(ctx, tie))
+            out.append(x.alu2(OP_CMPLT, y).where(ctx, tie))
+        case == OP_POW:
+            var b = ret.src(0)
+            var e = ret.src(1)
+            var zero = ctx.const_like(0.0)
+            var one = ctx.const_like(1.0)
+            # d/db b^e = e b^(e-1), and 0 when e is 0.
+            var db = _mul(e, b.alu2(OP_POW, e.alu2(OP_SUB, one)))
+            out.append(_mul(ctx, e.alu2(OP_CMPEQ, zero).where(zero, db)))
+            # d/de b^e = b^e log(b); at b = 0 it is 0 for e >= 0, -inf below.
+            var ninf = ctx.const_like(-1.0).alu2(OP_DIV, zero)
+            var at_zero = e.alu2(OP_CMPLT, zero).where(ninf, zero)
+            var de = _mul(ret, b.alu1(OP_LOG))
+            out.append(_mul(ctx, b.alu2(OP_CMPEQ, zero).where(at_zero, de)))
+        case == OP_WHERE:
+            var c = ret.src(0)
+            var zero = ctx.const_like(0.0)
+            out.append(None)
+            out.append(c.where(ctx, zero))
+            out.append(c.where(zero, ctx))
+        case == OP_REDUCE:
+            var x = ret.src(0)
+            var arg = ret.arg()
+            var shape = x.shape()
+            if arg[0] == REDUCE_SUM:
+                out.append(ctx.expand(shape))
+            else:
+                # The gradient of a max is shared equally among the ties.
+                var axes = List[Int]()
+                for i in range(1, len(arg)):
+                    axes.append(arg[i])
+                var mask = x.alu2(OP_CMPEQ, ret.expand(shape)).cast(ctx.dtype())
+                var count = mask.reduce(REDUCE_SUM, axes).expand(shape)
+                out.append(_mul(mask.alu2(OP_DIV, count), ctx.expand(shape)))
+        case == OP_GATHER:
+            # Each element read passes its gradient back to where it was.
+            var dim = ret.arg()[0]
+            var size = ret.src(0).shape()[dim]
+            out.append(ctx.scatter_add(dim, ret.src(1), size))
+        case == OP_SCATTER_ADD:
+            var index = ret.src(1)
+            if case .some(v) = ctx.const_value():
+                out.append(
+                    UOp.const(ctx.dtype(), v, index.shape(), ctx.device())
+                )
+            else:
+                out.append(ctx.gather(ret.arg()[0], index))
+        case == OP_CONTIGUOUS:
+            out.append(ctx)
+        case == OP_COPY:
+            out.append(ctx.to(ret.src(0).device()))
+        case == OP_CONV:
+            # Not through s0, the operations that compute the convolution:
+            # differentiating those costs a tensor the size of the input
+            # times the kernel.
+            out.append(None)
+            out.append(_conv_input_grad(ctx, ret))
+            out.append(_conv_weight_grad(ctx, ret))
+        case == OP_GELU:
+            # Nor here: each value those operations pass on to the backward
+            # pass would be kept for it. The slope needs only the input.
+            out.append(None)
+            out.append(_mul(ctx, Tensor(ret.src(1))._gelu_slope().uop()))
+        case == OP_MAX_POOL:
+            # Nor here: the gradient of the windows is a tensor the size of the
+            # input times the window.
+            out.append(None)
+            out.append(_max_pool_grad(ctx, ret))
+        case == OP_ROUND_GRAD:
+            out.append(None)
+            out.append(ctx.cast(DT(ret.arg()[0])).cast(ctx.dtype()))
+        case _:
+            pass
     return out^
 
 
@@ -512,6 +517,11 @@ def compute_gradients(
     Returns:
         The gradient of each target that `root` depends on, by node id.
         Targets it does not depend on are absent.
+
+    Raises:
+        Error: If `root_grad` does not fit an operation that uses it (its shape,
+            element type, or device), or computing a value `root` depends on
+            failed before, which loses what its gradient needs.
     """
     var g = graph()
     var autocast = g[].autocast
@@ -561,15 +571,15 @@ def _compute_gradients(
         var ret = UOp(id=node)
         var gs = _input_grads(ctx, ret)
         for j in range(len(gs)):
-            if not gs[j]:
+            guard case .some(grad) = gs[j] else:
                 continue
             var s = ret.src(j)
             if not need[index.get(s.id, 0)]:
                 continue
             if s.id in grads:
-                grads[s.id] = grads[s.id].alu2(OP_ADD, gs[j].value())
+                grads[s.id] = grads[s.id].alu2(OP_ADD, grad)
             else:
-                grads[s.id] = gs[j].value()
+                grads[s.id] = grad
     var result = Dict[Int, UOp]()
     for t in targets:
         if t in grads:

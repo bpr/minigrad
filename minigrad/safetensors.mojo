@@ -11,23 +11,25 @@ from minigrad.tensor import Tensor
 
 
 def _dtype(name: String) raises -> DT:
-    if name == "F32":
-        return DT.float32
-    if name == "F64":
-        return DT.float64
-    if name == "I64":
-        return DT.int64
-    if name == "I32":
-        return DT.int32
-    if name == "I16":
-        return DT.int16
-    if name == "I8":
-        return DT.int8
-    if name == "U8":
-        return DT.uint8
-    if name == "BOOL":
-        return DT.bool
-    raise Error(t"safetensors: unsupported element type {name}")
+    match name:
+        case "F32":
+            return DT.float32
+        case "F64":
+            return DT.float64
+        case "I64":
+            return DT.int64
+        case "I32":
+            return DT.int32
+        case "I16":
+            return DT.int16
+        case "I8":
+            return DT.int8
+        case "U8":
+            return DT.uint8
+        case "BOOL":
+            return DT.bool
+        case _:
+            raise Error(t"safetensors: unsupported element type {name}")
 
 
 def safe_load(
@@ -44,8 +46,8 @@ def safe_load(
         Realized tensors by name.
 
     Raises:
-        If the file is malformed, or holds an element type minigrad does
-        not have (such as `F16`).
+        Error: If the file is malformed, or holds an element type minigrad does
+            not have (such as `F16`).
     """
     var out = Dict[String, Tensor]()
     with open(path, "r") as f:
@@ -75,14 +77,15 @@ def safe_load(
                 while True:
                     var field = cur.string()
                     cur.expect(":")
-                    if field == "dtype":
-                        dtype_name = cur.string()
-                    elif field == "shape":
-                        shape = cur.int_list()
-                    elif field == "data_offsets":
-                        offsets = cur.int_list()
-                    else:
-                        cur.skip_value()
+                    match field:
+                        case "dtype":
+                            dtype_name = cur.string()
+                        case "shape":
+                            shape = cur.int_list()
+                        case "data_offsets":
+                            offsets = cur.int_list()
+                        case _:
+                            cur.skip_value()
                     if cur.accept("}"):
                         break
                     cur.expect(",")
@@ -98,6 +101,9 @@ def safe_load(
                 _ = f.seek(base + offsets[0])
                 var done = 0
                 while done < nbytes:
+                    # SAFETY: `t` owns `nbytes` bytes at `p`, for this shape
+                    # and type, and is alive until after the loop. `done` is
+                    # less than `nbytes`, and nothing else uses the memory.
                     var got = f.read(
                         Span[Byte, MutUnsafeUntrackedOrigin](
                             unsafe_ptr=p.unsafe_offset(done),

@@ -1,4 +1,4 @@
-"""Train a small convolutional network on MNIST.
+"""Trains a small convolutional network on MNIST.
 
     bash examples/get_mnist.sh
     mojo run -I . examples/mnist.mojo [STEPS] [BATCH] [DEVICE]
@@ -13,13 +13,14 @@ from std.time import perf_counter_ns
 
 from minigrad.datasets import Mnist
 from minigrad.device import Device
-from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.nn import Adam, BatchNorm, Conv2d, Linear, Module, collect
 from minigrad.tensor import Tensor
 
 
 struct Model(Module, Movable):
+    """The network of tinygrad's `examples/beautiful_mnist.py`."""
+
     var c1: Conv2d
     var c2: Conv2d
     var bn1: BatchNorm
@@ -51,7 +52,21 @@ struct Model(Module, Movable):
 
 
 def accuracy(model: Model, data: Mnist, device: Device) raises -> Float64:
-    """The fraction of the test set classified correctly."""
+    """Measures how much of the test set a model classifies correctly.
+
+    Leaves training mode off.
+
+    Args:
+        model: The model, with its parameters on `device`.
+        data: The data set.
+        device: Where to run the model.
+
+    Returns:
+        The fraction classified correctly, between 0 and 1.
+
+    Raises:
+        Error: If running the model fails.
+    """
     Tensor.train(False)
     var correct = 0.0
     var n = data.num_test()
@@ -96,27 +111,16 @@ def main() raises:
         var value = loss.item()
         var ms = Float64(perf_counter_ns() - t0) / 1e6
         if step % 10 == 9 or step == steps - 1:
+            var percent = accuracy(model, data, device) * 100.0
             print(
-                "step",
-                step + 1,
-                " loss",
-                value,
-                " ",
-                ms,
-                "ms/step   test accuracy",
-                accuracy(model, data, device) * 100.0,
-                "%",
+                t"step {step + 1}  loss {value}   {ms} ms/step   test accuracy"
+                t" {percent} %"
             )
         else:
-            print("step", step + 1, " loss", value, " ", ms, "ms/step")
+            print(t"step {step + 1}  loss {value}   {ms} ms/step")
     var st = graph()[].stats.copy()
+    var seconds = Float64(perf_counter_ns() - t_start) / 1e9
     print(
-        "total",
-        Float64(perf_counter_ns() - t_start) / 1e9,
-        "s;  kernels run",
-        st.kernels_run,
-        "(",
-        st.gemm_kernels,
-        "by gemm);  plans built",
-        st.kernels_compiled,
+        t"total {seconds} s;  kernels run {st.kernels_run} ("
+        t" {st.gemm_kernels} by gemm);  plans built {st.kernels_compiled}"
     )

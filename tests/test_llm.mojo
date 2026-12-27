@@ -3,7 +3,7 @@ attention, and (when data/gpt2 exists) the tokenizer and GPT-2."""
 
 from std.math import exp, sqrt
 from std.os.path import exists
-from std.testing import TestSuite, assert_equal, assert_true, assert_false
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from minigrad.dtype import DT
 from minigrad.json import JsonCursor
@@ -59,13 +59,17 @@ def test_safetensors_roundtrip() raises:
     var w: List[Float64] = [1.5, -2, 3, 4, 5, 6.25]
     var wt = Tensor.from_list(w, [2, 3])
     var p = wt.data_ptr()
+    # SAFETY: `wt` has 6 elements of 4 bytes, and is kept past the loop.
     for i in range(24):
         data.append(p.unsafe_offset(i)[])
+    _ = wt^
     var iv: List[Float64] = [7, -9]
     var it = Tensor.from_list(iv, [2], DT.int64)
     var q = it.data_ptr()
+    # SAFETY: `it` has 2 elements of 8 bytes, and is kept past the loop.
     for i in range(16):
         data.append(q.unsafe_offset(i)[])
+    _ = it^
     with open(path, "w") as f:
         f.write_bytes(Span(data))
     var t = safe_load(path)
@@ -182,6 +186,8 @@ def test_attention() raises:
 
 
 def _square(ctx: Int, i: Int):
+    # SAFETY: `ctx` is the address of a list with an element for each task,
+    # which `test_pool()` keeps, and only this task writes element `i`.
     var p = Pointer[Int, MutUnsafeUntrackedOrigin](unsafe_from_address=ctx)
     p.unsafe_offset(i)[] = i * i
 
