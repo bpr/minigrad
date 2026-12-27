@@ -141,6 +141,11 @@ in `docs/python.md`.
   tinygrad rounds every product to 16 bits first. `mean`, `var`, `std`,
   `sigmoid`, `tanh`, `gelu`, `silu`, and `BatchNorm` of 16-bit floats also
   compute in `float32` and round their results only.
+  `scaled_dot_product_attention` keeps the scores and their softmax in
+  `float32`, as PyTorch does (a `ROUND_GRAD` marker node rounds only their
+  gradient). With rounded scores, gradients up to a transformer's first
+  attention were off by as much as 1,500 times their size, and training
+  collapsed.
 - **`set_float32_matmul_precision`** is PyTorch's. tinygrad has no such
   setting. It lets the GPU round the operands of `float32` products to
   TF32 or `bfloat16`; the default rounds nothing.

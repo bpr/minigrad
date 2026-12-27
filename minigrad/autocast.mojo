@@ -17,6 +17,8 @@ struct autocast(Movable):
     - `exp`, `log`, `pow`, `square`, `reciprocal`, `rsqrt`, `tan`,
       `softplus`, `softmax`, `log_softmax`, `logsumexp`, `sum`, and
       `layernorm` convert 16-bit floats to `float32`, and return that.
+    - `scaled_dot_product_attention` is made of products, but keeps its
+      scores in `float32`.
     - Everything else computes in the type of its operands, the wider one if
       they differ: an activation stays in 16 bits. `mean`, `var`, `std`,
       `batchnorm`, `sigmoid`, `tanh`, `gelu`, and `silu` compute in `float32`

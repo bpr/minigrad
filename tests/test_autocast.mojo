@@ -195,6 +195,48 @@ def test_gradients() raises:
             assert_equal(all[2][i].tolist(), mixed.tolist())
 
 
+def test_attention_of_similar_keys() raises:
+    """Keys that differ by little next to their size: with scores rounded to
+    16 bits, the gradients would be off by 30 to 50%."""
+    for device in _devices():
+        Tensor.manual_seed(7)
+        var shared = Tensor.randn(1, 1, 32) * 8.0
+        var q = (Tensor.randn(4, 9, 32) + shared).to(device).realize()
+        var k = (Tensor.randn(4, 9, 32) * 0.3 + shared).to(device).realize()
+        var v = Tensor.randn(4, 9, 32).to(device).realize()
+        var c = Tensor.randn(4, 9, 32).to(device).realize()
+        # Rounded beforehand, so that only what attention rounds differs.
+        q = q.cast(HALF).float().realize()
+        k = k.cast(HALF).float().realize()
+        v = v.cast(HALF).float().realize()
+        var inputs: List[Tensor] = [q, k, v]
+        for x in inputs:
+            _ = x.requires_grad_()
+        var all = List[List[Tensor]]()
+        for enabled in [False, True]:
+            var y: Tensor
+            with autocast(enabled=enabled):
+                y = q.scaled_dot_product_attention(k, v)
+            var out = (y.float() * c).sum().gradient(inputs)
+            out.append(y.float())
+            Tensor.realize_all(out)
+            all.append(out^)
+        for i in range(4):
+            var error = (all[0][i] - all[1][i]).square().sum().sqrt().item()
+            var size = all[0][i].square().sum().sqrt().item()
+            assert_true(error < 0.08 * size, String(t"{i}: {error} of {size}"))
+
+
+def test_attention_of_halves() raises:
+    """Outside `autocast` too, only the result is rounded."""
+    var q = Tensor.randn(2, 5, 8).cast(HALF).realize()
+    var k = Tensor.randn(2, 6, 8).cast(HALF).realize()
+    var y = q.scaled_dot_product_attention(k, k)
+    _type(y, HALF, "attention of bfloat16")
+    var full = q.float().scaled_dot_product_attention(k.float(), k.float())
+    assert_close(y, full.tolist(), 0.02)
+
+
 def test_training() raises:
     """A model learns, without the graph growing, and its activations take
     half the memory."""

@@ -96,6 +96,9 @@ comptime OP_MAX_POOL = 69
 """The value of `s0`, which other operations compute as the maximum over
 windows of the last two dimensions of `s1`; `arg` is the size of a window
 and the step between windows. A marker for `gradient`, like `OP_CONV`."""
+comptime OP_ROUND_GRAD = 70
+"""The value of `s0`, whose gradient `gradient` rounds to the type with code
+`arg[0]`. A marker, like `OP_CONV`, for which `s1` is `s0` again."""
 comptime OP_DROPPED = 68
 """A value whose buffer was given up to save memory. The schedule that did
 so computes it again before anything reads it."""
@@ -135,7 +138,12 @@ def is_marker(op: Int) -> Bool:
         Whether a node of this operation has the value of its first input,
         and its other inputs are there only for `gradient`.
     """
-    return op == OP_CONV or op == OP_GELU or op == OP_MAX_POOL
+    return (
+        op == OP_CONV
+        or op == OP_GELU
+        or op == OP_MAX_POOL
+        or op == OP_ROUND_GRAD
+    )
 
 
 def op_name(op: Int) -> String:
@@ -197,6 +205,8 @@ def op_name(op: Int) -> String:
         return "GELU"
     if op == OP_MAX_POOL:
         return "MAX_POOL"
+    if op == OP_ROUND_GRAD:
+        return "ROUND_GRAD"
     if op == OP_DROPPED:
         return "DROPPED"
     return "?"

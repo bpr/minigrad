@@ -36,6 +36,7 @@ from minigrad.graph import (
     OP_GATHER,
     OP_GELU,
     OP_MAX_POOL,
+    OP_ROUND_GRAD,
     OP_LOG,
     OP_MAX,
     OP_MOD,
@@ -909,6 +910,21 @@ struct UOp(Equatable, ImplicitlyCopyable):
         """
         return UOp._make2(
             OP_MAX_POOL, self.dtype(), self.shape(), [kernel, stride], self, x
+        )
+
+    def round_grad(self, dt: DT) -> UOp:
+        """Has `gradient` round this node's gradient.
+
+        Args:
+            dt: The type to round to. The gradient is converted back.
+
+        Returns:
+            A node with this node's value.
+        """
+        if self.op() == OP_CONST:
+            return self
+        return UOp._make2(
+            OP_ROUND_GRAD, self.dtype(), self.shape(), [dt.code], self, self
         )
 
     def detach(self) -> UOp:

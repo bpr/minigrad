@@ -32,6 +32,7 @@ from minigrad.graph import (
     OP_GATHER,
     OP_GELU,
     OP_MAX_POOL,
+    OP_ROUND_GRAD,
     OP_LOG,
     OP_MAX,
     OP_MUL,
@@ -489,6 +490,9 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
         # input times the window.
         out.append(None)
         out.append(_max_pool_grad(ctx, ret))
+    elif op == OP_ROUND_GRAD:
+        out.append(None)
+        out.append(ctx.cast(DT(ret.arg()[0])).cast(ctx.dtype()))
     return out^
 
 

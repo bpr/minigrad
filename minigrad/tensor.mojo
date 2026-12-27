@@ -2022,6 +2022,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """The matrix product over the last dimension of this tensor and
         the second-to-last of `w` (the last, if `w` is a vector), with
         broadcasting over the others."""
+        return self._dot(w, rounded=True)
+
+    def _dot(self, w: Tensor, *, rounded: Bool) raises -> Tensor:
+        """`dot`, whose result for two 16-bit floats is the sum in `float32`
+        if not `rounded`."""
         var n1 = self.ndim()
         var n2 = w.ndim()
         if n1 == 0 or n2 == 0:
@@ -2049,7 +2054,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var y = w._for_product().reshape(ws)
         y = y.transpose(-1, -k)
         if x.dtype().is_half() and y.dtype().is_half():
-            return x._sum_product(y, [x.ndim() - 1], False)
+            return x._sum_product(y, [x.ndim() - 1], False, rounded=rounded)
         return (x * y).sum(-1)
 
     def matmul(self, w: Tensor) raises -> Tensor:
@@ -2066,15 +2071,23 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return y
 
     def _sum_product(
-        self, other: Tensor, axes: List[Int], keepdim: Bool
+        self,
+        other: Tensor,
+        axes: List[Int],
+        keepdim: Bool,
+        *,
+        rounded: Bool = True,
     ) raises -> Tensor:
         """The sum of `self * other` over `axes`, in their promoted type. For
         two 16-bit floats it is computed in `float32`, which holds each
-        product exactly, and rounded once."""
+        product exactly, and rounded once, or not at all if not `rounded`.
+        Its gradient is rounded either way: the products of the backward
+        pass then have two 16-bit operands too, as tensor cores need."""
         var dt = promote(self.dtype(), other.dtype())
         if self.dtype().is_half() and other.dtype().is_half():
             var product = self.cast(DT.float32) * other.cast(DT.float32)
-            return product._reduce(REDUCE_SUM, axes, keepdim).cast(dt)
+            var sum = product._reduce(REDUCE_SUM, axes, keepdim)
+            return sum.cast(dt) if rounded else Tensor(sum.uop().round_grad(dt))
         return (self * other)._reduce(REDUCE_SUM, axes, keepdim)
 
     # ---- convolution and pooling
@@ -2290,6 +2303,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """`softmax(self @ key.T / sqrt(d) + mask) @ value`, over the last
         two dimensions.
 
+        For 16-bit floats, the scores and their softmax are in `float32`, as
+        in PyTorch. Rounded, they can make the gradient useless: where the
+        keys are nearly alike it is a small difference of large terms.
+
         Args:
             key: Keys, `(..., L, d)`.
             value: Values, `(..., L, dv)`.
@@ -2304,7 +2321,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             `(..., T, dv)`.
         """
         var d = self.shape()[self.ndim() - 1]
-        var scores = self.dot(key.transpose(-1, -2)) * (1.0 / sqrt(Float64(d)))
+        var scores = self._dot(key.transpose(-1, -2), rounded=False) * (
+            1.0 / sqrt(Float64(d))
+        )
         if is_causal:
             var t = self.shape()[self.ndim() - 2]
             var l = key.shape()[key.ndim() - 2]
@@ -2320,7 +2339,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 scores = m.where(scores, -inf[DType.float64]())
             else:
                 scores = scores + m
-        return scores.softmax(-1).dot(value)
+        var weights = scores.softmax(-1)
+        if value.dtype().is_half():
+            weights = weights.cast(value.dtype())
+        return weights.dot(value)
 
     def tril(self, diagonal: Int = 0) raises -> Tensor:
         """Zeros above diagonal `diagonal` of the last two dimensions."""
