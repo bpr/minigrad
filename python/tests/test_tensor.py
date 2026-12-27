@@ -485,6 +485,69 @@ class TestTraining(unittest.TestCase):
         with self.assertRaises(Exception):
             f(Tensor(seq(4)).realize(), scale=1)
 
+    def test_in_place_operators(self):
+        """They change every reference to a tensor, and a replay carries the
+        change over to the next step."""
+        a = seq(4) + 1
+        x = Tensor(a)
+        alias = x
+        x += 2
+        x *= Tensor(a)
+        x -= 1
+        x /= 2
+        x **= 2
+        self.assertIs(x, alias)
+        close(self, alias, (((a + 2) * a - 1) / 2) ** 2, 1e-5)
+        x = Tensor(seq(2, 2))
+        x @= Tensor(seq(2, 2))
+        close(self, x, seq(2, 2) @ seq(2, 2))
+
+        def run(use_jit):
+            state = [Tensor(a).realize()]
+
+            def step(x):
+                total = x * 2
+                total += x
+                state[0] += total
+                state[0] *= 0.5
+                return state[0].realize()
+
+            f = TinyJit(step) if use_jit else step
+            return [f(Tensor(a * i).realize()).tolist() for i in range(5)]
+
+        np.testing.assert_allclose(run(True), run(False), rtol=1e-6)
+
+    def test_jit_after_errors(self):
+        """A step that raised while recorded is recorded again, and one
+        inside another's recording leaves that alone."""
+        fail = False
+
+        @TinyJit
+        def f(x):
+            y = (x * 2).realize()
+            if fail:
+                raise ValueError("on purpose")
+            return y + 1
+
+        f(Tensor(seq(3)).realize())
+        fail = True
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                f(Tensor(seq(3)).realize())
+            f.cnt = 1  # the next call records, as the second one does
+        fail = False
+        for i in range(4):
+            close(self, f(Tensor(seq(3) + i).realize()), (seq(3) + i) * 2 + 1)
+
+        inner = TinyJit(lambda x: x * 2)
+        outer = TinyJit(lambda x: inner(x) + 1)
+        x = Tensor(seq(3)).realize()
+        outer(x)
+        with self.assertRaises(Exception):
+            outer(x)
+        for i in range(4):
+            close(self, inner(Tensor(seq(3) + i).realize()), (seq(3) + i) * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

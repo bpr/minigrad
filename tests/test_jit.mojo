@@ -2,7 +2,7 @@
 pure functions, training steps (state through `assign`), and eager
 operations indexed by tensors."""
 
-from std.testing import TestSuite, assert_equal, assert_true
+from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.graph import graph
 from minigrad.jit import MiniJit
@@ -156,6 +156,179 @@ def test_host_indices_refused() raises:
     except:
         raised = True
     assert_true(raised)
+
+
+def _new(v: List[Float64]) raises -> Tensor:
+    return Tensor.from_list(v, [len(v)]).contiguous().realize()
+
+
+def _updates(kind: Int, use_jit: Bool) raises -> List[Float64]:
+    """Five calls of a step that updates state in the way `kind` says;
+    returns every output, and the state and the input after every call."""
+    var s = _new([1.0, 2.0])
+    var t = _new([10.0, 20.0])
+    var log = List[Float64]()
+
+    def step(xs: List[Tensor]) raises {mut s, mut t, var kind} -> List[Tensor]:
+        match kind:
+            case 0:  # in place
+                s += xs[0]
+                t -= xs[0]
+                t *= 0.5
+            case 1:  # sums the step makes itself are not state
+                var total = xs[0] * 2.0
+                total += s
+                total *= 3.0
+                return [total]
+            case 2:  # the input itself, and the old value as an output
+                var old = s.detach()
+                _ = s.assign(xs[0])
+                return [old]
+            case 3:  # one takes the old value of the other, updated first
+                var old = s.detach()
+                _ = s.assign(xs[0] * 1.5)
+                _ = t.assign(old)
+            case 4:  # a view
+                _ = s.assign((xs[0] * 2.0).flip(0))
+            case 5:  # an input, which the caller sees change
+                var x = xs[0]
+                x += 1.0
+                return [x * 2.0]
+            case 6:  # an input as an output
+                return [xs[0]]
+            case _:  # both the state and the output
+                s += xs[0]
+                return [s]
+        return [s + t]
+
+    var jit = MiniJit()
+    for i in range(5):
+        var x = _new([Float64(i), Float64(i * i)])
+        var out = jit(step, [x]) if use_jit else step([x])
+        for v in [out[0], s, t, x]:
+            log.extend(v.tolist())
+    return log^
+
+
+def test_updates_replay() raises:
+    for kind in range(8):
+        assert_equal(
+            _updates(kind, True), _updates(kind, False), String(t"kind {kind}")
+        )
+
+
+def test_failed_capture() raises:
+    # A call that raises keeps no memory, and the next one captures.
+    var s = _new([0.0])
+    var fail = False
+
+    def step(xs: List[Tensor]) raises {mut s, mut fail} -> List[Tensor]:
+        var y = (xs[0] * 3.0).contiguous().realize()
+        if fail:
+            raise Error("on purpose")
+        s += y.sum()
+        _ = s.realize()
+        return [y + s]
+
+    var x = _new(_data(1000, 1))
+    var jit = MiniJit()
+    _ = jit(step, [x])
+    var live = 0
+    for i in range(4):
+        fail = True
+        with assert_raises(contains="on purpose"):
+            _ = jit(step, [x])
+        if i == 0:
+            live = graph()[].live_bytes
+        assert_equal(graph()[].live_bytes, live)
+    fail = False
+    var sum = x.sum().item() * 3.0
+    for i in range(3):
+        var out = jit(step, [x])
+        assert_close(s, [sum * Float64(i + 2)], 1e-3)
+        assert_close(out[0], ((x * 3.0) + s).tolist(), 1e-3)
+
+
+def test_no_inputs() raises:
+    # Nothing distinguishes an empty recording from one without inputs.
+    var s = _new([1.0])
+    var fail = True
+
+    def step(xs: List[Tensor]) raises {mut s, mut fail} -> List[Tensor]:
+        if fail:
+            raise Error("on purpose")
+        s *= 2.0
+        _ = s.realize()
+        return []
+
+    var jit = MiniJit()
+    for _ in range(3):
+        with assert_raises(contains="on purpose"):
+            _ = jit(step, [])
+    fail = False
+    for _ in range(5):
+        _ = jit(step, [])
+    assert_equal(s.item(), 32.0)
+    with assert_raises(contains="nothing was captured"):
+        _ = MiniJit().replay([])
+
+
+def test_state_refused() raises:
+    # What a replay could not do raises at the capture, and again after.
+    var lazy = Tensor.zeros(2)
+    var grows = _new([1.0])
+    var a = _new([1.0, 2.0])
+    var b = a.detach()
+    var kind = 0
+
+    def step(
+        xs: List[Tensor],
+    ) raises {mut lazy, mut grows, mut a, mut b, mut kind} -> List[Tensor]:
+        match kind:
+            case 0:
+                lazy += xs[0]
+            case 1:
+                grows += xs[0]
+            case _:
+                a += xs[0]
+                b += xs[0]
+        return [xs[0] * 2.0]
+
+    var says: List[String] = [
+        "must be realized before",
+        "changes from",
+        "shares its memory",
+    ]
+    var x = _new([1.0, 1.0])
+    for k in range(3):
+        kind = k
+        var jit = MiniJit()
+        jit.calls = 1  # the first call would change the state
+        with assert_raises(contains=says[k]):
+            _ = jit(step, [x])
+        assert_true(not jit.captured)
+
+
+def test_nested() raises:
+    # A step cannot call another `MiniJit` that captures or replays.
+    var inner = MiniJit()
+    var x = _new([1.0, 2.0])
+
+    def step(xs: List[Tensor]) raises {mut inner} -> List[Tensor]:
+        return inner(f_double, xs)
+
+    var outer = MiniJit()
+    _ = outer(step, [x])
+    with assert_raises(contains="a capture inside"):
+        _ = outer(step, [x])
+    _ = inner(f_double, [x])
+    with assert_raises(contains="a replay inside"):
+        _ = outer(step, [x])
+    assert_close(inner(f_double, [x])[0], [2.0, 4.0])
+
+
+def f_double(xs: List[Tensor]) raises -> List[Tensor]:
+    return [xs[0] * 2.0]
 
 
 def main() raises:

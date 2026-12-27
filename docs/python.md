@@ -112,6 +112,8 @@ are these.
 - **`numpy()` arrays are read-only views.** A `TinyJit` output's array
   sees the next replay's values, as the output tensor does.
 - **No `__setitem__`**: tensors are immutable here; use `assign`.
+- **`+=` and the like change every reference to a tensor**, as in
+  tinygrad, but may also change its shape or type, where tinygrad's raise.
 - **One device**, `"CPU"`. `device=` arguments, `to()`, `shard`,
   `Variable` and symbolic shapes are absent.
 - **Pooling and `conv2d`** take one size, stride, dilation and padding

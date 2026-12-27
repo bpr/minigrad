@@ -72,8 +72,8 @@ class TinyJit:
             _ext.realize([t._h for t in outs])
             return ret
         if self.cnt == 2:
-            _ext.jit_begin(self._jit, inputs)
             try:
+                _ext.jit_begin(self._jit, inputs)
                 ret = self.fxn(*args, **kwargs)
                 outs = []
                 self._template = _flatten(ret, outs)

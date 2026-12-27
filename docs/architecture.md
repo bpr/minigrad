@@ -430,10 +430,14 @@ recycled.
 Two things differ from tinygrad because buffers here are immutable.
 State such as weights and optimizer moments is updated by `assign`,
 which in minigrad points the tensor at a new buffer; a replay would go on
-reading the old one. So `assign` records, during a capture, each
-tensor's buffer before the step, and every replay copies the new value
-back into it at the end (tinygrad's `assign` writes in place, so it
-needs no copy). And values that change every call must be tensors: the
+reading the old one. So `assign` (and `+=`, `-=`, `*=` on tensors older
+than the capture) records each tensor's node before the step, and every
+replay copies the new value back into its buffer at the end (tinygrad's
+`assign` writes in place, so it needs no copy). Those copies, and the
+next replay's inputs, must not change what another copy or an output
+reads: while the tape is still recording, `end_capture` moves each new
+value and output that lies in an input's or a state's old buffer to one
+of its own. And values that change every call must be tensors: the
 lookup `take_rows(rows: Tensor)` and the eager `write_(dim, start:
 Tensor, ...)` take their indices from tensors, and their host-integer
 forms raise during a capture rather than baking a stale value into the

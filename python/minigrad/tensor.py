@@ -509,6 +509,40 @@ class Tensor(metaclass=_TensorMeta):
     def __rpow__(self, x):
         return self.pow(x, True)
 
+    # In place, for every reference to the tensor, so that a `TinyJit` replay
+    # carries the new value over to the next step.
+
+    def _update(self, value: Tensor) -> Tensor:
+        _ext.update(self._h, value._h)
+        return self
+
+    def __iadd__(self, x):
+        return self._update(self + x)
+
+    def __isub__(self, x):
+        return self._update(self - x)
+
+    def __imul__(self, x):
+        return self._update(self * x)
+
+    def __itruediv__(self, x):
+        return self._update(self / x)
+
+    def __ifloordiv__(self, x):
+        return self._update(self // x)
+
+    def __ipow__(self, x):
+        return self._update(self**x)
+
+    def __imatmul__(self, x):
+        return self._update(self @ x)
+
+    def __iand__(self, x):
+        return self._update(self & x)
+
+    def __ior__(self, x):
+        return self._update(self | x)
+
     def __matmul__(self, x):
         return self.matmul(x)
 

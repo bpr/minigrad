@@ -1275,6 +1275,9 @@ struct Runtime(Movable):
     var recording: Bool
     """Whether a `MiniJit` is capturing: kernels and eager operations
     are appended to `tape`, and their buffers held."""
+    var captures: Int
+    """How many captures were begun: the current one's number, while
+    `recording`."""
     var tape: List[JitStep]
     """What the capture has recorded so far, in order."""
     var scratch: BytePtr
@@ -1307,6 +1310,7 @@ struct Runtime(Movable):
         self.tile_all_products = False
         self.product_precision = 0
         self.recording = False
+        self.captures = 0
         self.tape = List[JitStep]()
         self.scratch_slots = 32
         # SAFETY: neither size is 0. `zeros` is filled here, and kernels write

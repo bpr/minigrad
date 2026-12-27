@@ -219,8 +219,9 @@ Design points that span several files:
   `recording` is set: kernels (from `schedule._run`) and in-place writes
   (`_record` in `tensor.mojo`), by buffer id. Captured buffers are held
   (`Graph.hold`; `write_`'s ownership check subtracts holds). `assign`
-  records state during a capture (`jit_state()`), copied back after each
-  replay. Anything new that touches memory outside a kernel must record
+  and `+=` record state during a capture (`jit_state()`), copied back after
+  each replay. A tensor the step made itself (`TensorCell.born`) is not
+  state for `+=`. Anything new that touches memory outside a kernel must record
   itself, or replays silently skip it.
 - **A pad cannot sit over an op that turns zeros into nonzeros**
   (`exp`, `log`, reciprocal, division, modulo, `pow`, equality):

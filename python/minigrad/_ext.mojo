@@ -594,6 +594,11 @@ def assign(h: PythonObject, value: PythonObject) raises:
     _ = _t(h).assign(_t(value))
 
 
+def update(h: PythonObject, value: PythonObject) raises:
+    """Points `h` at the result of an operation in place, like `+=`."""
+    _t(h)._update(_t(value))
+
+
 def same(a: PythonObject, b: PythonObject) raises -> PythonObject:
     """Whether two handles hold the same tensor (not just equal
     values)."""
@@ -720,6 +725,7 @@ def PyInit__ext() abi(.c) -> PythonObject:
         m.def_function[zero_grad]("zero_grad")
         m.def_function[gradient]("gradient")
         m.def_function[assign]("assign")
+        m.def_function[update]("update")
         m.def_function[same]("same")
         m.def_function[rows]("rows")
         m.def_function[take_rows]("take_rows")

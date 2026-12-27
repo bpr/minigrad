@@ -110,9 +110,11 @@ def _record(var s: JitStep):
 
 
 struct JitState(Movable):
-    """The tensors a capturing `MiniJit` has seen assigned, with their
-    values before the step."""
+    """The inputs of a capturing `MiniJit`, and the tensors it has seen
+    assigned with their values before the step."""
 
+    var inputs: List[Tensor]
+    """The step's inputs."""
     var tensors: List[Tensor]
     """The tensors assigned so far, each of them once."""
     var before: List[UOp]
@@ -120,8 +122,15 @@ struct JitState(Movable):
 
     def __init__(out self):
         """Creates the state of a capture that has seen nothing assigned."""
+        self.inputs = List[Tensor]()
         self.tensors = List[Tensor]()
         self.before = List[UOp]()
+
+    def clear(mut self):
+        """Lets go of every tensor."""
+        self.inputs.clear()
+        self.tensors.clear()
+        self.before.clear()
 
 
 def _init_jit_state() -> JitState:
@@ -236,6 +245,9 @@ struct TensorCell(Movable):
     if unset (an optimizer then turns it on)."""
     var slot: Int
     """The tensor's gradient slot in the graph, or -1."""
+    var born: Int
+    """`Runtime.captures` when the tensor was made: tells a `MiniJit`
+    capture which tensors its step made itself."""
 
     def __init__(out self, uop: UOp):
         """Creates the state of a new tensor, which has no gradient.
@@ -246,6 +258,7 @@ struct TensorCell(Movable):
         self.uop = uop
         self.requires_grad = -1
         self.slot = -1
+        self.born = runtime()[].captures
 
     def __deinit__(deinit self):
         """Drops the tensor's gradient, if it takes one."""
@@ -1345,18 +1358,27 @@ struct Tensor(ImplicitlyCopyable, Writable):
         elif u.device() != Device.ANY and u.device() != v.device():
             raise Error(t"assign from {v.device()} to a tensor on {u.device()}")
         if runtime()[].recording:
-            # A MiniJit capture remembers the value each tensor had
-            # before the step, to copy the new value back into it.
-            var st = jit_state()
-            var seen = False
-            for t in st[].tensors:
-                if t.cell is self.cell:
-                    seen = True
-            if not seen:
-                st[].tensors.append(self)
-                st[].before.append(u)
+            self._remember()
         self._replace(v)
         return self
+
+    def _remember(self):
+        """Tells a `MiniJit` capture that this tensor is about to change: it
+        copies the new value back to where the old one was."""
+        var st = jit_state()
+        for t in st[].tensors:
+            if t.cell is self.cell:
+                return
+        st[].tensors.append(self)
+        st[].before.append(self.uop())
+
+    def _update(self, value: Tensor):
+        """Points this tensor at the result of an operation in place."""
+        var rt = runtime()
+        # What a step makes itself is not its state: a sum, for example.
+        if rt[].recording and self.cell[].born != rt[].captures:
+            self._remember()
+        self._replace(value.uop())
 
     # ---- elementwise helpers
 
@@ -1951,8 +1973,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """Points this tensor at its sum with `rhs`.
 
         Every copy of this tensor sees the new value, and no memory is
-        overwritten. A `MiniJit` replay does not carry the new value over to the
-        next step, as it does that of `assign()`.
+        overwritten. A `MiniJit` replay carries the new value over to the next
+        step, as it does that of `assign()`.
 
         Args:
             rhs: What to add. If it is larger or of a wider type, the tensor
@@ -1962,14 +1984,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Error: If the shapes do not broadcast together, or the tensors are
                 on different devices.
         """
-        self._replace((self + rhs).uop())
+        self._update(self + rhs)
 
     def __iadd__(mut self, rhs: Float64) raises:
         """Points this tensor at its sum with a number.
 
         Every copy of this tensor sees the new value, and no memory is
-        overwritten. A `MiniJit` replay does not carry the new value over to the
-        next step, as it does that of `assign()`.
+        overwritten. A `MiniJit` replay carries the new value over to the next
+        step, as it does that of `assign()`.
 
         Args:
             rhs: What to add. An integer tensor becomes `float32`.
@@ -1978,14 +2000,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Error: Not raised for any input; declared because the operations it
                 calls are.
         """
-        self._replace((self + rhs).uop())
+        self._update(self + rhs)
 
     def __isub__(mut self, rhs: Tensor) raises:
         """Points this tensor at its difference with `rhs`.
 
         Every copy of this tensor sees the new value, and no memory is
-        overwritten. A `MiniJit` replay does not carry the new value over to the
-        next step, as it does that of `assign()`.
+        overwritten. A `MiniJit` replay carries the new value over to the next
+        step, as it does that of `assign()`.
 
         Args:
             rhs: What to subtract. If it is larger or of a wider type, the
@@ -1995,14 +2017,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Error: If the shapes do not broadcast together, both tensors are
                 `bool`, or they are on different devices.
         """
-        self._replace((self - rhs).uop())
+        self._update(self - rhs)
 
     def __isub__(mut self, rhs: Float64) raises:
         """Points this tensor at its difference with a number.
 
         Every copy of this tensor sees the new value, and no memory is
-        overwritten. A `MiniJit` replay does not carry the new value over to the
-        next step, as it does that of `assign()`.
+        overwritten. A `MiniJit` replay carries the new value over to the next
+        step, as it does that of `assign()`.
 
         Args:
             rhs: What to subtract. An integer tensor becomes `float32`.
@@ -2011,14 +2033,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Error: Not raised for any input; declared because the operations it
                 calls are.
         """
-        self._replace((self - rhs).uop())
+        self._update(self - rhs)
 
     def __imul__(mut self, rhs: Tensor) raises:
         """Points this tensor at its product with `rhs`.
 
         Every copy of this tensor sees the new value, and no memory is
-        overwritten. A `MiniJit` replay does not carry the new value over to the
-        next step, as it does that of `assign()`.
+        overwritten. A `MiniJit` replay carries the new value over to the next
+        step, as it does that of `assign()`.
 
         Args:
             rhs: What to multiply by. If it is larger or of a wider type, the
@@ -2028,14 +2050,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Error: If the shapes do not broadcast together, or the tensors are
                 on different devices.
         """
-        self._replace((self * rhs).uop())
+        self._update(self * rhs)
 
     def __imul__(mut self, rhs: Float64) raises:
         """Points this tensor at its product with a number.
 
         Every copy of this tensor sees the new value, and no memory is
-        overwritten. A `MiniJit` replay does not carry the new value over to the
-        next step, as it does that of `assign()`.
+        overwritten. A `MiniJit` replay carries the new value over to the next
+        step, as it does that of `assign()`.
 
         Args:
             rhs: The factor. An integer tensor becomes `float32`.
@@ -2044,7 +2066,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Error: Not raised for any input; declared because the operations it
                 calls are.
         """
-        self._replace((self * rhs).uop())
+        self._update(self * rhs)
 
     def __pow__(self, e: Float64) raises -> Tensor:
         """Raises every element to a constant power; see `pow()`.

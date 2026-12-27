@@ -24,7 +24,9 @@ in `docs/python.md`.
   with a list of tensors,
   not as a decorator. A replay copies each tensor assigned in the step
   back into its old buffer, where tinygrad's in-place `assign` needs no
-  copy. Host values are fixed at capture as in tinygrad, but `take_rows`
+  copy, so that state must be realized before the capture. A step that
+  calls another `MiniJit` which captures or replays raises.
+  Host values are fixed at capture as in tinygrad, but `take_rows`
   and `write_` with host integers raise during a capture instead of
   replaying stale indices; tinygrad uses symbolic `Variable`s for
   changing positions, minigrad tensors of indices.
