@@ -153,33 +153,33 @@ def choose_tiles(
     var tc = 1
     while tc < 16 and RN * tc < n:
         tc *= 2
-    var bn = _ceildiv(n, RN * tc)
+    var bn = ceildiv(n, RN * tc)
     var use = rounding if tc >= 4 else Rounding.NONE
     var bytes_per = 4 // use.per_word()
-    var best = Tiles(8, tc, _ceildiv(m, RM * 8), bn, 1, k, batch, use)
+    var best = Tiles(8, tc, ceildiv(m, RM * 8), bn, 1, k, batch, use)
     var least = 0
     for tr in [32, 16, 8]:
         var shared = 2 * bytes_per * _slice(tc) * (RM * tr + RN * tc)
         if tr * tc > 128 or shared > SHARED_BYTES:
             continue
-        var bm = _ceildiv(m, RM * tr)
+        var bm = ceildiv(m, RM * tr)
         for bk in range(1, max(1, k // 128) + 1):
             var bytes = 4 * batch * bm * RM * tr * bn * RN * tc * bk
             if bk > 1 and (bk > 1024 or bytes > PART_BYTES):
                 break
-            var chunk = _ceildiv(_ceildiv(k, bk), KS) * KS
-            var blocks = batch * bm * bn * _ceildiv(k, chunk)
+            var chunk = ceildiv(ceildiv(k, bk), KS) * KS
+            var blocks = batch * bm * bn * ceildiv(k, chunk)
             # A block's start and end cost it as much as some more terms.
             # Smaller blocks share a processor with more of them, but it
             # runs 32 threads at a time, of one block.
             var slots = 2 * processors * (128 // max(tr * tc, 32))
-            var cost = _ceildiv(blocks, slots) * (chunk + START_TERMS)
+            var cost = ceildiv(blocks, slots) * (chunk + START_TERMS)
             if bk > 1:
                 cost += START_TERMS  # for adding the parts
             if least == 0 or cost < least:
                 least = cost
                 best = Tiles(
-                    tr, tc, bm, bn, _ceildiv(k, chunk), chunk, batch, use
+                    tr, tc, bm, bn, ceildiv(k, chunk), chunk, batch, use
                 )
     return best^
 
@@ -189,7 +189,7 @@ def _slice(tc: Int) -> Int:
     return min(KS, 4 * tc)
 
 
-def _ceildiv(a: Int, b: Int) -> Int:
+def ceildiv(a: Int, b: Int) -> Int:
     return (a + b - 1) // b
 
 
@@ -542,7 +542,7 @@ def contraction_ptx(t: Tiles, a_type: DT, b_type: DT, c_type: DT) -> String:
                 )
     s += "done: ret;\n}\n"
     if split:
-        s += _add_parts_ptx(c_type)
+        s += add_parts_ptx(c_type)
     return s^
 
 
@@ -610,7 +610,7 @@ def _multiply_ptx(t: Tiles, pieces_a: Int, pieces_b: Int) -> String:
     return s^
 
 
-def _add_parts_ptx(c_type: DT) -> String:
+def add_parts_ptx(c_type: DT) -> String:
     """`add_parts(parts, c, ci, cj, cb, m, n, rows, columns, count,
     batch)`: one thread per element of C, stored in `c_type`, adds its
     partial sums."""

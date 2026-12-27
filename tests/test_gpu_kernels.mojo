@@ -32,6 +32,8 @@ from minigrad.graph import (
 from minigrad.jit import MiniJit
 from minigrad.nn import SGD, Embedding
 from minigrad.runtime.cuda import cuda
+from minigrad.runtime.dense import DenseProduct, dense_product
+from minigrad.runtime.gpu import _COMPILED
 from minigrad.runtime.kernel import runtime
 from minigrad.tensor import Tensor, set_float32_matmul_precision
 from helpers import deep_step
@@ -497,6 +499,11 @@ def test_large_reductions() raises:
         [1, 3000003],
         [70000, 300],
         [257, 5],
+        # Sums of columns, by threads that each have a part of one.
+        [256, 64],
+        [8704, 384],
+        [1021, 1531],
+        [260, 33000],
     ]
     for shape in shapes:
         for dt in [DT.float32, DT.int32]:
@@ -508,6 +515,11 @@ def test_large_reductions() raises:
                 _check(x.max(axis), a.max(axis), what + " max")
                 _check((x - 200).max(axis), (a - 200).max(axis), what)
             _check((x * 2 + 1).sum(), (a * 2 + 1).sum(), what + " full")
+            _check(
+                (x * x[0]).sum(0).cast(DT.bfloat16),
+                (a * a[0]).sum(0).cast(DT.bfloat16),
+                what + " sum of products",
+            )
     for c in range(DT.COUNT):
         # Through parts, and by a thread for each output.
         var a = _counting([2, 20000], DT.int32)
@@ -516,6 +528,10 @@ def test_large_reductions() raises:
         for axis in [0, 1]:
             _check(x.sum(axis), a.sum(axis), "sum")
             _check(x.max(axis), a.max(axis), "max")
+        a = a.reshape(400, 100)
+        x = x.reshape(400, 100)
+        _check(x.sum(0), a.sum(0), "sum of columns")
+        _check(x.max(0), a.max(0), "max of columns")
     assert_equal(_staged(), staged)
 
 
@@ -699,6 +715,106 @@ def _products_in_16_bits() raises:
                     String(t"product {s} of {types[0]} and {types[1]}, {i}"),
                 )
     assert_equal(_staged(), staged)
+
+
+def test_dense_products() raises:
+    """Products of `bfloat16` matrices in the kernel for those, with either
+    side of each operand adjacent, and with edges inside its tiles."""
+    if not _has_gpu():
+        return
+    var staged = _staged()
+    var rt = runtime()
+    rt[].tile_all_products = True
+    try:
+        for s in [
+            [64, 64, 8],
+            [128, 128, 32],
+            [136, 72, 40],
+            [72, 264, 264],
+            [600, 304, 48],
+            [64, 136, 9000],
+            [256, 128, 4096],
+        ]:
+            var m = s[0]
+            var n = s[1]
+            var k = s[2]
+            for way in range(4):
+                # Row-major operands, and transposed ones.
+                var a_shape: List[Int] = [m, k] if way % 2 == 0 else [k, m]
+                var b_shape: List[Int] = [k, n] if way // 2 == 0 else [n, k]
+                var a = _fractions(a_shape, DT.bfloat16, 1)
+                var b = _fractions(b_shape, DT.bfloat16, 5)
+                var results = List[Tensor]()
+                for device in ["CPU", "CUDA"]:
+                    var x = a.to(String(device)).realize()
+                    var y = b.to(String(device)).realize()
+                    if way % 2 == 1:
+                        x = x.transpose()
+                    if way // 2 == 1:
+                        y = y.transpose()
+                    var p = x.float().dot(y.float())
+                    # First, so that a kernel ends in the conversion.
+                    results.append(p.cast(DT.bfloat16))
+                    results.append(p)
+                    results.append(
+                        y.transpose().float().dot(x.transpose().float())
+                    )
+                    # From the middle of the operands.
+                    var part = x.slice(0, 8, m)
+                    results.append(part.float().dot(y.float()))
+                for i in range(4):
+                    _check(
+                        results[4 + i],
+                        results[i],
+                        String(t"dense product {s}, {way}, {i}"),
+                    )
+    finally:
+        rt[].tile_all_products = False
+    assert_equal(_staged(), staged)
+    if cuda()[].architecture < 80:
+        return
+    # Every kind of kernel was used: four ways to store the operands, with
+    # the terms divided or not, for each type of output.
+    var kinds = 0
+    for key in _COMPILED.get_or_create_ptr()[].programs:
+        kinds += Int(key.startswith("dense"))
+    assert_equal(kinds, 16)
+
+
+def test_dense_forms() raises:
+    """Which contractions are products of dense matrices."""
+
+    def steps(count: Int, step: Int) -> List[Int]:
+        return [i * step for i in range(count)]
+
+    def find(
+        ci: List[Int], cj: List[Int], ai: List[Int], ak: List[Int], start: Int
+    ) {imm} -> Optional[DenseProduct]:
+        """With a B of rows that are adjacent."""
+        return dense_product(
+            ci, cj, ai, ak, steps(64, 96), steps(96, 1), [0, start, 0], 72
+        )
+
+    var rows = steps(128, 96)
+    var columns = steps(96, 1)
+    var found = find(rows, columns, steps(128, 64), steps(64, 1), 0)
+    assert_true(found and found.value().a.by_term)
+    assert_true(not found.value().b.by_term and not found.value().swapped)
+    found = find(rows, columns, steps(128, 1), steps(64, 128), 0)
+    assert_true(found and not found.value().a.by_term)
+    # The output's columns are not adjacent, but its rows are.
+    found = find(steps(128, 1), steps(96, 128), steps(128, 64), steps(64, 1), 0)
+    assert_true(found and found.value().swapped)
+    assert_equal(found.value().m, 96)
+    # Vectors that are not aligned; neither side adjacent; uneven steps; and
+    # one row for all.
+    assert_true(not find(rows, columns, steps(128, 64), steps(64, 1), 4))
+    assert_true(not find(rows, columns, steps(128, 65), steps(64, 1), 0))
+    assert_true(not find(rows, columns, steps(128, 128), steps(64, 2), 0))
+    var uneven = steps(128, 64)
+    uneven[127] += 64
+    assert_true(not find(rows, columns, uneven, steps(64, 1), 0))
+    assert_true(not find(rows, columns, steps(128, 0), steps(64, 1), 0))
 
 
 def test_convolutions() raises:

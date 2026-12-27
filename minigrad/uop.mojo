@@ -515,10 +515,16 @@ struct UOp(Equatable, ImplicitlyCopyable):
         # or a broadcast. Zeros a pad adds convert to zero either way.
         # Kernels of products read narrow operands as they are
         # (`is_product_operand`): there what is materialized is the
-        # padded input below a window, which should be narrow too.
+        # padded input below a window, or what is permuted below a reshape,
+        # which should be narrow too.
         var op = self.op()
         var stays = (
-            (op == OP_PAD or op == OP_WINDOW)
+            (
+                op == OP_PAD
+                or op == OP_WINDOW
+                or op == OP_RESHAPE
+                or op == OP_PERMUTE
+            )
             and dt == DT.float32
             and self.dtype().is_product_operand()
         )

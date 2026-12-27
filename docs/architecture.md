@@ -81,7 +81,17 @@ kernel runs on tensor cores (NVIDIA's Ampere or newer). The precision is
 looked up when a kernel is launched, so plans, schedules, and captured
 steps do not depend on it. Operands that fit in the 16 bits tensor cores
 read (`bfloat16`, `int8`, and in TF32 `float16`) lose nothing there, and
-always run on them.
+always run on them. Two dense `bfloat16` matrices, which is what linear
+layers multiply under `autocast`, have a kernel of their own,
+`runtime/dense.mojo`: it needs no tables, so it loads 8 elements at a time.
+The other kernel, which loads them one by one, takes up to 4 times as long. For the same reason `UOp.cast` leaves a
+conversion to `float32` above reshapes and permutations: what is stored for a
+product is then the `bfloat16` below it.
+
+A reduction reads memory in rows whichever dimension it is over
+(`choose_tiling`): the sum of each column is divided among threads that each
+add up a part of one column, beside threads that have its neighbors.
+
 A kernel whose indices do not fit in 32 bits, or that scatters 8 or 16-bit
 integers, runs on the CPU, on copies (`Stats.kernels_staged`).
 

@@ -102,6 +102,7 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | `minigrad/runtime/gemm.mojo` | The tuned matrix-multiply kernel (also runs convolutions), and its matrix-vector path |
 | `minigrad/runtime/ptx.mojo` | Writes a plan's kernel as PTX: elementwise and reductions |
 | `minigrad/runtime/contraction.mojo` | PTX for matrix products and convolutions, in tiles, on tensor cores if they may round |
+| `minigrad/runtime/dense.mojo` | PTX for products of dense `bfloat16` matrices, on tensor cores: faster, and without tables |
 | `minigrad/runtime/gpu.mojo` | Compiles GPU kernels, one for each plan, and launches them |
 | `minigrad/runtime/cuda.mojo` | The GPU through `libcuda`: memory in pages, copies, compiling and launching PTX |
 | `minigrad/runtime/arena.mojo` | Where each GPU tensor goes in the range of addresses; needs no GPU |

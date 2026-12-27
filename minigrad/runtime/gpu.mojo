@@ -13,11 +13,17 @@ from minigrad.dtype import DT
 from minigrad.graph import BytePtr, graph
 from minigrad.runtime.contraction import (
     Rounding,
-    Tiles,
     choose_tiles,
     contraction_ptx,
 )
 from minigrad.runtime.cuda import cuda
+from minigrad.runtime.dense import (
+    DENSE_THREADS,
+    SIDE,
+    DenseProduct,
+    dense_product,
+    dense_ptx,
+)
 from minigrad.runtime.kernel import (
     Instr,
     K_CONST,
@@ -39,36 +45,26 @@ comptime TILES_FROM = 1 << 23
 Smaller ones take about 10 us either way."""
 
 
+@fieldwise_init
 struct _Contraction(Copyable):
-    """A compiled contraction, with the offset tables of its plan."""
+    """A compiled contraction, ready to launch."""
 
-    var tiles: Tiles
-    var contract: UInt64
-    var add_parts: UInt64
+    var functions: List[UInt64]
+    """`contract` and, if the terms are divided, `add_parts`."""
     var a: Int
     """The load that is the operand whose rows are the rows of C."""
     var b: Int
-    var tables: List[UInt64]
-    """The addresses of the tables, in the order `contract` takes them."""
-    var sizes: List[UInt64]
-    """m, n, and k."""
-
-    def __init__(
-        out self,
-        var tiles: Tiles,
-        functions: List[UInt64],
-        a: Int,
-        b: Int,
-        var tables: List[UInt64],
-        var sizes: List[UInt64],
-    ):
-        self.tiles = tiles^
-        self.contract = functions[0]
-        self.add_parts = functions[1] if len(functions) > 1 else 0
-        self.a = a
-        self.b = b
-        self.tables = tables^
-        self.sizes = sizes^
+    var starts: List[Int]
+    """The bytes to add to the addresses of the output, A, and B."""
+    var args: List[UInt64]
+    """What `contract` takes after those."""
+    var blocks: Int
+    var threads: Int
+    var part_elements: Int
+    """The partial sums; 0 if the terms are not divided."""
+    var outputs: Int
+    var add_args: List[UInt64]
+    """What `add_parts` takes after the partial sums and the output."""
 
 
 struct _GpuKernel(Copyable):
@@ -173,52 +169,16 @@ def _in_tiles(plan: Plan) -> Bool:
     return n >= 32 or (n >= 16 and k >= 64)
 
 
-def _prepare_contraction(plan: Plan, rounding: Rounding) raises -> _Contraction:
-    """Compiles a contraction, unless one like it was, and copies the
-    plan's offset tables to the GPU."""
+def _upload_tables(tables: List[List[Int]]) raises -> List[UInt64]:
+    """Copies tables of offsets to the GPU as `int32`, all in one allocation,
+    which is kept, as the plan is. Returns the address of each."""
     var gpu = cuda()
-    # The kernel wants the longer side of C as its rows.
-    var swap = len(plan.cj) > len(plan.ci)
-    var m = max(len(plan.ci), len(plan.cj))
-    var n = min(len(plan.ci), len(plan.cj))
-    var k = len(plan.ak)
-    var tiles = choose_tiles(m, n, k, len(plan.cb), gpu[].processors, rounding)
-    var a = plan.gemm_b if swap else plan.gemm_a
-    var b = plan.gemm_a if swap else plan.gemm_b
-    var a_type = plan.gemm_bdt if swap else plan.gemm_adt
-    var b_type = plan.gemm_adt if swap else plan.gemm_bdt
-    var divided = tiles.blocks_k > 1
-    var key = String(
-        t"{tiles.tr} {tiles.tc} {divided} {a_type} {b_type} {plan.stored}"
-        t" {tiles.rounding}"
-    )
-    var compiled = _COMPILED.get_or_create_ptr()
-    if key not in compiled[].programs:
-        var names: List[String] = ["contract"]
-        if divided:
-            names.append("add_parts")
-        compiled[].programs[key] = gpu[].compile(
-            contraction_ptx(tiles, a_type, b_type, plan.stored), names
-        )
-
-    # All tables in one allocation, as int32. It is kept, as the plan is.
     var entries = List[Int32]()
     var starts = List[Int]()
-
-    def add(table: List[Int]) {mut entries, mut starts}:
+    for i in range(len(tables)):
         starts.append(4 * len(entries))
-        for x in table:
+        for x in tables[i]:
             entries.append(Int32(x))
-
-    add(plan.cj if swap else plan.ci)
-    add(plan.ci if swap else plan.cj)
-    add(plan.bj if swap else plan.ai)
-    add(plan.bk if swap else plan.ak)
-    add(plan.ak if swap else plan.bk)
-    add(plan.ai if swap else plan.bj)
-    add(plan.cb)
-    add(plan.bb if swap else plan.ab)
-    add(plan.ab if swap else plan.bb)
     var bytes = 4 * len(entries)
     var address = gpu[].alloc(bytes)
     gpu[].upload(
@@ -227,16 +187,170 @@ def _prepare_contraction(plan: Plan, rounding: Rounding) raises -> _Contraction:
         bytes,
     )
     _ = entries^  # reached only through its address
-    var tables = List[UInt64]()
-    for s in starts:
-        tables.append(address + UInt64(s))
+    return [address + UInt64(s) for s in starts]
+
+
+def _program(key: String, ptx: String, divided: Bool) raises -> List[UInt64]:
+    """The entry points of a contraction's program, which is compiled unless
+    there is one with this key."""
+    var compiled = _COMPILED.get_or_create_ptr()
+    if key not in compiled[].programs:
+        var names: List[String] = ["contract"]
+        if divided:
+            names.append("add_parts")
+        compiled[].programs[key] = cuda()[].compile(ptx, names)
+    return compiled[].programs[key].copy()
+
+
+def _prepare_contraction(plan: Plan, rounding: Rounding) raises -> _Contraction:
+    """Compiles a contraction, unless one like it was, and copies the
+    plan's offset tables to the GPU."""
+    # The kernel wants the longer side of C as its rows.
+    var swap = len(plan.cj) > len(plan.ci)
+    var m = max(len(plan.ci), len(plan.cj))
+    var n = min(len(plan.ci), len(plan.cj))
+    var k = len(plan.ak)
+    var tiles = choose_tiles(
+        m, n, k, len(plan.cb), cuda()[].processors, rounding
+    )
+    var a_type = plan.gemm_bdt if swap else plan.gemm_adt
+    var b_type = plan.gemm_adt if swap else plan.gemm_bdt
+    var divided = tiles.blocks_k > 1
+    var functions = _program(
+        String(
+            t"{tiles.tr} {tiles.tc} {divided} {a_type} {b_type} {plan.stored}"
+            t" {tiles.rounding}"
+        ),
+        contraction_ptx(tiles, a_type, b_type, plan.stored),
+        divided,
+    )
+    # In the order `contract` takes them.
+    var args = _upload_tables(
+        [
+            (plan.cj if swap else plan.ci).copy(),
+            (plan.ci if swap else plan.cj).copy(),
+            (plan.bj if swap else plan.ai).copy(),
+            (plan.bk if swap else plan.ak).copy(),
+            (plan.ak if swap else plan.bk).copy(),
+            (plan.ai if swap else plan.bj).copy(),
+            plan.cb.copy(),
+            (plan.bb if swap else plan.ab).copy(),
+            (plan.ab if swap else plan.bb).copy(),
+        ]
+    )
+    var add_args: List[UInt64] = [args[0], args[1], args[6]]
+    for v in [m, n, tiles.rows(), tiles.columns(), tiles.blocks_k, tiles.batch]:
+        add_args.append(UInt64(v))
+    for v in [
+        m,
+        n,
+        k,
+        tiles.chunk,
+        tiles.blocks_m,
+        tiles.blocks_n,
+        tiles.blocks_k,
+    ]:
+        args.append(UInt64(v))
     return _Contraction(
-        tiles^,
-        compiled[].programs[key],
-        a,
-        b,
-        tables^,
-        [UInt64(m), UInt64(n), UInt64(k)],
+        functions=functions^,
+        a=plan.gemm_b if swap else plan.gemm_a,
+        b=plan.gemm_a if swap else plan.gemm_b,
+        starts=[0, 0, 0],
+        args=args^,
+        blocks=tiles.blocks(),
+        threads=tiles.threads(),
+        part_elements=tiles.part_elements(),
+        outputs=m * n * tiles.batch,
+        add_args=add_args^,
+    )
+
+
+def find_dense(plan: Plan, processors: Int) -> Optional[DenseProduct]:
+    """The dense matrices a contraction multiplies, if the kernel for those
+    can run it: it takes `bfloat16`, and one product at a time.
+
+    Args:
+        plan: A contraction.
+        processors: The processors of the GPU.
+
+    Returns:
+        The product, or `None`.
+    """
+    if (
+        plan.gemm_adt != DT.bfloat16
+        or plan.gemm_bdt != DT.bfloat16
+        or (plan.stored != DT.bfloat16 and plan.stored != DT.float32)
+        or len(plan.cb) != 1
+    ):
+        return None
+    return dense_product(
+        plan.ci,
+        plan.cj,
+        plan.ai,
+        plan.ak,
+        plan.bk,
+        plan.bj,
+        [plan.cb[0], plan.ab[0], plan.bb[0]],
+        processors,
+    )
+
+
+def _prepare_dense(plan: Plan, p: DenseProduct) raises -> _Contraction:
+    """Compiles a product of dense matrices, unless one like it was."""
+    var divided = p.blocks_k > 1
+    var functions = _program(
+        String(t"dense {p.a.by_term} {p.b.by_term} {divided} {plan.stored}"),
+        dense_ptx(p.a.by_term, p.b.by_term, divided, plan.stored),
+        divided,
+    )
+    var c_size = plan.stored.itemsize()
+    var args = List[UInt64]()
+    for v in [
+        p.m,
+        p.n,
+        p.k,
+        p.chunk,
+        p.blocks_m,
+        p.blocks_n,
+        2 * p.a.stride,
+        2 * p.b.stride,
+        c_size * p.c_stride,
+    ]:
+        args.append(UInt64(v))
+    var add_args = List[UInt64]()
+    if divided:
+        add_args = _upload_tables(
+            [
+                (plan.cj if p.swapped else plan.ci).copy(),
+                (plan.ci if p.swapped else plan.cj).copy(),
+                plan.cb.copy(),
+            ]
+        )
+        for v in [
+            p.m,
+            p.n,
+            p.blocks_m * SIDE,
+            p.blocks_n * SIDE,
+            p.blocks_k,
+            1,
+        ]:
+            add_args.append(UInt64(v))
+    return _Contraction(
+        functions=functions^,
+        a=plan.gemm_b if p.swapped else plan.gemm_a,
+        b=plan.gemm_a if p.swapped else plan.gemm_b,
+        starts=[
+            # `add_parts` finds the first element by its tables.
+            0 if divided else c_size * p.c_offset,
+            2 * p.a.offset,
+            2 * p.b.offset,
+        ],
+        args=args^,
+        blocks=p.blocks(),
+        threads=DENSE_THREADS,
+        part_elements=p.part_elements(),
+        outputs=p.m * p.n,
+        add_args=add_args^,
     )
 
 
@@ -257,44 +371,38 @@ def _run_contraction(plan_id: Int, out_buf: Int, in_bufs: List[Int]) raises:
     # A plan has a contraction for each precision it was run in.
     var id = 3 * plan_id + rounding.code
     if id not in compiled[].contractions:
-        compiled[].contractions[id] = _prepare_contraction(
-            runtime()[].plans[plan_id], rounding
-        )
+        ref plan = runtime()[].plans[plan_id]
+        var dense: Optional[DenseProduct] = None
+        if rounding != Rounding.NONE:
+            dense = find_dense(plan, gpu[].processors)
+        if case .some(p) = dense:
+            compiled[].contractions[id] = _prepare_dense(plan, p)
+        else:
+            compiled[].contractions[id] = _prepare_contraction(plan, rounding)
     ref c = compiled[].contractions[id]
-    ref tiles = c.tiles
     var out = UInt64(Int(g[].buffers[out_buf].ptr))
     var args: List[UInt64] = [
-        out,
-        UInt64(Int(g[].buffers[in_bufs[c.a]].ptr)),
-        UInt64(Int(g[].buffers[in_bufs[c.b]].ptr)),
+        out + UInt64(c.starts[0]),
+        UInt64(Int(g[].buffers[in_bufs[c.a]].ptr) + c.starts[1]),
+        UInt64(Int(g[].buffers[in_bufs[c.b]].ptr) + c.starts[2]),
     ]
-    args += c.tables.copy()
-    args += c.sizes.copy()
-    for v in [tiles.chunk, tiles.blocks_m, tiles.blocks_n, tiles.blocks_k]:
-        args.append(UInt64(v))
-    if tiles.blocks_k == 1:
-        gpu[].launch(c.contract, tiles.blocks(), tiles.threads(), args)
+    args += c.args.copy()
+    if c.part_elements == 0:
+        gpu[].launch(c.functions[0], c.blocks, c.threads, args)
         return
     # Released at once, as in `run_on_gpu`.
-    var parts = g[].alloc_buffer(4 * tiles.part_elements(), Device.CUDA)
+    var parts = g[].alloc_buffer(4 * c.part_elements, Device.CUDA)
     g[].buffers[parts].rc = 1
     try:
         args[0] = UInt64(Int(g[].buffers[parts].ptr))
-        var add_args: List[UInt64] = [
-            args[0],
-            out,
-            c.tables[0],
-            c.tables[1],
-            c.tables[6],
-            c.sizes[0],
-            c.sizes[1],
-        ]
-        for v in [tiles.rows(), tiles.columns(), tiles.blocks_k, tiles.batch]:
-            add_args.append(UInt64(v))
-        gpu[].launch(c.contract, tiles.blocks(), tiles.threads(), args)
-        var outputs = Int(c.sizes[0] * c.sizes[1]) * tiles.batch
+        var add_args: List[UInt64] = [args[0], out]
+        add_args += c.add_args.copy()
+        gpu[].launch(c.functions[0], c.blocks, c.threads, args)
         gpu[].launch(
-            c.add_parts, (outputs + THREADS - 1) // THREADS, THREADS, add_args
+            c.functions[1],
+            (c.outputs + THREADS - 1) // THREADS,
+            THREADS,
+            add_args,
         )
     finally:
         g[].release_buffer(parts)
@@ -349,7 +457,7 @@ def run_on_gpu(
         return
     # Partial results, of up to 8 bytes each. Released at once: whatever
     # reuses the memory is started later, and so runs later.
-    var parts = g[].alloc_buffer(8 * tiling.blocks(), Device.CUDA)
+    var parts = g[].alloc_buffer(8 * tiling.partial_results(), Device.CUDA)
     g[].buffers[parts].rc = 1
     try:
         var address = UInt64(Int(g[].buffers[parts].ptr))

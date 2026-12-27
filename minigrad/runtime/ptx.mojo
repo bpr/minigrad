@@ -7,14 +7,19 @@ adds is the loops, the addresses, and the functions PTX lacks: `exp`,
 `log`, `sin`, and `pow`.
 
 An unreduced kernel runs a thread per output element. A reduction runs in
-one of two ways, chosen by `choose_tiling`:
+one of three ways, chosen by `choose_tiling`:
 
 - a thread per output element, which loops over the terms: for many
   outputs, or few terms;
 - a block of threads per output element, or per part of its terms, which
-  share the terms out and combine their results through shared memory. If
-  the terms were divided into parts, a second kernel, `combine`, reduces
-  the parts.
+  share the terms out and combine their results through shared memory;
+- a thread per output element and part of its terms, if it is outputs that
+  are adjacent in memory, not terms: the sum of every column, say. A block's
+  threads then read whole rows, where those of the second way would each
+  read one element out of a row.
+
+If the terms were divided into parts, a second kernel, `combine`, reduces the
+parts.
 
 Whatever does not depend on the term is computed once, before the loop.
 
@@ -31,6 +36,7 @@ Narrow integers are kept in 32-bit registers, extended according to their
 sign, and 16-bit floats as the `float32` of the same value.
 """
 
+from std.math import sqrt
 from std.memory import bitcast
 
 from minigrad.dtype import DT
@@ -80,6 +86,9 @@ comptime _BLOCKS_WANTED = 560
 """Blocks that keep the GPU busy: 8 for each of an RTX 5070 Ti's 70
 processors."""
 
+comptime _PARTS_AT_ONCE = 8
+"""The parts a thread of `combine` reads before it reduces them."""
+
 
 @fieldwise_init
 struct Tiling(Copyable):
@@ -99,7 +108,11 @@ struct Tiling(Copyable):
         """The number of blocks to launch."""
         if self.by_block:
             return self.outputs * self.parts
-        return (self.outputs + THREADS - 1) // THREADS
+        return (self.outputs + THREADS - 1) // THREADS * self.parts
+
+    def partial_results(self) -> Int:
+        """The number of results `combine` reduces, if there are parts."""
+        return self.outputs * self.parts
 
 
 def choose_tiling(plan: Plan) -> Tiling:
@@ -116,6 +129,17 @@ def choose_tiling(plan: Plan) -> Tiling:
     var outputs = plan.out_size
     if terms < THREADS or outputs >= _MANY_OUTPUTS:
         return Tiling(outputs, terms, False, 1, terms)
+    if outputs >= THREADS // 4 and _reads_rows(plan):
+        # A thread waits for each of its terms in turn, and in `combine` for
+        # each group of parts: the fewest steps in all.
+        var parts = min(
+            Int(sqrt(Float64(_PARTS_AT_ONCE * terms))),
+            4 * _BLOCKS_WANTED // ((outputs + THREADS - 1) // THREADS),
+        )
+        var chunk = (terms + parts - 1) // parts
+        return Tiling(
+            outputs, terms, False, (terms + chunk - 1) // chunk, chunk
+        )
     var parts = min(
         (_BLOCKS_WANTED + outputs - 1) // outputs, terms // (4 * THREADS)
     )
@@ -123,6 +147,31 @@ def choose_tiling(plan: Plan) -> Tiling:
     var chunk = (terms + parts - 1) // parts
     chunk = (chunk + THREADS - 1) // THREADS * THREADS
     return Tiling(outputs, terms, True, (terms + chunk - 1) // chunk, chunk)
+
+
+def _reads_rows(plan: Plan) -> Bool:
+    """Whether outputs, and not terms, are adjacent in what a reduction reads
+    the most of."""
+    ref dims = plan.dims
+    var rows = False
+    var most = 0
+    for l in range(len(dims.offsets)):
+        var size = 1
+        var outputs = False
+        var terms = False
+        for g in range(len(dims.sizes)):
+            if dims.strides[l][g] == 0 or dims.sizes[g] == 1:
+                continue
+            size *= dims.sizes[g]
+            if abs(dims.strides[l][g]) == 1:
+                if dims.reduced[g]:
+                    terms = True
+                else:
+                    outputs = True
+        if size > most:
+            most = size
+            rows = outputs and not terms
+    return rows
 
 
 def computes_indices(plan: Plan) -> Bool:
@@ -909,6 +958,10 @@ def render(plan: Plan, tiling: Tiling) -> String:
             end = w.op(0, _R32, "add.u32", String(t"{start}, {tiling.chunk}"))
             end = w.op(0, _R32, "min.u32", String(t"{end}, {tiling.terms}"))
     else:
+        var part = String()
+        if tiling.parts > 1:
+            part = w.op(0, _R32, "rem.u32", String(t"{block}, {tiling.parts}"))
+            block = w.op(0, _R32, "div.u32", String(t"{block}, {tiling.parts}"))
         out_index = w.op(
             0, _R32, "mad.lo.u32", String(t"{block}, {THREADS}, {thread}")
         )
@@ -917,7 +970,19 @@ def render(plan: Plan, tiling: Tiling) -> String:
             0, _PRED, "setp.ge.u32", String(t"{out_index}, {tiling.outputs}")
         )
         w.put(0, String(t"@{beyond} bra done;"))
-        if folds:
+        if tiling.parts > 1:
+            term = w.op(
+                0, _R32, "mul.lo.u32", String(t"{part}, {tiling.chunk}")
+            )
+            end = w.op(0, _R32, "add.u32", String(t"{term}, {tiling.chunk}"))
+            end = w.op(0, _R32, "min.u32", String(t"{end}, {tiling.terms}"))
+            store_index = w.op(
+                0,
+                _R32,
+                "mad.lo.u32",
+                String(t"{part}, {tiling.outputs}, {out_index}"),
+            )
+        elif folds:
             term = w.op(0, _R32, "mov.b32", "0")
 
     # The index along each dimension, from those of the output and of the
@@ -1274,17 +1339,43 @@ def _render_combine(
     var beyond = w.op(0, _PRED, "setp.ge.u32", String(t"{i}, {tiling.outputs}"))
     w.put(0, String(t"@{beyond} bra done;"))
     var parts = w.op(0, _R64, "ld.param.u64", "[parts]")
-    var first = w.op(0, _R32, "mul.lo.u32", String(t"{i}, {tiling.parts}"))
+    # Blocks write the parts of an output side by side, and threads those of
+    # all outputs.
+    var first = i
+    var step = part_size * tiling.outputs
+    if tiling.by_block:
+        first = w.op(0, _R32, "mul.lo.u32", String(t"{i}, {tiling.parts}"))
+        step = part_size
     var at = w.address(0, parts, first, part_size)
     var total = w.op(0, _kind(dt), _move(dt), _identity(dt, plan.reduce_op))
-    var left = w.op(0, _R32, "mov.b32", String(tiling.parts))
-    w.put(0, "next:")
-    var part = w.op(0, _kind(dt), "ld.global." + _type(dt), String(t"[{at}]"))
-    w.put(0, String(t"{fold} {total}, {total}, {part};"))
-    w.put(0, String(t"add.s64 {at}, {at}, {part_size};"))
-    w.put(0, String(t"sub.u32 {left}, {left}, 1;"))
-    var more = w.op(0, _PRED, "setp.ne.u32", left + ", 0")
-    w.put(0, String(t"@{more} bra next;"))
+    # Several at once, as a thread waits as long for one as for all of them;
+    # then the rest.
+    var groups = tiling.parts // _PARTS_AT_ONCE
+    var rest = tiling.parts % _PARTS_AT_ONCE
+    for count in [_PARTS_AT_ONCE, rest]:
+        var looped = count == _PARTS_AT_ONCE
+        if count == 0 or (looped and groups == 0):
+            continue
+        var left = w.op(0, _R32, "mov.b32", String(groups))
+        if looped:
+            w.put(0, "next:")
+        var read = List[String]()
+        for q in range(count):
+            read.append(
+                w.op(
+                    0,
+                    _kind(dt),
+                    "ld.global." + _type(dt),
+                    String(t"[{at}+{q * step}]"),
+                )
+            )
+        for part in read:
+            w.put(0, String(t"{fold} {total}, {total}, {part};"))
+        if looped:
+            w.put(0, String(t"add.s64 {at}, {at}, {count * step};"))
+            w.put(0, String(t"sub.u32 {left}, {left}, 1;"))
+            var more = w.op(0, _PRED, "setp.ne.u32", left + ", 0")
+            w.put(0, String(t"@{more} bra next;"))
     if not dt.is_float():
         total = w.wrap(0, dt, total)
     var out_base = w.op(0, _R64, "ld.param.u64", "[out]")
