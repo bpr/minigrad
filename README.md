@@ -112,9 +112,22 @@ they do not show.
 
 ## Getting started
 
-minigrad needs [pixi](https://pixi.sh) 0.84 or newer (`pixi self-update`)
-and Linux on x86-64. `pixi install` builds molina, which `minigrad.linalg`
-uses, from git.
+minigrad needs Linux on x86-64 and Mojo 1.3 or newer. To use it in a
+[pixi](https://pixi.sh) project, add
+[Mojo Forge](https://prefix.dev/channels/mojo-forge) to the channels in
+`pixi.toml`, and then minigrad:
+
+```toml
+channels = ["https://conda.modular.com/max", "https://forge.mojolang.org", "conda-forge"]
+```
+
+```sh
+pixi add minigrad
+```
+
+`from minigrad import Tensor` then works without any `-I`. The Python bindings
+are not in the package. To work on minigrad itself, in a checkout, with pixi
+0.84 or newer (`pixi self-update`):
 
 ```sh
 pixi install

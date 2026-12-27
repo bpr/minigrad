@@ -28,7 +28,7 @@ aggressive fusion) and replaces the implementation underneath.
 All tooling runs through pixi (linux-64 only):
 
 ```sh
-pixi install                 # Mojo 1.3.0, and molina built from git
+pixi install                 # Mojo 1.3.0, and molina from Mojo Forge
 pixi run test                # every tests/test_*.mojo
 pixi run test tests/test_view.mojo   # one file
 pixi run format              # mojo format
@@ -59,18 +59,13 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
   dependencies: no MAX, no Python, no C compiler at run time.
   `minigrad.linalg` uses the dense routines of molina
   (https://github.com/bpr/molina, a sibling checkout at `../molina`),
-  the linear algebra split out of MojoDEC. `pixi.toml` takes it as a
-  git dependency on its current state, never on a commit (no `rev`):
-  `pixi update molina` moves `pixi.lock` to it. pixi (0.84 or newer)
-  compiles it with the Mojo that `[workspace.build-variants]
-  mojo-compiler` names, which must equal the locked `mojo` (a `.mojoc`
-  loads only in the compiler that built it: move the two together),
-  and installs `molina.mojoc` into the environment, so no `-I` is
-  needed. To work on both at once, set the dependency to `{ path =
-  "../molina" }` locally and don't commit that. molina needs no MAX
-  (its parallel loops run on its own POSIX-threads pool). The
-  Python bindings use the pixi environment's Python and NumPy (NumPy is
-  optional for the package itself).
+  the linear algebra split out of MojoDEC. It comes from Mojo Forge as
+  sources, installed where Mojo finds them, so no `-I` is needed;
+  `pixi update molina` takes a newer release. To work on both at once,
+  set the dependency to `{ path = "../molina" }` locally and don't
+  commit that. molina needs no MAX (its parallel loops run on its own
+  POSIX-threads pool). The Python bindings use the pixi environment's
+  Python and NumPy (NumPy is optional for the package itself).
 - Stdlib sources: `~/src/mojo/repos/modular/Mojo/stdlib/std`
 - Language docs and changelog: `~/src/mojo/repos/modular/Mojo/docs`
   (`docs/site/reference/cheat-sheets/` is the fastest way in; check
@@ -217,8 +212,8 @@ Design points that span several files:
   (pivoted LU, Cholesky, `tred2`/`tql2` `eigh`): tensors go to
   `RealArray` by `tolist`, and back by `Tensor.from_list`. It replaced a
   copy of MojoDEC's `dense.mojo` (same bits); fixes go to molina, in
-  `../molina`, with its tests; then `pixi update molina`. minigrad has no
-  test of the wrapper.
+  `../molina`, with its tests; then, once released, `pixi update molina`.
+  minigrad has no test of the wrapper.
 - **`MiniJit` replays a tape** recorded in `runtime().tape` while
   `recording` is set: kernels (from `schedule._run`) and in-place writes
   (`_record` in `tensor.mojo`), by buffer id. Captured buffers are held
@@ -317,9 +312,10 @@ Each of these cost a debugging session.
   `comptime for c in range(DT.COUNT): if dt.code == c: f[mojo_dtype(c)](...)`.
 - Converting pointer origins is painful; when a pointer must cross a
   thread or a struct boundary, pass its address as an `Int` and rebuild
-  it with `Pointer[T, MutUntrackedOrigin](unsafe_from_address=...)`.
-- `Pointer` arithmetic is `p.unsafe_offset(i)` and `p[unsafe_offset=i]`;
-  the `+` and positional forms are deprecated.
+  it with `Pointer[T, MutUnsafeUntrackedOrigin](unsafe_from_address=...)`.
+- `Pointer` arithmetic is `p.unsafe_offset(i)`, and an element is
+  `p.unsafe_offset(i)[]`; `+`, `p[i]`, and `p[unsafe_offset=i]` are
+  deprecated in 1.3 or 1.4.
 - Mojo has no global variables. The graph and the runtime are
   `std.ffi._Global` singletons (`graph()`, `runtime()`), about 5 ns per
   access: fetch the pointer once in a hot function.
