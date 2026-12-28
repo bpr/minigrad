@@ -228,7 +228,7 @@ struct BPETokenizer(Movable):
         for line in text.splitlines():
             if line.startswith("#") or line.byte_length() == 0:
                 continue
-            var parts = line.split(" ")
+            var parts = List(line.split(" "))
             if len(parts) != 2:
                 continue
             var a = String(parts[0])

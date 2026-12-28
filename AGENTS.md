@@ -67,6 +67,10 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
   commit that. molina needs no MAX (its parallel loops run on its own
   POSIX-threads pool). The Python bindings use the pixi environment's
   Python and NumPy (NumPy is optional for the package itself).
+- `.github/workflows/test.yml` runs the tests on GitHub, for each push to
+  `master` and each pull request; the job `nightly` runs them every Monday
+  with the newest Mojo nightly. The machines have no GPU: tests that need one
+  skip themselves there.
 - Stdlib sources: `~/src/mojo/repos/modular/Mojo/stdlib/std`
 - Language docs and changelog: `~/src/mojo/repos/modular/Mojo/docs`
   (`docs/site/reference/cheat-sheets/` is the fastest way in; check

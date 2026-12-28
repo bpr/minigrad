@@ -88,7 +88,7 @@ def _slice_ns() -> Int:
         var text = open("/proc/thread-self/sched", "r").read()
         for line in text.split("\n"):
             if line.startswith("se.slice"):
-                return atol(String(line.split(":")[1]).strip())
+                return atol(String(List(line.split(":"))[1]).strip())
     except:
         pass
     return 0
