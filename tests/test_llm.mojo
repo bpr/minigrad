@@ -3,9 +3,16 @@ attention, and (when data/gpt2 exists) the tokenizer and GPT-2."""
 
 from std.math import exp, sqrt
 from std.os.path import exists
-from std.testing import TestSuite, assert_equal, assert_false, assert_true
+from std.testing import (
+    TestSuite,
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+)
 
 from minigrad.dtype import DT
+from minigrad.errors import JsonError, TensorError
 from minigrad.json import JsonCursor
 from minigrad.runtime.pool import run_parallel
 from minigrad.safetensors import safe_load
@@ -414,6 +421,116 @@ def test_gpt2_perplexity() raises:
             raise Error(
                 t"{dt}: {p} stored natively, {rounded} rounded in float32"
             )
+
+
+def _file(header: String, data_bytes: Int) raises -> String:
+    """A safetensors file of a header and zeros."""
+    var path = String("build/bad.safetensors")
+    var out = List[UInt8]()
+    var n = header.byte_length()
+    for i in range(8):
+        out.append(UInt8((n >> (8 * i)) & 0xFF))
+    for b in header.as_bytes():
+        out.append(b)
+    for _ in range(data_bytes):
+        out.append(0)
+    with open(path, "w") as f:
+        f.write_bytes(Span(out))
+    return path
+
+
+def _entry(shape: String, offsets: String) -> String:
+    return String(
+        '{"w":{"dtype":"F32","shape":', shape, ',"data_offsets":', offsets, "}}"
+    )
+
+
+def test_safetensors_checks_sizes() raises:
+    assert_shape(safe_load(_file(_entry("[2]", "[0,8]"), 8))["w"], [2])
+    assert_shape(safe_load(_file(_entry("[0,3]", "[0,0]"), 0))["w"], [0, 3])
+    var bad: List[String] = [
+        _entry("[2]", "[0,12]"),  # too many bytes
+        _entry("[2]", "[4,12]"),  # past the end
+        _entry("[2]", "[-8,0]"),
+        _entry("[2]", "[8,0]"),
+        _entry("[-1,-2]", "[0,8]"),
+        _entry("[4294967296,4294967296]", "[0,0]"),  # 2**66 bytes
+        _entry("[2305843009213693954]", "[0,8]"),  # 8 more than 2**63 bytes
+        _entry("[99999999999999999999]", "[0,8]"),
+    ]
+    for header in bad:
+        var file = _file(header, 8)
+        with assert_raises(check=lambda (e: TensorError): e.kind == .format):
+            _ = safe_load(file)
+    # A header longer than the file.
+    var path = _file("{}", 0)
+    for top in [0x00, 0x7F, 0x80, 0xFF]:
+        var head: List[UInt8] = [255, 255, 0, 0, 0, 0, 0, UInt8(top), 123]
+        with open(path, "w") as f:
+            f.write_bytes(Span(head))
+        with assert_raises(check=lambda (e: TensorError): e.kind == .format):
+            _ = safe_load(path)
+
+
+def test_json_refuses_lone_surrogates() raises:
+    for text in [
+        '"\\ud83d"',
+        '"\\ud83dx"',
+        '"\\ud83d\\n"',
+        '"\\ud83d\\u0041"',
+        '"\\ud83d\\ud83d"',
+        '"\\udd25"',
+    ]:
+        var c = JsonCursor(_bytes(text))
+        with assert_raises(check=lambda (e: JsonError): e.position > 0):
+            _ = c.string()
+    var most = JsonCursor(_bytes("9223372036854775807"))
+    assert_equal(most.int(), Int.max)
+    var more = JsonCursor(_bytes("9223372036854775808"))
+    with assert_raises[JsonError]():
+        _ = more.int()
+
+
+def test_generate_nothing() raises:
+    if not exists("data/gpt2/model.safetensors"):
+        print("skipped: run examples/get_gpt2.sh for data/gpt2")
+        return
+    from minigrad.llm.gpt2 import GPT2
+
+    var m = GPT2("data/gpt2/model.safetensors", 64, batch=2)
+    var prompts: List[List[Int]] = [[15496, 13], [464]]
+    var none = m.generate_batch(prompts, 0)
+    assert_equal(len(none), 2)
+    assert_equal(len(none[0]) + len(none[1]), 0)
+    assert_equal(len(m.generate_batch(prompts, 1)[1]), 1)
+
+
+def test_batcher_keeps_requests() raises:
+    """A request whose first step fails is still there for the next."""
+    if not exists("data/gpt2/model.safetensors"):
+        print("skipped: run examples/get_gpt2.sh for data/gpt2")
+        return
+    from minigrad.llm.batching import Batcher
+    from minigrad.llm.gpt2 import GPT2
+
+    var b = Batcher(
+        GPT2("data/gpt2/model.safetensors", 64, batch=2), stop_at_eot=False
+    )
+    for token in [-1, 50257]:
+        with assert_raises(check=lambda (e: TensorError): e.kind == .index):
+            _ = b.submit([464, token], 3)
+    var first = b.submit([15496, 13], 3)
+    var second = b.submit([464, 2068], 3)
+    b.prompts[first][0] = 50257  # what `submit()` refuses
+    with assert_raises(check=lambda (e: TensorError): e.kind == .index):
+        _ = b.step()
+    assert_false(b.finished(first))
+    b.prompts[first][0] = 15496
+    while b.step():
+        pass
+    var alone = GPT2("data/gpt2/model.safetensors", 64)
+    assert_equal(b.output(first), alone.generate([15496, 13], 3))
+    assert_equal(b.output(second), alone.generate([464, 2068], 3))
 
 
 def main() raises:

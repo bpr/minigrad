@@ -8,9 +8,11 @@ and reading a tensor waits for them.
 
 from std.ffi import _Global
 from std.math import ceildiv
+from std.os import abort
 
 from minigrad.device import Device
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import BytePtr, graph
 from minigrad.runtime.contraction import (
     Rounding,
@@ -39,6 +41,7 @@ from minigrad.runtime.ptx import (
     constant_argument,
     render,
 )
+
 
 comptime TILES_FROM = 1 << 23
 """The multiply-adds from which a contraction is worth computing in tiles.
@@ -117,6 +120,26 @@ def _init_compiled() -> _Compiled:
 comptime _COMPILED = _Global["minigrad_gpu_kernels", _init_compiled]
 
 
+def _compiled() -> Pointer[_Compiled, MutUnsafeUntrackedOrigin]:
+    """What this process has compiled for the GPU."""
+    try:
+        return _COMPILED.get_or_create_ptr()
+    except:
+        abort("minigrad: cannot create the table of GPU kernels")
+
+
+def _entry[
+    K: KeyElement, V: Copyable, //
+](ref d: Dict[K, V], key: K) -> ref[
+    origin_of(d)._get_owned_interior["value"]
+] V:
+    """The value of a key that is known to be there."""
+    try:
+        return d[key]
+    except:
+        abort("minigrad: a compiled kernel is missing")
+
+
 def can_run(plan_id: Int) -> Bool:
     """Whether the GPU can run a plan: its indices fit the 32 bits its GPU
     kernel would compute them in, and it does not scatter integers narrower
@@ -176,7 +199,7 @@ def _in_tiles(plan: Plan) -> Bool:
     return n >= 32 or (n >= 16 and k >= 64)
 
 
-def _upload_tables(tables: List[List[Int]]) raises -> List[UInt64]:
+def _upload_tables(tables: List[List[Int]]) raises TensorError -> List[UInt64]:
     """Copies tables of offsets to the GPU as `int32`, all in one allocation,
     which is kept, as the plan is. Returns the address of each."""
     var gpu = cuda()
@@ -199,19 +222,23 @@ def _upload_tables(tables: List[List[Int]]) raises -> List[UInt64]:
     return [address + UInt64(s) for s in starts]
 
 
-def _program(key: String, ptx: String, divided: Bool) raises -> List[UInt64]:
+def _program(
+    key: String, ptx: String, divided: Bool
+) raises TensorError -> List[UInt64]:
     """The entry points of a contraction's program, which is compiled unless
     there is one with this key."""
-    var compiled = _COMPILED.get_or_create_ptr()
+    var compiled = _compiled()
     if key not in compiled[].programs:
         var names: List[String] = ["contract"]
         if divided:
             names.append("add_parts")
         compiled[].programs[key] = cuda()[].compile(ptx, names)
-    return compiled[].programs[key].copy()
+    return _entry(compiled[].programs, key).copy()
 
 
-def _prepare_contraction(plan: Plan, rounding: Rounding) raises -> _Contraction:
+def _prepare_contraction(
+    plan: Plan, rounding: Rounding
+) raises TensorError -> _Contraction:
     """Compiles a contraction, unless one like it was, and copies the
     plan's offset tables to the GPU."""
     # The kernel wants the longer side of C as its rows.
@@ -304,7 +331,9 @@ def find_dense(plan: Plan, processors: Int) -> Optional[DenseProduct]:
     )
 
 
-def _prepare_dense(plan: Plan, p: DenseProduct) raises -> _Contraction:
+def _prepare_dense(
+    plan: Plan, p: DenseProduct
+) raises TensorError -> _Contraction:
     """Compiles a product of dense matrices, unless one like it was."""
     var divided = p.blocks_k > 1
     var functions = _program(
@@ -363,10 +392,12 @@ def _prepare_dense(plan: Plan, p: DenseProduct) raises -> _Contraction:
     )
 
 
-def _run_contraction(plan_id: Int, out_buf: Int, in_bufs: List[Int]) raises:
+def _run_contraction(
+    plan_id: Int, out_buf: Int, in_bufs: List[Int]
+) raises TensorError:
     var g = graph()
     var gpu = cuda()
-    var compiled = _COMPILED.get_or_create_ptr()
+    var compiled = _compiled()
     # The GPU's instructions for it came with Ampere (`sm_80`).
     var rounding = Rounding.NONE
     if gpu[].architecture >= 80:
@@ -388,7 +419,7 @@ def _run_contraction(plan_id: Int, out_buf: Int, in_bufs: List[Int]) raises:
             compiled[].contractions[id] = _prepare_dense(plan, p)
         else:
             compiled[].contractions[id] = _prepare_contraction(plan, rounding)
-    ref c = compiled[].contractions[id]
+    ref c = _entry(compiled[].contractions, id)
     var out = UInt64(Int(g[].buffers[out_buf].ptr))
     var args: List[UInt64] = [
         out + UInt64(c.starts[0]),
@@ -419,7 +450,7 @@ def _run_contraction(plan_id: Int, out_buf: Int, in_bufs: List[Int]) raises:
 
 def run_on_gpu(
     plan_id: Int, out_buf: Int, in_bufs: List[Int], instrs: List[Instr]
-) raises:
+) raises TensorError:
     """Starts a plan's kernel. All its buffers must be on the GPU.
 
     Args:
@@ -429,16 +460,16 @@ def run_on_gpu(
         instrs: The kernel's program, for the values of its constants.
 
     Raises:
-        Error: If there is no GPU, there is not enough memory for the kernel's
-            tables or partial results, or the driver refuses. An index out of
-            range is raised by the next `Cuda.download`.
+        TensorError: If there is no GPU, there is not enough memory for the
+            kernel's tables or partial results, or the driver refuses. An index
+            out of range is raised by the next `Cuda.download`.
     """
     var g = graph()
     var gpu = cuda()
     if _in_tiles(runtime()[].plans[plan_id]):
         _run_contraction(plan_id, out_buf, in_bufs)
         return
-    var compiled = _COMPILED.get_or_create_ptr()
+    var compiled = _compiled()
     if plan_id not in compiled[].kernels:
         ref plan = runtime()[].plans[plan_id]
         var tiling = choose_tiling(plan)
@@ -454,7 +485,7 @@ def run_on_gpu(
             plan.out_size * plan.dtype.itemsize() if plan.scatter_size
             >= 0 else 0,
         )
-    ref kernel = compiled[].kernels[plan_id]
+    ref kernel = _entry(compiled[].kernels, plan_id)
     ref tiling = kernel.tiling
     var args = List[UInt64](capacity=1 + len(in_bufs) + len(instrs))
     args.append(UInt64(Int(g[].buffers[out_buf].ptr)))

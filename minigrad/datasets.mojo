@@ -5,6 +5,7 @@ tensors; nothing here goes through the lazy graph.
 """
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.tensor import Tensor, _next_u64
 
 
@@ -34,7 +35,7 @@ struct Mnist(Movable):
     var test_labels: List[UInt8]
     """The digit in each test image, from 0 to 9."""
 
-    def __init__(out self, directory: String = "data/mnist") raises:
+    def __init__(out self, directory: String = "data/mnist") raises TensorError:
         """Reads the dataset.
 
         Args:
@@ -42,7 +43,7 @@ struct Mnist(Movable):
                 "data/mnist").
 
         Raises:
-            Error: If a file cannot be read or has the wrong size.
+            TensorError: If a file cannot be read or has the wrong size.
         """
         self.train_images = _read_idx(
             directory + "/train-images-idx3-ubyte", 16, 60000 * 784
@@ -75,16 +76,20 @@ struct Mnist(Movable):
 
     def _batch(
         self, images: List[UInt8], labels: List[UInt8], indices: List[Int]
-    ) raises -> Batch:
+    ) raises TensorError -> Batch:
         var n = len(indices)
+        for i in indices:
+            if i < 0 or i >= len(labels):
+                raise TensorError(
+                    .index, t"MNIST: no image {i} of {len(labels)}"
+                )
         var x = Tensor.empty([n, 1, 28, 28], DT.float32)
         var y = Tensor.empty([n], DT.int32)
         # SAFETY: `x` and `y`, returned below, are new buffers of `n * 784`
         # `float32` and `n` `int32`, and `b < n`, `i < 784`. `images` has 784
-        # bytes for each label, and the caller's indices are those of labels.
+        # bytes for each label, and the indices were checked above.
         var px = x.data_ptr().unsafe_bitcast[Float32]()
         var py = y.data_ptr().unsafe_bitcast[Int32]()
-        # An index out of range is read past `images` before `labels` aborts.
         var src = images.unsafe_ptr()
         for b in range(n):
             var row = src.unsafe_offset(indices[b] * 784)
@@ -96,7 +101,7 @@ struct Mnist(Movable):
             py.unsafe_offset(b)[] = Int32(labels[indices[b]])
         return Batch(x, y)
 
-    def train_batch(self, indices: List[Int]) raises -> Batch:
+    def train_batch(self, indices: List[Int]) raises TensorError -> Batch:
         """Returns some of the training images, with their labels.
 
         Args:
@@ -107,15 +112,12 @@ struct Mnist(Movable):
             and their labels, of shape (n).
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
-
-        Preconditions:
-            Every index is at least 0 and less than `num_train()`.
+            TensorError: If an index is negative, or not less than
+                `num_train()`.
         """
         return self._batch(self.train_images, self.train_labels, indices)
 
-    def test_batch(self, indices: List[Int]) raises -> Batch:
+    def test_batch(self, indices: List[Int]) raises TensorError -> Batch:
         """Returns some of the test images, with their labels.
 
         Args:
@@ -125,15 +127,11 @@ struct Mnist(Movable):
             The images and labels, in the form `train_batch()` returns them.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
-
-        Preconditions:
-            Every index is at least 0 and less than `num_test()`.
+            TensorError: If an index is negative, or not less than `num_test()`.
         """
         return self._batch(self.test_images, self.test_labels, indices)
 
-    def random_train_batch(self, n: Int) raises -> Batch:
+    def random_train_batch(self, n: Int) raises TensorError -> Batch:
         """Draws training images uniformly, with replacement.
 
         It uses the random numbers `Tensor.manual_seed()` seeds.
@@ -145,8 +143,8 @@ struct Mnist(Movable):
             The images and labels, in the form `train_batch()` returns them.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var indices = List[Int](capacity=n)
         for _ in range(n):
@@ -154,14 +152,17 @@ struct Mnist(Movable):
         return self.train_batch(indices)
 
 
-def _read_idx(path: String, header: Int, count: Int) raises -> List[UInt8]:
+def _read_idx(
+    path: String, header: Int, count: Int
+) raises TensorError -> List[UInt8]:
     """The `count` bytes after the `header` bytes of an IDX file."""
     var bytes: List[UInt8]
     with open(path, "r") as f:
         bytes = f.read_bytes()
     if len(bytes) != header + count:
-        raise Error(
-            t"{path}: expected {header + count} bytes, found {len(bytes)}"
+        raise TensorError(
+            .format,
+            t"{path}: expected {header + count} bytes, found {len(bytes)}",
         )
     var out = List[UInt8](capacity=count)
     for i in range(count):

@@ -14,6 +14,7 @@ from std.memory import bitcast
 
 from minigrad.device import Device
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import (
     OP_ADD,
     OP_AND,
@@ -85,26 +86,62 @@ def bits_float(b: Int) -> Float64:
     return bitcast[.float64](Int64(b))
 
 
+def wrap_int(dt: DT, v: Int) -> Int:
+    """Reduces an integer to the range of an integer type, as storing it does.
+
+    Args:
+        dt: An integer type.
+        v: The integer. For `uint64`, 2**64 less than the number it stands for
+            if that is 2**63 or more.
+
+    Returns:
+        The number of type `dt` with the low bits of `v`, in the form of `v`.
+    """
+    var bits = 8 * dt.itemsize()
+    if bits == 64:
+        return v
+    var low = v & ((1 << bits) - 1)
+    if dt.is_unsigned() or low < 1 << (bits - 1):
+        return low
+    return low - (1 << bits)
+
+
 def const_bits(dt: DT, v: Float64) -> Int:
     """Encodes a value as the canonical argument of a `CONST` node.
 
-    Floats are stored as `Float64` bits (after rounding to `float32` for
-    that type), integers as their value, and booleans as 0 or 1.
+    Floats are stored as `Float64` bits, after rounding to `dt`, booleans as 0
+    or 1, and integers as their value, `uint64` ones from 2**63 on less 2**64.
 
     Args:
         dt: The element type of the node.
-        v: The value. For an integer type, its fraction is dropped.
+        v: The value. For an integer type, its fraction is dropped, and it wraps
+            around if it is out of range. NaN gives 0 there, and what does not
+            fit in 64 bits the nearest number that does, before it wraps.
 
     Returns:
         The argument, which `bits_value` decodes.
     """
     if dt == DT.float32:
         return float_bits(Float64(Float32(v)))
+    if dt == DT.float16:
+        return float_bits(v.cast[.float16]().cast[.float64]())
+    if dt == DT.bfloat16:
+        return float_bits(v.cast[.bfloat16]().cast[.float64]())
     if dt.is_float():
         return float_bits(v)
     if dt.is_bool():
         return 1 if v != 0 else 0
-    return Int(v)
+    if v != v:
+        return 0
+    if v >= 9223372036854775808.0:  # 2**63
+        if not dt.is_unsigned():
+            return wrap_int(dt, Int.max)
+        if v >= 18446744073709551616.0:  # 2**64
+            return wrap_int(dt, -1)
+        return wrap_int(dt, Int(UInt64(v)))
+    if v < -9223372036854775808.0:
+        return wrap_int(dt, Int.min)
+    return wrap_int(dt, Int(v))
 
 
 def bits_value(dt: DT, b: Int) -> Float64:
@@ -119,10 +156,58 @@ def bits_value(dt: DT, b: Int) -> Float64:
     """
     if dt.is_float():
         return bits_float(b)
+    if dt == DT.uint64:
+        return Float64(UInt64(b))
     return Float64(b)
 
 
-def broadcast_shapes(a: List[Int], b: List[Int]) raises -> List[Int]:
+def _cast_bits(src: DT, dst: DT, b: Int) -> Int:
+    """The argument of a `CONST` node of type `dst` with the value that `b` is
+    in one of type `src`."""
+    if src.is_float():
+        return const_bits(dst, bits_float(b))
+    if dst.is_int():
+        return wrap_int(dst, b)
+    if dst == DT.float32:
+        # Rounded once, not to `Float64` first.
+        var v = Float32(UInt64(b)) if src == DT.uint64 else Float32(b)
+        return float_bits(Float64(v))
+    return const_bits(dst, bits_value(src, b))
+
+
+def _fold_ints(dt: DT, op: Int, a: Int, b: Int) -> Optional[Int]:
+    """`op` of two constants of an integer type, given and returned as
+    arguments of `CONST` nodes (of type `bool` for comparisons), or `None` for
+    an operation that is not folded."""
+    var less = UInt64(a) < UInt64(b) if dt == DT.uint64 else a < b
+    match op:
+        case == OP_ADD:
+            return wrap_int(dt, a + b)
+        case == OP_SUB:
+            return wrap_int(dt, a - b)
+        case == OP_MUL:
+            return wrap_int(dt, a * b)
+        case == OP_MAX:
+            return b if less else a
+        case == OP_AND:
+            return a & b
+        case == OP_OR:
+            return a | b
+        case == OP_XOR:
+            return a ^ b
+        case == OP_CMPLT:
+            return Int(less)
+        case == OP_CMPNE:
+            return Int(a != b)
+        case == OP_CMPEQ:
+            return Int(a == b)
+        case _:
+            return None
+
+
+def broadcast_shapes(
+    a: List[Int], b: List[Int]
+) raises TensorError -> List[Int]:
     """Returns the shape two shapes broadcast to, by NumPy's rules.
 
     Args:
@@ -133,7 +218,7 @@ def broadcast_shapes(a: List[Int], b: List[Int]) raises -> List[Int]:
         The common shape.
 
     Raises:
-        Error: If a pair of dimensions differ and neither is 1.
+        TensorError: If a pair of dimensions differ and neither is 1.
     """
     var n = max(len(a), len(b))
     var out = List[Int](length=n, fill=1)
@@ -141,16 +226,16 @@ def broadcast_shapes(a: List[Int], b: List[Int]) raises -> List[Int]:
         var da = a[len(a) - n + i] if i >= n - len(a) else 1
         var db = b[len(b) - n + i] if i >= n - len(b) else 1
         if da != db and da != 1 and db != 1:
-            raise Error(t"cannot broadcast shapes {a} and {b}")
+            raise TensorError(.shape, t"cannot broadcast shapes {a} and {b}")
         out[i] = db if da == 1 else da
     return out^
 
 
-def _common_device(a: UOp, b: UOp) raises -> Device:
+def _common_device(a: UOp, b: UOp) raises TensorError -> Device:
     """Where an operation on `a` and `b` runs.
 
     Raises:
-        Error: If they are on different devices.
+        TensorError: If they are on different devices.
     """
     var da = a.device()
     var db = b.device()
@@ -158,7 +243,9 @@ def _common_device(a: UOp, b: UOp) raises -> Device:
         return db
     if db == Device.ANY:
         return da
-    raise Error(t"operands on different devices, {da} and {db}: use to()")
+    raise TensorError(
+        .device, t"operands on different devices, {da} and {db}: use to()"
+    )
 
 
 struct UOp(Equatable, ImplicitlyCopyable):
@@ -308,12 +395,19 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The value of a `CONST` under movement operations other than
             padding, or `None` for any other node.
         """
+        if case .some(b) = self._const_arg():
+            return bits_value(self.dtype(), b)
+        return None
+
+    def _const_arg(self) -> Optional[Int]:
+        """What `const_value()` returns, as the argument of the `CONST` node:
+        exact for every integer."""
         var g = graph()
         var n = self.id
         while True:
             var op = g[].nodes[n].op
             if op == OP_CONST:
-                return bits_value(g[].nodes[n].dtype, g[].nodes[n].arg[0])
+                return g[].nodes[n].arg[0]
             if is_movement(op) and op != OP_PAD:
                 n = g[].nodes[n].s0
             else:
@@ -376,10 +470,13 @@ struct UOp(Equatable, ImplicitlyCopyable):
         Returns:
             A `CONST` node reshaped and expanded to `shape`.
         """
+        return UOp._const(dt, const_bits(dt, v), shape, device)
+
+    @staticmethod
+    def _const(dt: DT, arg: Int, shape: List[Int], device: Device) -> UOp:
+        """`const()` of the value that `arg` is in a `CONST` node."""
         var d = Device.ANY if device == Device.CPU else device
-        var c = UOp._make0(
-            OP_CONST, dt, List[Int](), [const_bits(dt, v), d.code]
-        )
+        var c = UOp._make0(OP_CONST, dt, List[Int](), [arg, d.code])
         if len(shape) == 0:
             return c
         var ones = List[Int](length=len(shape), fill=1)
@@ -432,7 +529,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
 
     # ---- movement
 
-    def reshape(self, new_shape: List[Int]) raises -> UOp:
+    def reshape(self, new_shape: List[Int]) raises TensorError -> UOp:
         """Reinterprets the elements, in row-major order, as `new_shape`.
 
         Args:
@@ -442,21 +539,24 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The reshaped array. Reshapes in a row become one.
 
         Raises:
-            Error: If `new_shape` has a negative dimension or another number of
-                elements.
+            TensorError: If `new_shape` has a negative dimension or another
+                number of elements.
         """
         var g = graph()
         if g[].nodes[self.id].shape == new_shape:
             return self
         for s in new_shape:
             if s < 0:
-                raise Error(t"reshape to negative dimension: {new_shape}")
+                raise TensorError(
+                    .shape, t"reshape to negative dimension: {new_shape}"
+                )
         if prod(new_shape) != self.size():
-            raise Error(
-                t"cannot reshape {self.shape()} to {new_shape}: sizes differ"
+            raise TensorError(
+                .shape,
+                t"cannot reshape {self.shape()} to {new_shape}: sizes differ",
             )
-        if case .some(v) = self.const_value():
-            return UOp.const(self.dtype(), v, new_shape, self.device())
+        if case .some(v) = self._const_arg():
+            return UOp._const(self.dtype(), v, new_shape, self.device())
         var base = self
         if g[].nodes[self.id].op == OP_RESHAPE:
             base = self.src(0)
@@ -466,7 +566,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             OP_RESHAPE, self.dtype(), new_shape.copy(), new_shape.copy(), base
         )
 
-    def permute(self, axes: List[Int]) raises -> UOp:
+    def permute(self, axes: List[Int]) raises TensorError -> UOp:
         """Reorders dimensions: dimension `i` of the result is `axes[i]`.
 
         Args:
@@ -476,17 +576,19 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The permuted array.
 
         Raises:
-            Error: If `axes` is not a permutation of the dimensions.
+            TensorError: If `axes` is not a permutation of the dimensions.
         """
         var n = self.ndim()
         if len(axes) != n:
-            raise Error(t"permute {axes} of a {n}-dimensional array")
+            raise TensorError(
+                .shape, t"permute {axes} of a {n}-dimensional array"
+            )
         var seen = List[Bool](length=n, fill=False)
         var identity = True
         for i in range(n):
             var a = axes[i]
             if a < 0 or a >= n or seen[a]:
-                raise Error(t"invalid permutation {axes}")
+                raise TensorError(.value, t"invalid permutation {axes}")
             seen[a] = True
             if a != i:
                 identity = False
@@ -495,11 +597,11 @@ struct UOp(Equatable, ImplicitlyCopyable):
         var shape = List[Int](capacity=n)
         for a in axes:
             shape.append(graph()[].nodes[self.id].shape[a])
-        if case .some(v) = self.const_value():
-            return UOp.const(self.dtype(), v, shape, self.device())
+        if case .some(v) = self._const_arg():
+            return UOp._const(self.dtype(), v, shape, self.device())
         return UOp._make1(OP_PERMUTE, self.dtype(), shape^, axes.copy(), self)
 
-    def expand(self, new_shape: List[Int]) raises -> UOp:
+    def expand(self, new_shape: List[Int]) raises TensorError -> UOp:
         """Broadcasts size-1 dimensions to the sizes in `new_shape`.
 
         Args:
@@ -510,26 +612,30 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The expanded array.
 
         Raises:
-            Error: If the number of dimensions differs, or a size does for a
-                dimension that is not of size 1.
+            TensorError: If the number of dimensions differs, or a size does for
+                a dimension that is not of size 1.
         """
         var g = graph()
         if g[].nodes[self.id].shape == new_shape:
             return self
         var n = self.ndim()
         if len(new_shape) != n:
-            raise Error(t"cannot expand {self.shape()} to {new_shape}")
+            raise TensorError(
+                .shape, t"cannot expand {self.shape()} to {new_shape}"
+            )
         for d in range(n):
             var s = g[].nodes[self.id].shape[d]
             if s != new_shape[d] and s != 1:
-                raise Error(t"cannot expand {self.shape()} to {new_shape}")
-        if case .some(v) = self.const_value():
-            return UOp.const(self.dtype(), v, new_shape, self.device())
+                raise TensorError(
+                    .shape, t"cannot expand {self.shape()} to {new_shape}"
+                )
+        if case .some(v) = self._const_arg():
+            return UOp._const(self.dtype(), v, new_shape, self.device())
         return UOp._make1(
             OP_EXPAND, self.dtype(), new_shape.copy(), new_shape.copy(), self
         )
 
-    def broadcast_to(self, shape: List[Int]) raises -> UOp:
+    def broadcast_to(self, shape: List[Int]) raises TensorError -> UOp:
         """Broadcasts to `shape`, adding leading dimensions as needed.
 
         Args:
@@ -539,21 +645,24 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The broadcast array.
 
         Raises:
-            Error: If `shape` has fewer dimensions than this array, or, aligned
-                at the last dimension, a size differs from one that is not 1.
+            TensorError: If `shape` has fewer dimensions than this array, or,
+                aligned at the last dimension, a size differs from one that is
+                not 1.
         """
         var g = graph()
         if g[].nodes[self.id].shape == shape:
             return self
         var n = self.ndim()
         if n > len(shape):
-            raise Error(t"cannot broadcast {self.shape()} to {shape}")
+            raise TensorError(
+                .shape, t"cannot broadcast {self.shape()} to {shape}"
+            )
         var padded = List[Int](length=len(shape) - n, fill=1)
         for s in g[].nodes[self.id].shape:
             padded.append(s)
         return self.reshape(padded).expand(shape)
 
-    def pad(self, arg: List[Int]) raises -> UOp:
+    def pad(self, arg: List[Int]) raises TensorError -> UOp:
         """Pads with zeros: `arg[2d]` before and `arg[2d+1]` after
         dimension `d`.
 
@@ -564,17 +673,17 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The padded array.
 
         Raises:
-            Error: If `arg` does not have two entries for each dimension, or one
-                is negative.
+            TensorError: If `arg` does not have two entries for each dimension,
+                or one is negative.
         """
         var n = self.ndim()
         if len(arg) != 2 * n:
-            raise Error(t"pad {arg} of a {n}-dimensional array")
+            raise TensorError(.shape, t"pad {arg} of a {n}-dimensional array")
         var any = False
         var shape = List[Int](capacity=n)
         for d in range(n):
             if arg[2 * d] < 0 or arg[2 * d + 1] < 0:
-                raise Error(t"negative padding {arg}")
+                raise TensorError(.value, t"negative padding {arg}")
             if arg[2 * d] != 0 or arg[2 * d + 1] != 0:
                 any = True
             shape.append(
@@ -584,7 +693,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return self
         return UOp._make1(OP_PAD, self.dtype(), shape^, arg.copy(), self)
 
-    def shrink(self, arg: List[Int]) raises -> UOp:
+    def shrink(self, arg: List[Int]) raises TensorError -> UOp:
         """Keeps indices `[arg[2d], arg[2d+1])` of each dimension `d`.
 
         Args:
@@ -594,12 +703,14 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The part of the array inside the ranges.
 
         Raises:
-            Error: If `arg` does not have two entries for each dimension, or a
-                range ends before it starts or leaves its dimension.
+            TensorError: If `arg` does not have two entries for each dimension,
+                or a range ends before it starts or leaves its dimension.
         """
         var n = self.ndim()
         if len(arg) != 2 * n:
-            raise Error(t"shrink {arg} of a {n}-dimensional array")
+            raise TensorError(
+                .shape, t"shrink {arg} of a {n}-dimensional array"
+            )
         var full = True
         var shape = List[Int](capacity=n)
         for d in range(n):
@@ -607,17 +718,19 @@ struct UOp(Equatable, ImplicitlyCopyable):
             var lo = arg[2 * d]
             var hi = arg[2 * d + 1]
             if lo < 0 or hi > s or lo > hi:
-                raise Error(t"shrink {arg} out of bounds for {self.shape()}")
+                raise TensorError(
+                    .index, t"shrink {arg} out of bounds for {self.shape()}"
+                )
             if lo != 0 or hi != s:
                 full = False
             shape.append(hi - lo)
         if full:
             return self
-        if case .some(v) = self.const_value():
-            return UOp.const(self.dtype(), v, shape, self.device())
+        if case .some(v) = self._const_arg():
+            return UOp._const(self.dtype(), v, shape, self.device())
         return UOp._make1(OP_SHRINK, self.dtype(), shape^, arg.copy(), self)
 
-    def flip(self, axes: List[Int]) raises -> UOp:
+    def flip(self, axes: List[Int]) raises TensorError -> UOp:
         """Reverses each dimension `d` with `axes[d] != 0`.
 
         Args:
@@ -627,11 +740,11 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The reversed array.
 
         Raises:
-            Error: If `axes` does not have one entry for each dimension.
+            TensorError: If `axes` does not have one entry for each dimension.
         """
         var n = self.ndim()
         if len(axes) != n:
-            raise Error(t"flip {axes} of a {n}-dimensional array")
+            raise TensorError(.shape, t"flip {axes} of a {n}-dimensional array")
         var any = False
         for d in range(n):
             if axes[d] != 0 and graph()[].nodes[self.id].shape[d] > 1:
@@ -644,7 +757,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
 
     def window(
         self, kernel: List[Int], stride: List[Int], dilation: List[Int]
-    ) raises -> UOp:
+    ) raises TensorError -> UOp:
         """Slides windows over the last `len(kernel)` dimensions.
 
         See `View.window()` for the formulas.
@@ -659,14 +772,16 @@ struct UOp(Equatable, ImplicitlyCopyable):
             then the offsets within a window.
 
         Raises:
-            Error: If the three lists differ in length or are longer than the
-                shape, an entry is less than 1, or a window is larger than its
-                dimension.
+            TensorError: If the three lists differ in length or are longer than
+                the shape, an entry is less than 1, or a window is larger than
+                its dimension.
         """
         var nk = len(kernel)
         var n = self.ndim()
         if nk > n or len(stride) != nk or len(dilation) != nk:
-            raise Error(t"window {kernel} of a {n}-dimensional array")
+            raise TensorError(
+                .shape, t"window {kernel} of a {n}-dimensional array"
+            )
         var shape = List[Int]()
         var mine = self.shape()
         var arg = List[Int]()
@@ -675,12 +790,17 @@ struct UOp(Equatable, ImplicitlyCopyable):
             shape.append(mine[i])
         for j in range(nk):
             if kernel[j] < 1 or stride[j] < 1 or dilation[j] < 1:
-                raise Error("window sizes, strides, and dilations must be >= 1")
+                raise TensorError(
+                    .value, "window sizes, strides, and dilations must be >= 1"
+                )
             var span = dilation[j] * (kernel[j] - 1) + 1
             if span > mine[n - nk + j]:
-                raise Error(
-                    t"window of extent {span} over a dimension of size"
-                    t" {mine[n - nk + j]}"
+                raise TensorError(
+                    .shape,
+                    (
+                        t"window of extent {span} over a dimension of size"
+                        t" {mine[n - nk + j]}"
+                    ),
                 )
             shape.append((mine[n - nk + j] - span) // stride[j] + 1)
         for j in range(nk):
@@ -691,8 +811,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
             arg.append(stride[j])
         for j in range(nk):
             arg.append(dilation[j])
-        if case .some(v) = self.const_value():
-            return UOp.const(self.dtype(), v, shape, self.device())
+        if case .some(v) = self._const_arg():
+            return UOp._const(self.dtype(), v, shape, self.device())
         return UOp._make1(OP_WINDOW, self.dtype(), shape^, arg^, self)
 
     # ---- elementwise
@@ -702,17 +822,20 @@ struct UOp(Equatable, ImplicitlyCopyable):
 
         Args:
             dt: The element type of the result. Floats become integers by
-                dropping the fraction.
+                dropping the fraction, and `bool`s by whether they are nonzero.
 
         Returns:
             The converted array: this one if it has that type already.
         """
         if self.dtype() == dt:
             return self
-        if case .some(var v) = self.const_value():
-            if not dt.is_float() and self.dtype().is_float():
-                v = trunc(v)
-            return UOp.const(dt, v, self.shape(), self.device())
+        if case .some(v) = self._const_arg():
+            return UOp._const(
+                dt,
+                _cast_bits(self.dtype(), dt, v),
+                self.shape(),
+                self.device(),
+            )
         # Convert before a movement that does not drop elements: if the
         # cast is materialized (a contraction operand gemm cannot
         # convert), it is then the size of its source, not of a window
@@ -738,7 +861,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             )
         return UOp._make1(OP_CAST, dt, self.shape(), List[Int](), self)
 
-    def alu1(self, op: Int) raises -> UOp:
+    def alu1(self, op: Int) raises TensorError -> UOp:
         """Applies the unary operation `op` to every element.
 
         Args:
@@ -748,15 +871,22 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The result, of the same shape and element type.
 
         Raises:
-            Error: If the elements are not floats. `OP_NEG` takes integers too,
-                but not `bool`s.
+            TensorError: If the elements are not floats. `OP_NEG` takes integers
+                too, but not `bool`s.
         """
         var dt = self.dtype()
         if op != OP_NEG and not dt.is_float():
-            raise Error(t"unary op {op} needs a float input, got {dt}")
+            raise TensorError(
+                .dtype, t"unary op {op} needs a float input, got {dt}"
+            )
         if op == OP_NEG and dt.is_bool():
-            raise Error("cannot negate a bool array")
-        if case .some(v) = self.const_value():
+            raise TensorError(.dtype, "cannot negate a bool array")
+        if dt.is_int():
+            if case .some(b) = self._const_arg():
+                return UOp._const(
+                    dt, wrap_int(dt, -b), self.shape(), self.device()
+                )
+        elif case .some(v) = self.const_value():
             var r = v
             match op:
                 case == OP_NEG:
@@ -781,7 +911,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return self.src(0)
         return UOp._make1(op, dt, self.shape(), List[Int](), self)
 
-    def alu2(self, op: Int, other: UOp) raises -> UOp:
+    def alu2(self, op: Int, other: UOp) raises TensorError -> UOp:
         """Applies the binary operation `op` elementwise.
 
         Args:
@@ -792,35 +922,46 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The result; of type `bool` for comparisons.
 
         Raises:
-            Error: If the shapes, element types, or devices differ, or the
+            TensorError: If the shapes, element types, or devices differ, or the
                 operation is not defined for the element type.
         """
         var g = graph()
         var dt = self.dtype()
         if dt != other.dtype():
-            raise Error(
-                t"binary op on different dtypes {dt} and {other.dtype()}"
+            raise TensorError(
+                .dtype,
+                t"binary op on different dtypes {dt} and {other.dtype()}",
             )
         if g[].nodes[self.id].shape != g[].nodes[other.id].shape:
-            raise Error(
-                t"binary op on shapes {self.shape()} and {other.shape()}"
+            raise TensorError(
+                .shape,
+                t"binary op on shapes {self.shape()} and {other.shape()}",
             )
         _ = _common_device(self, other)
         var is_cmp = op == OP_CMPLT or op == OP_CMPNE or op == OP_CMPEQ
         var is_bitwise = op == OP_AND or op == OP_OR or op == OP_XOR
         if is_bitwise and dt.is_float():
-            raise Error("bitwise op on a float array")
+            raise TensorError(.dtype, "bitwise op on a float array")
         if dt.is_bool() and not (is_cmp or is_bitwise or op == OP_MAX):
             if op == OP_ADD:
                 return self.alu2(OP_OR, other)
             if op == OP_MUL:
                 return self.alu2(OP_AND, other)
-            raise Error(t"arithmetic op {op} on a bool array")
+            raise TensorError(.dtype, t"arithmetic op {op} on a bool array")
         var out_dt = DT.bool if is_cmp else dt
 
         var cx = self.const_value()
         var cy = other.const_value()
-        if dt.is_float() or dt.is_int():
+        if dt.is_int():
+            if case (.some(a), .some(b)) = (
+                self._const_arg(),
+                other._const_arg(),
+            ):
+                if case .some(r) = _fold_ints(dt, op, a, b):
+                    return UOp._const(
+                        out_dt, r, self.shape(), _common_device(self, other)
+                    )
+        elif dt.is_float():
             if case (.some(a), .some(b)) = (cx, cy):
                 var folded = True
                 var r = 0.0
@@ -831,7 +972,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
                         r = a - b
                     case == OP_MUL:
                         r = a * b
-                    case == OP_DIV if dt.is_float():
+                    case == OP_DIV:
                         r = a / b
                     case == OP_MAX:
                         r = max(a, b)
@@ -863,7 +1004,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
                 return self
         return UOp._make2(op, out_dt, self.shape(), List[Int](), self, other)
 
-    def where(self, a: UOp, b: UOp) raises -> UOp:
+    def where(self, a: UOp, b: UOp) raises TensorError -> UOp:
         """Selects `a` where this (boolean) array is true, else `b`.
 
         Args:
@@ -874,22 +1015,24 @@ struct UOp(Equatable, ImplicitlyCopyable):
             The selected values, of the element type of `a`.
 
         Raises:
-            Error: If this array is not `bool`, `a` and `b` differ in element
-                type, or any two of the three differ in shape or device.
+            TensorError: If this array is not `bool`, `a` and `b` differ in
+                element type, or any two of the three differ in shape or device.
         """
         var g = graph()
         if not self.dtype().is_bool():
-            raise Error("where condition must be bool")
+            raise TensorError(.dtype, "where condition must be bool")
         if a.dtype() != b.dtype():
-            raise Error(
-                t"where branches have dtypes {a.dtype()} and {b.dtype()}"
+            raise TensorError(
+                .dtype,
+                t"where branches have dtypes {a.dtype()} and {b.dtype()}",
             )
         if (
             g[].nodes[self.id].shape != g[].nodes[a.id].shape
             or g[].nodes[self.id].shape != g[].nodes[b.id].shape
         ):
-            raise Error(
-                t"where on shapes {self.shape()}, {a.shape()}, {b.shape()}"
+            raise TensorError(
+                .shape,
+                t"where on shapes {self.shape()}, {a.shape()}, {b.shape()}",
             )
         _ = _common_device(self, a)
         _ = _common_device(self, b)
@@ -917,7 +1060,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return self
         return UOp._make1(op, inner.dtype(), self.shape(), self.arg(), inner)
 
-    def gather(self, dim: Int, index: UOp) raises -> UOp:
+    def gather(self, dim: Int, index: UOp) raises TensorError -> UOp:
         """Reads this array at computed indices along one dimension:
         `out[.., i, ..] = self[.., index[.., i, ..], ..]`.
 
@@ -931,8 +1074,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
             error if an index is out of range.
 
         Raises:
-            Error: If the shapes do not fit, the indices are not integers, or
-                the arrays are on different devices.
+            TensorError: If the shapes do not fit, the indices are not integers,
+                or the arrays are on different devices.
         """
         var shape = self.shape()
         var index_shape = index.shape()
@@ -942,13 +1085,16 @@ struct UOp(Equatable, ImplicitlyCopyable):
                 if d != dim and shape[d] != index_shape[d]:
                     fits = False
         if not fits:
-            raise Error(
-                t"gather along dimension {dim} of {shape} by indices of"
-                t" shape {index_shape}"
+            raise TensorError(
+                .shape,
+                (
+                    t"gather along dimension {dim} of {shape} by indices of"
+                    t" shape {index_shape}"
+                ),
             )
         var dt = index.dtype()
         if not dt.is_int():
-            raise Error(t"gather needs integer indices, got {dt}")
+            raise TensorError(.dtype, t"gather needs integer indices, got {dt}")
         _ = _common_device(self, index)
         # A cast is done on what is read, not on all there is to read.
         var stored = self._before_cast()
@@ -972,7 +1118,9 @@ struct UOp(Equatable, ImplicitlyCopyable):
             return self.cast(DT.int64)
         return self.cast(DT.int32)
 
-    def scatter_add(self, dim: Int, index: UOp, size: Int) raises -> UOp:
+    def scatter_add(
+        self, dim: Int, index: UOp, size: Int
+    ) raises TensorError -> UOp:
         """Adds this array's elements into zeros at computed indices along
         one dimension: `out[.., index[.., i, ..], ..] += self[.., i, ..]`.
         It is what `gradient` needs for `gather`, whose gradient it has.
@@ -988,20 +1136,25 @@ struct UOp(Equatable, ImplicitlyCopyable):
             an error if an index is out of range.
 
         Raises:
-            Error: If the shapes differ, the indices are not integers, this
-                array is boolean, or the two are on different devices.
+            TensorError: If the shapes differ, the indices are not integers,
+                this array is boolean, or the two are on different devices.
         """
         var shape = self.shape()
         if shape != index.shape() or dim >= len(shape):
-            raise Error(
-                t"scatter along dimension {dim} of {shape} by indices of"
-                t" shape {index.shape()}"
+            raise TensorError(
+                .shape,
+                (
+                    t"scatter along dimension {dim} of {shape} by indices of"
+                    t" shape {index.shape()}"
+                ),
             )
         var dt = self.dtype()
         if not index.dtype().is_int():
-            raise Error(t"scatter needs integer indices, got {index.dtype()}")
+            raise TensorError(
+                .dtype, t"scatter needs integer indices, got {index.dtype()}"
+            )
         if dt.is_bool():
-            raise Error("scatter_add of a bool array")
+            raise TensorError(.dtype, "scatter_add of a bool array")
         var device = _common_device(self, index)
         var empty = self.size() == 0
         shape[dim] = size
@@ -1015,7 +1168,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
 
     # ---- reduce
 
-    def reduce(self, rop: Int, axes: List[Int]) raises -> UOp:
+    def reduce(self, rop: Int, axes: List[Int]) raises TensorError -> UOp:
         """Reduces over `axes`, keeping them as size-1 dimensions.
 
         Args:
@@ -1027,7 +1180,7 @@ struct UOp(Equatable, ImplicitlyCopyable):
             added up in `float32`.
 
         Raises:
-            Error: If an axis is out of range, or a dimension to reduce is
+            TensorError: If an axis is out of range, or a dimension to reduce is
                 empty.
         """
         if rop == REDUCE_SUM and self.dtype().is_half():
@@ -1038,7 +1191,9 @@ struct UOp(Equatable, ImplicitlyCopyable):
         var count = 1
         for a in axes:
             if a < 0 or a >= n:
-                raise Error(t"reduce axis {a} out of range for {shape}")
+                raise TensorError(
+                    .index, t"reduce axis {a} out of range for {shape}"
+                )
             if shape[a] != 1:
                 kept.append(a)
                 count *= shape[a]
@@ -1046,8 +1201,17 @@ struct UOp(Equatable, ImplicitlyCopyable):
         if len(kept) == 0:
             return self
         if count == 0:
-            raise Error("reduce over an empty dimension")
-        if case .some(var v) = self.const_value():
+            raise TensorError(.shape, "reduce over an empty dimension")
+        if self.dtype().is_int():
+            if case .some(b) = self._const_arg():
+                return UOp._const(
+                    self.dtype(),
+                    wrap_int(self.dtype(), b * count) if rop
+                    == REDUCE_SUM else b,
+                    shape,
+                    self.device(),
+                )
+        elif case .some(var v) = self.const_value():
             if rop == REDUCE_SUM:
                 v *= Float64(count)
             return UOp.const(self.dtype(), v, shape, self.device())
@@ -1098,8 +1262,8 @@ struct UOp(Equatable, ImplicitlyCopyable):
         if here == Device.ANY:
             if device == Device.CPU:
                 return self
-            if case .some(v) = self.const_value():
-                return UOp.const(self.dtype(), v, self.shape(), device)
+            if case .some(v) = self._const_arg():
+                return UOp._const(self.dtype(), v, self.shape(), device)
         # The source is computed where it is, in order, and only then
         # copied: no kernel then reads one device and writes another.
         return UOp._make1(

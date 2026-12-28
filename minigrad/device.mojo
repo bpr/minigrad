@@ -1,5 +1,7 @@
 """Where a tensor's memory is (`minigrad.device`)."""
 
+from minigrad.errors import TensorError
+
 
 struct Device(Equatable, Hashable, ImplicitlyCopyable, Writable):
     """A place tensors live and kernels run."""
@@ -24,7 +26,7 @@ struct Device(Equatable, Hashable, ImplicitlyCopyable, Writable):
         self.code = code
 
     @staticmethod
-    def named(name: String) raises -> Device:
+    def named(name: String) raises TensorError -> Device:
         """Returns the device of a name.
 
         Args:
@@ -34,7 +36,7 @@ struct Device(Equatable, Hashable, ImplicitlyCopyable, Writable):
             The device. Whether this machine has it is not checked.
 
         Raises:
-            Error: If there is no such device.
+            TensorError: If there is no such device.
         """
         match name.upper():
             case "CPU":
@@ -42,7 +44,9 @@ struct Device(Equatable, Hashable, ImplicitlyCopyable, Writable):
             case "CUDA":
                 return Device.CUDA
             case _:
-                raise Error(t"unknown device '{name}': use \"CPU\" or \"CUDA\"")
+                raise TensorError(
+                    .device, t"unknown device '{name}': use \"CPU\" or \"CUDA\""
+                )
 
     def __eq__(self, other: Self) -> Bool:
         """Compares for equality.

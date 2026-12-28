@@ -31,6 +31,7 @@ from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import (
     BytePtr,
     NodeKey,
@@ -70,6 +71,7 @@ from minigrad.runtime.blockops import (
 from minigrad.runtime.gemm import gemm, gemm_threads
 from minigrad.runtime.pool import run_parallel
 from minigrad.view import View, prod
+
 
 comptime K_LOAD = 100
 """Instruction: read load `a` of the kernel."""
@@ -1150,7 +1152,7 @@ struct JitStep(Copyable):
         self.outer = 0
 
 
-def read_index(p: BytePtr, dt: DT, i: Int) raises -> Int:
+def read_index(p: BytePtr, dt: DT, i: Int) raises TensorError -> Int:
     """Element `i` of an integer index buffer.
 
     Args:
@@ -1162,7 +1164,7 @@ def read_index(p: BytePtr, dt: DT, i: Int) raises -> Int:
         The index there.
 
     Raises:
-        Error: If `dt` is not `int32` or `int64`.
+        TensorError: If `dt` is not `int32` or `int64`.
     """
     # SAFETY: the callers' buffers hold more than `i` elements of `dt`, which
     # they were allocated for.
@@ -1170,10 +1172,12 @@ def read_index(p: BytePtr, dt: DT, i: Int) raises -> Int:
         return Int(p.unsafe_bitcast[Int32]().unsafe_offset(i)[])
     if dt == DT.int64:
         return Int(p.unsafe_bitcast[Int64]().unsafe_offset(i)[])
-    raise Error(t"index of type {dt}: use int32 or int64")
+    raise TensorError(.dtype, t"index of type {dt}: use int32 or int64")
 
 
-def run_copy(src: BytePtr, start: BytePtr, dst: BytePtr, s: JitStep) raises:
+def run_copy(
+    src: BytePtr, start: BytePtr, dst: BytePtr, s: JitStep
+) raises TensorError:
     """Writes `src` over indices `[start, start + n)` of the copied
     dimension of `dst`.
 
@@ -1185,18 +1189,20 @@ def run_copy(src: BytePtr, start: BytePtr, dst: BytePtr, s: JitStep) raises:
         s: The sizes, of kind `STEP_COPY`.
 
     Raises:
-        Error: If the range is not inside the dimension, or the index is not an
-            `int32` or `int64`.
+        TensorError: If the range is not inside the dimension, or the index is
+            not an `int32` or `int64`.
     """
     var at = read_index(start, s.index_dt, 0)
     if at < 0 or at + s.n > s.limit:
-        raise Error(
-            t"write_() of {s.n} indices at {at} into a dimension of {s.limit}"
+        raise TensorError(
+            .index,
+            t"write_() of {s.n} indices at {at} into a dimension of {s.limit}",
         )
+    if Int(src) == Int(dst):
+        return  # a tensor written over all of itself
     # SAFETY: `src` has `outer * n` times `row` bytes and `dst` `outer *
-    # limit` times as many, and `at` to `at + n` was checked above.
-    # Not shown: that they do not overlap. They are the same memory if a
-    # tensor is written over all of itself.
+    # limit` times as many, and `at` to `at + n` was checked above. They are
+    # buffers of their own, so they do not overlap.
     for o in range(s.outer):
         unsafe_memcpy(
             dest=dst.unsafe_offset((o * s.limit + at) * s.row),
@@ -1205,7 +1211,9 @@ def run_copy(src: BytePtr, start: BytePtr, dst: BytePtr, s: JitStep) raises:
         )
 
 
-def run_scatter(src: BytePtr, index: BytePtr, dst: BytePtr, s: JitStep) raises:
+def run_scatter(
+    src: BytePtr, index: BytePtr, dst: BytePtr, s: JitStep
+) raises TensorError:
     """Copies row `i` of `src` to row `index[i]` of `dst`, for each of
     the `n` indices.
 
@@ -1216,19 +1224,19 @@ def run_scatter(src: BytePtr, index: BytePtr, dst: BytePtr, s: JitStep) raises:
         s: The sizes, of kind `STEP_SCATTER`.
 
     Raises:
-        Error: If an index is out of range, when the rows before it have been
-            written, or the indices are not `int32` or `int64`.
+        TensorError: If an index is out of range, when the rows before it have
+            been written, or the indices are not `int32` or `int64`.
     """
     for i in range(s.n):
         var r = read_index(index, s.index_dt, i)
         if r < 0 or r >= s.limit:
-            raise Error(
-                t"put_rows_(): index {r} out of range for {s.limit} rows"
+            raise TensorError(
+                .index,
+                t"put_rows_(): index {r} out of range for {s.limit} rows",
             )
         # SAFETY: `src` has `n` rows and `dst` `limit`, of `row` bytes each,
-        # and `r` was checked above.
-        # Not shown: that they do not overlap. They are the same memory if a
-        # tensor's rows are written over its own.
+        # and `r` was checked above. They do not overlap: `put_rows_` copies
+        # what is in the memory it writes to.
         unsafe_memcpy(
             dest=dst.unsafe_offset(r * s.row),
             src=src.unsafe_offset(i * s.row),
@@ -1335,14 +1343,14 @@ struct Runtime(Movable):
             except:
                 pass
 
-    def set_precision(mut self, precision: String) raises:
+    def set_precision(mut self, precision: String) raises TensorError:
         """Sets `product_precision` by its name in PyTorch.
 
         Args:
             precision: "highest", "high", or "medium".
 
         Raises:
-            Error: If it is none of these.
+            TensorError: If it is none of these.
         """
         if precision == "highest":
             self.product_precision = 0
@@ -1351,9 +1359,12 @@ struct Runtime(Movable):
         elif precision == "medium":
             self.product_precision = 2
         else:
-            raise Error(
-                t"unknown precision '{precision}': use \"highest\", \"high\","
-                t" or \"medium\""
+            raise TensorError(
+                .value,
+                (
+                    t"unknown precision '{precision}': use \"highest\","
+                    t" \"high\", or \"medium\""
+                ),
             )
 
     def reserve(mut self, nslots: Int):
@@ -1543,7 +1554,7 @@ def _greatest(offsets: List[Int]) -> Int:
 
 def run_plan(
     plan: Plan, out_ptr: BytePtr, ins: List[BytePtr], instrs: List[Instr]
-) raises:
+) raises TensorError:
     """Executes a plan.
 
     Args:
@@ -1555,8 +1566,8 @@ def run_plan(
             from a kernel with other values).
 
     Raises:
-        Error: If the kernel gathers or scatters by an index that is out of
-            range. What it reads there is zero, and what it adds there is
+        TensorError: If the kernel gathers or scatters by an index that is out
+            of range. What it reads there is zero, and what it adds there is
             dropped.
     """
     # `gemm` and the block loops store what they compute in, and `gemm`
@@ -1607,7 +1618,7 @@ def run_plan(
 
 def _run_plan(
     plan: Plan, out_ptr: BytePtr, ins: List[BytePtr], instrs: List[Instr]
-) raises:
+) raises TensorError:
     """Executes a plan, whose output, and operand A if it is a product, are
     in the plan's type."""
     var rt = runtime()
@@ -1744,13 +1755,16 @@ struct _BadIndex(ImplicitlyCopyable):
     """The number of indices there were, or -1 for no bad index."""
 
 
-def _check_indices(bad: List[_BadIndex]) raises:
+def _check_indices(bad: List[_BadIndex]) raises TensorError:
     """Raises an error for the first bad index, if there is one."""
     for b in bad:
         if b.limit >= 0:
-            raise Error(
-                t"index {b.index} out of range for a dimension of size"
-                t" {b.limit}"
+            raise TensorError(
+                .index,
+                (
+                    t"index {b.index} out of range for a dimension of size"
+                    t" {b.limit}"
+                ),
             )
 
 

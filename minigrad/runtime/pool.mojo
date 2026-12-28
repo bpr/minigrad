@@ -385,13 +385,23 @@ def _pool_init() -> _Opaque:
     if workers > 0:
         _ask_short_slices()
     var entry = _worker
+    var running = 0
     for w in range(workers):
-        _ = external_call["pthread_create", Int32](
+        var failed = external_call["pthread_create", Int32](
             s[].tids.unsafe_offset(w),
             Int(0),
             entry,
             OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(s)),
         )
+        if failed != 0:
+            break
+        running += 1
+    if running < workers:
+        # The system allows no more threads: do with those there are. They do
+        # not read `workers` or `best`.
+        s[].workers = running
+        s[].best = running + 1
+        Atomic[Int32].store(Pointer(to=s[].limit), Int32(running + 1))
     return s.unsafe_bitcast[NoneType]()
 
 
@@ -399,9 +409,7 @@ def _pool_destroy(p: _Opaque):
     """Stops and joins the threads. The `_State` is left allocated."""
     if case .some(state) = p:
         # SAFETY: `state` is what `_pool_init` returned, and `w` is inside
-        # `tids`.
-        # Not shown: that `tids[w]` is a thread. It is uninitialized if
-        # `pthread_create` failed, which `_pool_init` does not check.
+        # `tids`, whose first `workers` entries are the threads it started.
         var s = _StatePtr(unsafe_from_address=Int(state))
         Atomic[Int32].store(Pointer(to=s[].stop), 1)
         _ = Atomic[Int32].fetch_add(Pointer(to=s[].gen), 1)

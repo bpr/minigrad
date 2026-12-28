@@ -4,6 +4,7 @@ operations indexed by tensors."""
 
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
+from minigrad.errors import TensorError
 from minigrad.graph import graph
 from minigrad.jit import MiniJit
 from minigrad.nn import Adam, Linear, SGD, collect
@@ -236,7 +237,7 @@ def test_failed_capture() raises:
     var live = 0
     for i in range(4):
         fail = True
-        with assert_raises(contains="on purpose"):
+        with assert_raises(check=lambda (e: TensorError): e.kind == .external):
             _ = jit(step, [x])
         if i == 0:
             live = graph()[].live_bytes
@@ -263,14 +264,27 @@ def test_no_inputs() raises:
 
     var jit = MiniJit()
     for _ in range(3):
-        with assert_raises(contains="on purpose"):
+        with assert_raises(check=lambda (e: TensorError): e.kind == .external):
             _ = jit(step, [])
     fail = False
     for _ in range(5):
         _ = jit(step, [])
     assert_equal(s.item(), 32.0)
-    with assert_raises(contains="nothing was captured"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .state):
         _ = MiniJit().replay([])
+
+
+def test_step_that_does_not_raise() raises:
+    """A step function without `raises` is captured and replayed too."""
+
+    def same(inputs: List[Tensor]) -> List[Tensor]:
+        return inputs.copy()
+
+    var step = MiniJit()
+    for call in range(4):
+        var x = Tensor.from_list(_data(6, call), [6]).contiguous().realize()
+        var out = step(same, [x])
+        assert_close(out[0], x.tolist(), 0.0)
 
 
 def test_state_refused() raises:
@@ -294,17 +308,12 @@ def test_state_refused() raises:
                 b += xs[0]
         return [xs[0] * 2.0]
 
-    var says: List[String] = [
-        "must be realized before",
-        "changes from",
-        "shares its memory",
-    ]
     var x = _new([1.0, 1.0])
     for k in range(3):
         kind = k
         var jit = MiniJit()
         jit.calls = 1  # the first call would change the state
-        with assert_raises(contains=says[k]):
+        with assert_raises(check=lambda (e: TensorError): e.kind == .state):
             _ = jit(step, [x])
         assert_true(not jit.captured)
 
@@ -314,15 +323,17 @@ def test_nested() raises:
     var inner = MiniJit()
     var x = _new([1.0, 2.0])
 
-    def step(xs: List[Tensor]) raises {mut inner} -> List[Tensor]:
+    def step(
+        xs: List[Tensor],
+    ) raises TensorError {mut inner} -> List[Tensor]:
         return inner(f_double, xs)
 
     var outer = MiniJit()
     _ = outer(step, [x])
-    with assert_raises(contains="a capture inside"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .state):
         _ = outer(step, [x])
     _ = inner(f_double, [x])
-    with assert_raises(contains="a replay inside"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .state):
         _ = outer(step, [x])
     assert_close(inner(f_double, [x])[0], [2.0, 4.0])
 

@@ -17,6 +17,7 @@ its `RealArray`.
 """
 
 from molina.dense import (
+    EighResult,
     cholesky as _cholesky,
     det as _det,
     eigh as _eigh,
@@ -26,6 +27,7 @@ from molina.dense import (
 from molina.real_array import RealArray
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.tensor import Tensor
 
 
@@ -39,7 +41,7 @@ struct Eigh(Copyable):
     """`n x n`: column `i` is the unit eigenvector of `values[i]`."""
 
 
-def solve(a: Tensor, b: Tensor) raises -> Tensor:
+def solve(a: Tensor, b: Tensor) raises TensorError -> Tensor:
     """Solves `a x = b` for `x`.
 
     Args:
@@ -51,21 +53,30 @@ def solve(a: Tensor, b: Tensor) raises -> Tensor:
         `x`, of `b`'s shape.
 
     Raises:
-        Error: If `a` is not square or is singular (an exactly zero pivot
+        TensorError: If `a` is not square or is singular (an exactly zero pivot
             column; nearly singular matrices solve without error), or `b` does
             not have `n` rows.
     """
     var n = _square(a, "solve")
     var shape = b.shape()
     if len(shape) < 1 or len(shape) > 2 or shape[0] != n:
-        raise Error(t"solve: right-hand side of shape {shape} for {n} x {n}")
-    var B = RealArray(values=b.tolist()) if len(shape) == 1 else RealArray(
-        n, shape[1], values=b.tolist()
-    )
-    return _tensor(_solve(_matrix(a, n), B), shape, _out_type(a, b))
+        raise TensorError(
+            .shape, t"solve: right-hand side of shape {shape} for {n} x {n}"
+        )
+    var A = _matrix(a, n)
+    var values = b.tolist()
+    var x: RealArray
+    try:
+        if len(shape) == 1:
+            x = _solve(A, RealArray(values=values^))
+        else:
+            x = _solve(A, RealArray(n, shape[1], values=values^))
+    except e:
+        raise TensorError(.numeric, e)
+    return _tensor(x, shape, _out_type(a, b))
 
 
-def det(a: Tensor) raises -> Tensor:
+def det(a: Tensor) raises TensorError -> Tensor:
     """Computes the determinant of a square matrix (0 if it is singular).
 
     Args:
@@ -75,14 +86,19 @@ def det(a: Tensor) raises -> Tensor:
         A scalar tensor.
 
     Raises:
-        Error: If `a` is not square.
+        TensorError: If `a` is not square.
     """
     var n = _square(a, "det")
-    var v = 1.0 if n == 0 else _det(_matrix(a, n))
+    var A = _matrix(a, n)
+    var v: Float64
+    try:
+        v = 1.0 if n == 0 else _det(A)
+    except e:
+        raise TensorError(.numeric, e)
     return Tensor.from_list([v], List[Int](), _out_type(a, a))
 
 
-def inv(a: Tensor) raises -> Tensor:
+def inv(a: Tensor) raises TensorError -> Tensor:
     """Inverts a non-singular square matrix.
 
     Args:
@@ -92,13 +108,19 @@ def inv(a: Tensor) raises -> Tensor:
         The inverse, `n x n`.
 
     Raises:
-        Error: If `a` is not square or is singular.
+        TensorError: If `a` is not square or is singular.
     """
     var n = _square(a, "inv")
-    return _tensor(_inv(_matrix(a, n)), [n, n], _out_type(a, a))
+    var A = _matrix(a, n)
+    var x: RealArray
+    try:
+        x = _inv(A)
+    except e:
+        raise TensorError(.numeric, e)
+    return _tensor(x, [n, n], _out_type(a, a))
 
 
-def cholesky(a: Tensor) raises -> Tensor:
+def cholesky(a: Tensor) raises TensorError -> Tensor:
     """Computes the lower-triangular `l` with `a = l l^T`.
 
     Only the lower triangle of `a` is read.
@@ -110,14 +132,20 @@ def cholesky(a: Tensor) raises -> Tensor:
         `l`, `n x n`.
 
     Raises:
-        Error: If `a` is not square or not positive definite (a non-positive
-            pivot).
+        TensorError: If `a` is not square or not positive definite (a
+            non-positive pivot).
     """
     var n = _square(a, "cholesky")
-    return _tensor(_cholesky(_matrix(a, n)), [n, n], _out_type(a, a))
+    var A = _matrix(a, n)
+    var l: RealArray
+    try:
+        l = _cholesky(A)
+    except e:
+        raise TensorError(.numeric, e)
+    return _tensor(l, [n, n], _out_type(a, a))
 
 
-def eigh(a: Tensor) raises -> Eigh:
+def eigh(a: Tensor) raises TensorError -> Eigh:
     """Computes the eigenvalues (ascending) and eigenvectors of a symmetric
     matrix.
 
@@ -132,22 +160,29 @@ def eigh(a: Tensor) raises -> Eigh:
         The eigenvalues, and the eigenvectors as columns.
 
     Raises:
-        Error: If `a` is not square, or the QL iteration does not converge
+        TensorError: If `a` is not square, or the QL iteration does not converge
             within 100 sweeps for some eigenvalue.
     """
     var n = _square(a, "eigh")
     var dt = _out_type(a, a)
-    var r = _eigh(_matrix(a, n))
+    var A = _matrix(a, n)
+    var r: EighResult
+    try:
+        r = _eigh(A)
+    except e:
+        raise TensorError(.numeric, e)
     return Eigh(_tensor(r.values, [n], dt), _tensor(r.vectors, [n, n], dt))
 
 
 # ---- helpers
 
 
-def _square(a: Tensor, name: StaticString) raises -> Int:
+def _square(a: Tensor, name: StaticString) raises TensorError -> Int:
     var s = a.shape()
     if len(s) != 2 or s[0] != s[1]:
-        raise Error(t"{name}: expected a square matrix, got shape {s}")
+        raise TensorError(
+            .shape, t"{name}: expected a square matrix, got shape {s}"
+        )
     return s[0]
 
 
@@ -158,12 +193,18 @@ def _out_type(a: Tensor, b: Tensor) -> DT:
     return DT.float32
 
 
-def _matrix(a: Tensor, n: Int) raises -> RealArray:
+def _matrix(a: Tensor, n: Int) raises TensorError -> RealArray:
     """The square tensor `a` as an `n x n` `RealArray`, in `float64`."""
-    return RealArray(n, n, values=a.tolist())
+    var values = a.tolist()
+    try:
+        return RealArray(n, n, values=values^)
+    except e:
+        raise TensorError(.shape, e)
 
 
-def _tensor(x: RealArray, shape: List[Int], dt: DT) raises -> Tensor:
+def _tensor(
+    x: RealArray, shape: List[Int], dt: DT
+) raises TensorError -> Tensor:
     """`x`'s entries as a realized tensor of `shape` and type `dt`."""
     var values = List[Float64](capacity=x.size)
     # SAFETY: `i` is below `x.size`, the number of entries.

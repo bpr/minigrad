@@ -3,6 +3,7 @@ in a 16-bit float, and what needs more in `float32`, as PyTorch chooses.
 """
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import graph
 
 
@@ -49,7 +50,7 @@ struct autocast(Movable):
 
     def __init__(
         out self, dtype: DT = DT.bfloat16, *, enabled: Bool = True
-    ) raises:
+    ) raises TensorError:
         """Creates the context; entering it has the effect.
 
         Args:
@@ -59,10 +60,12 @@ struct autocast(Movable):
                 (defaults to true).
 
         Raises:
-            Error: If `dtype` is another type.
+            TensorError: If `dtype` is another type.
         """
         if not dtype.is_half():
-            raise Error(t"autocast to {dtype}, not to a 16-bit float")
+            raise TensorError(
+                .dtype, t"autocast to {dtype}, not to a 16-bit float"
+            )
         self.dtype = dtype if enabled else DT.float32
         self._before = DT.float32
 

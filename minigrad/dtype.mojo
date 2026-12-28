@@ -5,6 +5,8 @@ hold. The codes are ordered by promotion priority, as tinygrad's dtypes
 are, so `promote` is a lattice join computed from a table.
 """
 
+from minigrad.errors import TensorError
+
 
 struct DT(Equatable, Hashable, ImplicitlyCopyable, Writable):
     """An element data type."""
@@ -204,7 +206,7 @@ struct DT(Equatable, Hashable, ImplicitlyCopyable, Writable):
         writer.write(t"DT.{self.name()}")
 
 
-def parse_dtype(name: String) raises -> DT:
+def parse_dtype(name: String) raises TensorError -> DT:
     """Returns the type of a name.
 
     Args:
@@ -214,12 +216,12 @@ def parse_dtype(name: String) raises -> DT:
         The type whose `name()` it is.
 
     Raises:
-        Error: If there is no such type.
+        TensorError: If there is no such type.
     """
     for c in range(DT.COUNT):
         if DT(c).name() == name:
             return DT(c)
-    raise Error(t"unknown element type '{name}'")
+    raise TensorError(.dtype, t"unknown element type '{name}'")
 
 
 def promote(a: DT, b: DT) -> DT:

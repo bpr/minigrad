@@ -34,6 +34,7 @@ from std.time import perf_counter_ns
 
 from minigrad.device import Device
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import (
     BytePtr,
     NodeKey,
@@ -91,6 +92,7 @@ from minigrad.runtime.kernel import (
 )
 from minigrad.uop import UOp
 from minigrad.view import View, prod
+
 
 comptime _MULTI = -2
 """Owner mark: read by more than one kernel."""
@@ -850,7 +852,7 @@ struct _Scheduler(Movable):
                         again.append(self.sequence[k])
             self.repeats.append(again^)
 
-    def lower(mut self) raises -> List[CachedKernel]:
+    def lower(mut self) raises TensorError -> List[CachedKernel]:
         """Plans the kernels, in the order they are to run.
 
         Returns:
@@ -888,7 +890,7 @@ struct _Scheduler(Movable):
                 schedule[used[p]].unpins.append(p)
         return schedule^
 
-    def _lower(self, ki: Int, again: Bool) raises -> CachedKernel:
+    def _lower(self, ki: Int, again: Bool) raises TensorError -> CachedKernel:
         """Plans one kernel."""
         var g = graph()
         var rt = runtime()
@@ -1089,7 +1091,7 @@ struct _Lifetimes(Movable):
 
 def run_kernel(
     plan_id: Int, out_buf: Int, in_bufs: List[Int], instrs: List[Instr]
-) raises:
+) raises TensorError:
     """Runs a plan from buffers into a buffer, on any device.
 
     A kernel runs where its output is. Inputs elsewhere (computed from
@@ -1104,8 +1106,8 @@ def run_kernel(
         instrs: The kernel's program, for the values of its constants.
 
     Raises:
-        Error: If the kernel gathers or scatters by an index that is out of
-            range, or the GPU runs out of memory or its driver refuses. For a
+        TensorError: If the kernel gathers or scatters by an index that is out
+            of range, or the GPU runs out of memory or its driver refuses. For a
             kernel run by the GPU, a bad index is raised by the next copy from
             the GPU.
     """
@@ -1133,7 +1135,7 @@ def run_kernel(
 
 def _run_on_gpu(
     plan_id: Int, out_buf: Int, in_bufs: List[Int], instrs: List[Instr]
-) raises:
+) raises TensorError:
     var g = graph()
     var bufs = in_bufs.copy()
     var copied = List[Int]()
@@ -1155,7 +1157,7 @@ def _run_on_gpu(
 
 def _run_staged(
     plan_id: Int, out_buf: Int, in_bufs: List[Int], instrs: List[Instr]
-) raises:
+) raises TensorError:
     """Runs a plan on the CPU, on copies of the buffers that are not
     there."""
     var g = graph()
@@ -1163,7 +1165,7 @@ def _run_staged(
     g[].stats.kernels_staged += 1
     var staged = List[Int]()
 
-    def stage(b: Int) raises {mut staged, g} -> Int:
+    def stage(b: Int) raises TensorError {mut staged, g} -> Int:
         var s = g[].alloc_buffer(g[].buffers[b].nbytes)
         g[].buffers[s].rc = 1
         staged.append(s)
@@ -1176,7 +1178,9 @@ def _run_staged(
             if g[].buffers[b].device == Device.CPU:
                 ins.append(g[].buffers[b].ptr)
                 continue
-            var seen = in_bufs.index(b)
+            var seen = 0
+            while in_bufs[seen] != b:
+                seen += 1
             if seen < i:
                 ins.append(ins[seen])
                 continue
@@ -1195,7 +1199,7 @@ def _run_staged(
             g[].release_buffer(s)
 
 
-def _run(ck: CachedKernel, root: Int, in_bufs: List[Int]) raises:
+def _run(ck: CachedKernel, root: Int, in_bufs: List[Int]) raises TensorError:
     """Runs one kernel, reading buffers `in_bufs`, into a new buffer, and
     makes `root` that buffer. A `MiniJit` capture records it."""
     var g = graph()
@@ -1313,7 +1317,7 @@ def _drop_marks(order: List[Int], is_root: List[Bool]):
             g[].unmark(node)
 
 
-def _execute(order: List[Int], schedule: List[CachedKernel]) raises:
+def _execute(order: List[Int], schedule: List[CachedKernel]) raises TensorError:
     """Runs a schedule and turns the nodes it computes into buffers.
 
     Args:
@@ -1361,16 +1365,16 @@ def _unpin(order: List[Int], ck: CachedKernel):
             g[].decref(order[p])
 
 
-def realize(roots: List[UOp]) raises:
+def realize(roots: List[UOp]) raises TensorError:
     """Computes the values of `roots`: afterwards each is a buffer.
 
     Args:
         roots: The nodes to realize.
 
     Raises:
-        Error: If a kernel fails (see `run_kernel()`) or there is no memory for
-            its output, or if a value `roots` depend on was lost when that
-            happened before.
+        TensorError: If a kernel fails (see `run_kernel()`) or there is no
+            memory for its output, or if a value `roots` depend on was lost when
+            that happened before.
     """
     var g = graph()
     var ids = List[Int]()
@@ -1388,9 +1392,12 @@ def realize(roots: List[UOp]) raises:
     var order = g[].toposort(ids)
     for n in order:
         if g[].nodes[n].op == OP_DROPPED:
-            raise Error(
-                "a value this one is computed from was lost when computing"
-                " failed: compute it anew"
+            raise TensorError(
+                .lost,
+                (
+                    "a value this one is computed from was lost when computing"
+                    " failed: compute it anew"
+                ),
             )
     if rt[].cache_schedules:
         var sig = _signature(order, ids)

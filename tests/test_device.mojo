@@ -6,6 +6,7 @@ from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.device import Device
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import graph
 from minigrad.jit import MiniJit
 from minigrad.nn import Adam, BatchNorm, Conv2d, Linear, SGD, collect
@@ -23,7 +24,7 @@ def _has_gpu() -> Bool:
         return False
 
 
-def _seq(shape: List[Int], dtype: DT = DT.float32) -> Tensor:
+def _seq(shape: List[Int], dtype: DT = DT.float32) raises -> Tensor:
     var n = 1
     for s in shape:
         n *= s
@@ -58,7 +59,7 @@ def _assert_near(
 def test_names() raises:
     assert_true(Device.named("cpu") == Device.CPU)
     assert_true(Device.named("CUDA") == Device.CUDA)
-    with assert_raises(contains="unknown device"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .device):
         _ = Device.named("TPU")
     var x = _seq([3])
     assert_true(x.device() == Device.CPU)
@@ -338,7 +339,7 @@ def test_jit_device_change() raises:
     var y = x.to("CUDA").realize()
     for _ in range(3):
         assert_equal(jit(_double, [y])[0].tolist(), (x * 2.0).tolist())
-    with assert_raises(contains="captured on CUDA"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .device):
         _ = jit(_double, [x])
 
 
@@ -488,7 +489,7 @@ def test_kernel() raises:
     var got = x.tolist()
     for i in range(256):
         assert_equal(got[i], Float64(i) + 0.5)
-    with assert_raises(contains="cuModuleLoadData"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .driver):
         _ = gpu[].compile("not PTX", ["f"])
 
 

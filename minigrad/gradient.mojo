@@ -15,6 +15,7 @@ from std.math import pi
 from std.os import abort
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import (
     OP_ADD,
     OP_CAST,
@@ -57,7 +58,7 @@ from minigrad.tensor import Tensor
 from minigrad.uop import UOp
 
 
-def _mul(a: UOp, b: UOp) raises -> UOp:
+def _mul(a: UOp, b: UOp) raises TensorError -> UOp:
     return a.alu2(OP_MUL, b)
 
 
@@ -75,7 +76,7 @@ def _is_broadcast_product(u: UOp) -> Bool:
     return False
 
 
-def _sum_terms(ctx: UOp, axes: List[Int]) raises -> UOp:
+def _sum_terms(ctx: UOp, axes: List[Int]) raises TensorError -> UOp:
     """The sum of `ctx` over `axes`. A weight used by several matrix
     products (a layer applied to two inputs) gets the sum of a product
     from each; summed apart, each is a matrix product again."""
@@ -89,7 +90,7 @@ def _sum_terms(ctx: UOp, axes: List[Int]) raises -> UOp:
     return ctx.reduce(REDUCE_SUM, axes)
 
 
-def _window_grad(ctx: UOp, ret: UOp) raises -> UOp:
+def _window_grad(ctx: UOp, ret: UOp) raises TensorError -> UOp:
     """The gradient with respect to the input of sliding windows: each
     input element collects the gradient of every window element that
     reads it. One term per offset within the window: that offset's slice
@@ -166,7 +167,7 @@ def _window_grad(ctx: UOp, ret: UOp) raises -> UOp:
     return sum
 
 
-def _spread(t: Tensor, dim: Int, stride: Int) raises -> Tensor:
+def _spread(t: Tensor, dim: Int, stride: Int) raises TensorError -> Tensor:
     """Moves the elements of `t` along `dim` to positions `stride` apart,
     with zeros between them."""
     if stride == 1:
@@ -188,7 +189,7 @@ def _spread(t: Tensor, dim: Int, stride: Int) raises -> Tensor:
     )
 
 
-def _max_pool_grad(ctx: UOp, ret: UOp) raises -> UOp:
+def _max_pool_grad(ctx: UOp, ret: UOp) raises TensorError -> UOp:
     """The gradient of an overlapping `max_pool2d` with respect to its input:
     each element collects the gradient of the windows it is the maximum of,
     shared equally among the ties of a window.
@@ -215,7 +216,7 @@ def _max_pool_grad(ctx: UOp, ret: UOp) raises -> UOp:
         .cast(ctx.dtype())
     )._reduce(REDUCE_SUM, [n, n + 1], False)
 
-    def around(var t: Tensor) raises {imm} -> Tensor:
+    def around(var t: Tensor) raises TensorError {imm} -> Tensor:
         var pad = List[Int](length=2 * n, fill=0)
         for d in range(n - 2, n):
             t = _spread(t, d, stride)
@@ -238,7 +239,7 @@ def _max_pool_grad(ctx: UOp, ret: UOp) raises -> UOp:
     )
 
 
-def _conv_input_grad(ctx: UOp, ret: UOp) raises -> UOp:
+def _conv_input_grad(ctx: UOp, ret: UOp) raises TensorError -> UOp:
     """The gradient of a convolution with respect to its input: the
     transposed convolution. The output gradient is spread out by the
     stride, padded by the kernel's extent, and convolved (stride 1) with
@@ -289,7 +290,7 @@ def _conv_input_grad(ctx: UOp, ret: UOp) raises -> UOp:
     return gx.cast(x.dtype()).uop()
 
 
-def _conv_weight_grad(ctx: UOp, ret: UOp) raises -> UOp:
+def _conv_weight_grad(ctx: UOp, ret: UOp) raises TensorError -> UOp:
     """The gradient of a convolution with respect to its weight: for
     each kernel offset, the windows of the input times the output
     gradient, summed over the batch and the window positions."""
@@ -339,7 +340,7 @@ def _conv_weight_grad(ctx: UOp, ret: UOp) raises -> UOp:
     return sums.reshape(ws).cast(w.dtype()).uop()
 
 
-def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
+def _input_grads(ctx: UOp, ret: UOp) raises TensorError -> List[Optional[UOp]]:
     """The gradients with respect to the inputs of `ret`, given the
     gradient `ctx` with respect to `ret`; `None` where there is none."""
     var out = List[Optional[UOp]]()
@@ -347,7 +348,9 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
     if is_marker(op) and graph()[].nodes[ret.id].s1 < 0:
         # `realize` drops a marker's inputs before it computes what depends
         # on it, and an error then stopped it.
-        raise Error("computing this value failed: it has no gradient")
+        raise TensorError(
+            .lost, "computing this value failed: it has no gradient"
+        )
     match op:
         case == OP_RESHAPE:
             out.append(ctx.reshape(ret.src(0).shape()))
@@ -503,7 +506,7 @@ def _input_grads(ctx: UOp, ret: UOp) raises -> List[Optional[UOp]]:
 
 def compute_gradients(
     root: UOp, root_grad: UOp, targets: List[Int]
-) raises -> Dict[Int, UOp]:
+) raises TensorError -> Dict[Int, UOp]:
     """Differentiates `root` with respect to nodes below it.
 
     The operations it adds compute in the types of those they are for, also
@@ -519,9 +522,9 @@ def compute_gradients(
         Targets it does not depend on are absent.
 
     Raises:
-        Error: If `root_grad` does not fit an operation that uses it (its shape,
-            element type, or device), or computing a value `root` depends on
-            failed before, which loses what its gradient needs.
+        TensorError: If `root_grad` does not fit an operation that uses it (its
+            shape, element type, or device), or computing a value `root` depends
+            on failed before, which loses what its gradient needs.
     """
     var g = graph()
     var autocast = g[].autocast
@@ -534,7 +537,7 @@ def compute_gradients(
 
 def _compute_gradients(
     root: UOp, root_grad: UOp, targets: List[Int]
-) raises -> Dict[Int, UOp]:
+) raises TensorError -> Dict[Int, UOp]:
     var g = graph()
     var order = g[].toposort([root.id])
     var n = len(order)
@@ -565,9 +568,10 @@ def _compute_gradients(
     for ii in range(n):
         var i = n - 1 - ii
         var node = order[i]
-        if not need[i] or node not in grads:
+        if not need[i]:
             continue
-        var ctx = grads[node]
+        guard case .some(ctx) = grads.get(node) else:
+            continue
         var ret = UOp(id=node)
         var gs = _input_grads(ctx, ret)
         for j in range(len(gs)):
@@ -576,12 +580,12 @@ def _compute_gradients(
             var s = ret.src(j)
             if not need[index.get(s.id, 0)]:
                 continue
-            if s.id in grads:
-                grads[s.id] = grads[s.id].alu2(OP_ADD, grad)
+            if case .some(sum) = grads.get(s.id):
+                grads[s.id] = sum.alu2(OP_ADD, grad)
             else:
                 grads[s.id] = grad
     var result = Dict[Int, UOp]()
     for t in targets:
-        if t in grads:
-            result[t] = grads[t]
+        if case .some(grad) = grads.get(t):
+            result[t] = grad
     return result^

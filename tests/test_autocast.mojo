@@ -4,6 +4,7 @@ with it. On the CPU, and on the GPU if there is one."""
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad import DT, Tensor, autocast
+from minigrad import TensorError
 from minigrad.device import Device
 from minigrad.graph import graph
 from minigrad.nn import BatchNorm, Conv2d, LayerNorm, Linear, SGD
@@ -114,7 +115,7 @@ def test_nesting() raises:
             pass
         _type(x @ x, DT.float16, "after an error")
     _type(x @ x, FULL, "after")
-    with assert_raises(contains="not to a 16-bit float"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .dtype):
         with autocast(DT.float32):
             pass
 

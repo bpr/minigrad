@@ -15,7 +15,9 @@ everything else as a letter. That agrees with tiktoken on English text
 and most Latin-script text, and may split rare scripts differently.
 """
 
+from minigrad.errors import TensorError
 from minigrad.json import JsonCursor, _append_utf8
+
 
 comptime _OTHER = 0
 comptime _LETTER = 1
@@ -146,7 +148,9 @@ struct BPETokenizer(Movable):
     comptime EOT = 50256
     """The id of `<|endoftext|>`."""
 
-    def __init__(out self, vocab_path: String, merges_path: String) raises:
+    def __init__(
+        out self, vocab_path: String, merges_path: String
+    ) raises TensorError:
         """Reads the vocabulary and the merges.
 
         Args:
@@ -156,7 +160,7 @@ struct BPETokenizer(Movable):
                 order, after a `#version` line.
 
         Raises:
-            Error: If a file cannot be read, the vocabulary is not such an
+            TensorError: If a file cannot be read, the vocabulary is not such an
                 object or has no token for some byte, or a merge's tokens or
                 its result are not in the vocabulary.
         """
@@ -211,7 +215,9 @@ struct BPETokenizer(Movable):
             var key = String(unsafe_from_utf8=Span(s))
             self.byte_token[b] = vocab.get(key, -1)
             if self.byte_token[b] < 0:
-                raise Error(t"{vocab_path}: no token for byte {b}")
+                raise TensorError(
+                    .format, t"{vocab_path}: no token for byte {b}"
+                )
 
         self.merge_rank = Dict[Int, Int]()
         self.merge_token = Dict[Int, Int]()
@@ -231,8 +237,9 @@ struct BPETokenizer(Movable):
             var ib = vocab.get(b, -1)
             var im = vocab.get(a + b, -1)
             if ia < 0 or ib < 0 or im < 0:
-                raise Error(
-                    t"{merges_path}: merge '{a} {b}' not in the vocabulary"
+                raise TensorError(
+                    .format,
+                    t"{merges_path}: merge '{a} {b}' not in the vocabulary",
                 )
             var key = ia * 65536 + ib
             if key not in self.merge_rank:

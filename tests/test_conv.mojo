@@ -2,6 +2,7 @@
 
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
+from minigrad import TensorError
 from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.nn import BatchNorm, Conv2d
@@ -9,7 +10,7 @@ from minigrad.tensor import Tensor
 from helpers import assert_close, assert_shape
 
 
-def _seq(shape: List[Int], dtype: DT = DT.float32) -> Tensor:
+def _seq(shape: List[Int], dtype: DT = DT.float32) raises -> Tensor:
     """Distinct, non-monotone values."""
     var n = 1
     for s in shape:
@@ -446,10 +447,23 @@ def test_gradient_after_an_error() raises:
     var w = Tensor.randn(1, 1, 3, 3).realize()
     var index = Tensor.from_list([99], [1, 1], DT.int32)
     var loss = x.conv2d(w).reshape(1, 4).gather(1, index).sum()
-    with assert_raises(contains="index 99 out of range"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .index):
         _ = loss.item()
-    with assert_raises(contains="does not depend on a target"):
+    with assert_raises(check=lambda (e: TensorError): e.kind == .state):
         _ = loss.gradient([w])[0].tolist()
+
+
+def test_avg_pool_of_narrow_types() raises:
+    """The sum of a window may be more than the type holds."""
+    for dt in [DT.uint8, DT.int8, DT.bool]:
+        var v = 1.0 if dt.is_bool() else 100.0
+        var x = Tensor.full([1, 1, 4, 4], v, dt).contiguous().realize()
+        var y = x.avg_pool2d(4)
+        assert_equal(y.dtype(), DT.float32)
+        assert_close(y, [v])
+    var big = Tensor.full([1, 1, 2, 2], 60000, DT.float16).contiguous()
+    assert_equal(big.avg_pool2d(2).dtype(), DT.float16)
+    assert_close(big.realize().avg_pool2d(2), [60000])
 
 
 def main() raises:

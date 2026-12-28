@@ -1,12 +1,16 @@
 """Layers and optimizers: small problems with known answers."""
 
-from std.testing import TestSuite, assert_equal, assert_true
+from std.os.path import exists
+from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
+from minigrad import TensorError
+from minigrad.datasets import Mnist
 from minigrad.dtype import DT
 from minigrad.graph import graph
 from minigrad.nn import (
     Adam,
     AdamW,
+    BatchNorm,
     LayerNorm,
     Linear,
     SGD,
@@ -212,6 +216,42 @@ def test_layernorm_layer() raises:
     var y = ln(Tensor.from_list(d, [2, 3]))
     assert_close(y.mean(1), [0, 0], 1e-5)
     assert_close((y * y).mean(1), [1, 1], 1e-3)
+
+
+def test_batchnorm_float64() raises:
+    """The running estimates stay in their own type."""
+    var d: List[Float64] = [1, 2, 3, 4, 5, 9]
+    var single = BatchNorm(2)
+    var double = BatchNorm(2)
+    Tensor.train()
+    try:
+        var a = single(Tensor.from_list(d, [3, 2])).realize()
+        var b = double(Tensor.from_list(d, [3, 2], DT.float64)).realize()
+        assert_equal(b.dtype(), DT.float64)
+        assert_close(b, a.tolist())
+    finally:
+        Tensor.train(False)
+    assert_equal(double.running_mean.dtype(), DT.float32)
+    assert_close(double.running_mean, single.running_mean.tolist())
+    assert_close(double.running_var, single.running_var.tolist())
+
+
+def test_quantize_checks_the_axis() raises:
+    with assert_raises(check=lambda (e: TensorError): e.kind == .index):
+        _ = quantize_int8(Tensor.ones(2, 2), 2)
+
+
+def test_mnist_checks_indices() raises:
+    if not exists("data/mnist/t10k-labels-idx1-ubyte"):
+        print("skipped: run examples/get_mnist.sh for data/mnist")
+        return
+    var data = Mnist()
+    assert_equal(data.test_batch([0, data.num_test() - 1]).y.shape(), [2])
+    for i in [-1, data.num_test()]:
+        with assert_raises(check=lambda (e: TensorError): e.kind == .index):
+            _ = data.test_batch([0, i])
+    with assert_raises(check=lambda (e: TensorError): e.kind == .index):
+        _ = data.train_batch([data.num_train()])
 
 
 def main() raises:

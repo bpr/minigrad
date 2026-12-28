@@ -13,6 +13,7 @@ running estimates this way.
 The update rules are tinygrad's.
 """
 
+from minigrad.errors import TensorError
 from minigrad.tensor import Tensor
 
 
@@ -66,7 +67,7 @@ struct SGD(Movable):
         momentum: Float64 = 0.0,
         weight_decay: Float64 = 0.0,
         nesterov: Bool = False,
-    ) raises:
+    ) raises TensorError:
         """Turns on gradients for `params` and allocates momentum buffers.
 
         Args:
@@ -77,7 +78,7 @@ struct SGD(Movable):
             nesterov: Whether to use Nesterov momentum (defaults to false).
 
         Raises:
-            Error: If the GPU has no memory for the momentum buffers.
+            TensorError: If the GPU has no memory for the momentum buffers.
         """
         self.params = _trainable(params)
         self.buffers = _buffers(params)
@@ -95,19 +96,19 @@ struct SGD(Movable):
         for p in self.params:
             p.zero_grad()
 
-    def step(self) raises:
+    def step(self) raises TensorError:
         """Updates the parameters from their gradients and realizes them.
 
         Parameters without a gradient stay as they are.
 
         Raises:
-            Error: If a value cannot be computed (see `Tensor.realize()`), or a
-                parameter is on another device than the optimizer's state for
-                it.
+            TensorError: If a value cannot be computed (see `Tensor.realize()`),
+                or a parameter is on another device than the optimizer's state
+                for it.
         """
         self.step(List[Tensor]())
 
-    def step(self, also: List[Tensor]) raises:
+    def step(self, also: List[Tensor]) raises TensorError:
         """Updates the parameters from their gradients and realizes them, with
         other tensors.
 
@@ -117,9 +118,9 @@ struct SGD(Movable):
             also: Tensors to compute in the same schedule (the loss, typically).
 
         Raises:
-            Error: If a value cannot be computed (see `Tensor.realize()`), or a
-                parameter is on another device than the optimizer's state for
-                it.
+            TensorError: If a value cannot be computed (see `Tensor.realize()`),
+                or a parameter is on another device than the optimizer's state
+                for it.
         """
         var out = also.copy()
         for b in self.buffers:
@@ -179,7 +180,7 @@ struct Adam(Movable):
         b2: Float64 = 0.999,
         eps: Float64 = 1e-8,
         weight_decay: Float64 = 0.0,
-    ) raises:
+    ) raises TensorError:
         """Turns on gradients for `params` and allocates moment buffers.
 
         Args:
@@ -192,7 +193,7 @@ struct Adam(Movable):
                 0).
 
         Raises:
-            Error: If the GPU has no memory for the moment buffers.
+            TensorError: If the GPU has no memory for the moment buffers.
         """
         self.params = _trainable(params)
         self.buffers = _buffers(params)
@@ -218,19 +219,19 @@ struct Adam(Movable):
         for p in self.params:
             p.zero_grad()
 
-    def step(mut self) raises:
+    def step(mut self) raises TensorError:
         """Updates the parameters from their gradients and realizes them.
 
         Parameters without a gradient stay as they are.
 
         Raises:
-            Error: If a value cannot be computed (see `Tensor.realize()`), or a
-                parameter is on another device than the optimizer's state for
-                it.
+            TensorError: If a value cannot be computed (see `Tensor.realize()`),
+                or a parameter is on another device than the optimizer's state
+                for it.
         """
         self.step(List[Tensor]())
 
-    def step(mut self, also: List[Tensor]) raises:
+    def step(mut self, also: List[Tensor]) raises TensorError:
         """Updates the parameters from their gradients and realizes them, with
         other tensors.
 
@@ -240,9 +241,9 @@ struct Adam(Movable):
             also: Tensors to compute in the same schedule (the loss, typically).
 
         Raises:
-            Error: If a value cannot be computed (see `Tensor.realize()`), or a
-                parameter is on another device than the optimizer's state for
-                it.
+            TensorError: If a value cannot be computed (see `Tensor.realize()`),
+                or a parameter is on another device than the optimizer's state
+                for it.
         """
         _ = self.b1_t.assign(self.b1_t * self.b1)
         _ = self.b2_t.assign(self.b2_t * self.b2)
@@ -279,7 +280,7 @@ def AdamW(
     b2: Float64 = 0.999,
     eps: Float64 = 1e-8,
     weight_decay: Float64 = 0.01,
-) raises -> Adam:
+) raises TensorError -> Adam:
     """Creates an `Adam` whose weight decay is on by default.
 
     Args:
@@ -294,6 +295,6 @@ def AdamW(
         The optimizer.
 
     Raises:
-        Error: If the GPU has no memory for the moment buffers.
+        TensorError: If the GPU has no memory for the moment buffers.
     """
     return Adam(params, lr, b1, b2, eps, weight_decay)

@@ -152,6 +152,19 @@ class TestOps(unittest.TestCase):
         close(self, x.logsumexp(1), np.log(np.exp(a).sum(1)), 1e-5)
         self.assertEqual(Tensor([[1, 2], [3, 4]]).sum().dtype, dtypes.int32)
 
+    def test_reductions_of_integers(self):
+        for dt in ["uint8", "int8", "uint32", "int64"]:
+            low = np.iinfo(dt).min
+            a = np.array([[3, low, 7], [5, 2, 9]], dtype=dt)
+            x = Tensor(a)
+            close(self, x.min(axis=1), a.min(axis=1))
+            close(self, x.argmin(axis=1), a.argmin(axis=1))
+            close(self, x.minimum(Tensor(a[::-1].copy())), np.minimum(a, a[::-1]))
+            f = a.astype(np.float64)
+            e = np.exp(f - f.max(axis=1, keepdims=True))
+            close(self, x.softmax(), e / e.sum(axis=1, keepdims=True))
+        close(self, Tensor(np.full((1, 1, 2, 2), 200, np.uint8)).avg_pool2d(), [[[[200.0]]]])
+
 
 class TestMovement(unittest.TestCase):
     def test_shape_ops(self):

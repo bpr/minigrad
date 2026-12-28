@@ -33,9 +33,9 @@ What a replay does, and so what the function may do:
   updated during the capture (parameters, optimizer moments) keeps the
   buffer it had before; a replay computes the new value and copies it back
   there. So state must be realized before the capture, best by the step
-  itself, as optimizers do, and keep its shape and element type. A tensor that shares its memory, like a `detach` made
-  before, sees the new values. An input may be updated too: a replay
-  updates the tensor it is given.
+  itself, as optimizers do, and keep its shape and element type. A tensor
+  that shares its memory, like a `detach` made before, sees the new values.
+  An input may be updated too: a replay updates the tensor it is given.
 - **Outputs** are tensors on the capture's output buffers: the next call
   overwrites them. Read or copy them before calling again.
 - The function must not read values on the host (`item`, `tolist`), or call
@@ -48,6 +48,7 @@ from std.time import perf_counter_ns
 
 from minigrad.device import Device
 from minigrad.dtype import DT
+from minigrad.errors import TensorError, TensorErrorKind, _from_caller
 from minigrad.graph import OP_BUFFER, graph
 from minigrad.runtime.kernel import (
     JitStep,
@@ -84,7 +85,7 @@ struct _State(Copyable):
         self.shape = after.shape()
         self.dtype = after.dtype()
 
-    def store(self, inputs: List[Tensor]) raises:
+    def store(self, inputs: List[Tensor]) raises TensorError:
         """Gives the tensor its new value, once the tape has run.
 
         Args:
@@ -159,9 +160,55 @@ struct MiniJit(Movable):
             g[].unhold(b)
 
     def __call__[
-        F: def(List[Tensor]) raises -> List[Tensor]
-    ](mut self, f: F, inputs: List[Tensor]) raises -> List[Tensor]:
+        E: Deinitable & Movable & Writable,
+        F: def(List[Tensor]) raises E -> List[Tensor],
+        //,
+    ](mut self, f: F, inputs: List[Tensor]) raises TensorError -> List[Tensor]:
         """Runs, captures, or replays `f` on `inputs`.
+
+        Parameters:
+            E: The type of `f`'s errors.
+            F: The function's type.
+
+        Args:
+            f: The step function. Pass the same one on every call.
+            inputs: Its tensor inputs.
+
+        Returns:
+            Its outputs, realized.
+
+        Raises:
+            TensorError: If `f` raises (of kind `external`, with the same
+                message, unless `f` raises a `TensorError`) or a kernel fails,
+                if a replay's inputs differ in number, shape, type, or device
+                from the capture's, or if `f` does something that cannot be
+                captured.
+        """
+        # Counted when they return: one that raises is made again.
+        var out: List[Tensor]
+        if self.captured:
+            out = self.replay(inputs)
+        elif self.calls > 0:
+            self.begin_capture(inputs)
+            try:
+                out = f(inputs)
+            except e:
+                self.abort_capture()
+                raise _from_caller(e^)
+            out = self.end_capture(out)
+        else:
+            try:
+                out = f(inputs)
+            except e:
+                raise _from_caller(e^)
+            Tensor.realize_all(out)
+        self.calls += 1
+        return out^
+
+    def __call__[
+        F: def(List[Tensor]) -> List[Tensor], //
+    ](mut self, f: F, inputs: List[Tensor]) raises TensorError -> List[Tensor]:
+        """Runs, captures, or replays `f`, which does not raise, on `inputs`.
 
         Parameters:
             F: The function's type.
@@ -174,35 +221,15 @@ struct MiniJit(Movable):
             Its outputs, realized.
 
         Raises:
-            Error: If `f` does or a kernel fails, if a replay's inputs differ in
-                number, shape, type, or device from the capture's, or if `f`
-                does something that cannot be captured.
+            TensorError: As for a function that raises.
         """
-        # Counted when they return: one that raises is made again.
-        var out: List[Tensor]
-        if self.captured:
-            out = self.replay(inputs)
-        elif self.calls > 0:
-            out = self._capture(f, inputs)
-        else:
-            out = f(inputs)
-            Tensor.realize_all(out)
-        self.calls += 1
-        return out^
 
-    def _capture[
-        F: def(List[Tensor]) raises -> List[Tensor]
-    ](mut self, f: F, inputs: List[Tensor]) raises -> List[Tensor]:
-        self.begin_capture(inputs)
-        var out: List[Tensor]
-        try:
-            out = f(inputs)
-        except e:
-            self.abort_capture()
-            raise e^
-        return self.end_capture(out)
+        def step(xs: List[Tensor]) raises TensorError {imm} -> List[Tensor]:
+            return f(xs)
 
-    def begin_capture(mut self, inputs: List[Tensor]) raises:
+        return self(step, inputs)
+
+    def begin_capture(mut self, inputs: List[Tensor]) raises TensorError:
         """Starts recording a step on `inputs`: what `__call__` does on
         its second call, for callers that run the step themselves (the
         Python bindings). End with `end_capture`, or `abort_capture` if
@@ -212,11 +239,14 @@ struct MiniJit(Movable):
             inputs: The step's inputs. Each is realized in its own memory.
 
         Raises:
-            Error: If realizing an input fails, or another capture is going on.
+            TensorError: If realizing an input fails, or another capture is
+                going on.
         """
         var rt = runtime()
         if rt[].recording:
-            raise Error("MiniJit: a capture inside the capture of another step")
+            raise TensorError(
+                .state, "MiniJit: a capture inside the capture of another step"
+            )
         self._forget()
         try:
             for x in inputs:
@@ -258,7 +288,9 @@ struct MiniJit(Movable):
         self.out_dtypes.clear()
         self.state.clear()
 
-    def end_capture(mut self, outputs: List[Tensor]) raises -> List[Tensor]:
+    def end_capture(
+        mut self, outputs: List[Tensor]
+    ) raises TensorError -> List[Tensor]:
         """Finishes the recording begun by `begin_capture`.
 
         Args:
@@ -268,14 +300,16 @@ struct MiniJit(Movable):
             The outputs, realized.
 
         Raises:
-            Error: If no recording was begun, realizing the outputs or the
+            TensorError: If no recording was begun, realizing the outputs or the
                 tensors updated in the step fails, or one of the latter was not
                 realized before the step, shares its memory with another or with
                 an input, or changes its shape or element type. The recording is
                 dropped then.
         """
         if not self.recording:
-            raise Error("MiniJit: end_capture() without begin_capture()")
+            raise TensorError(
+                .state, "MiniJit: end_capture() without begin_capture()"
+            )
         var out: List[Tensor]
         try:
             out = self._finish(outputs)
@@ -286,7 +320,9 @@ struct MiniJit(Movable):
         self.captured = True
         return out^
 
-    def _finish(mut self, outputs: List[Tensor]) raises -> List[Tensor]:
+    def _finish(
+        mut self, outputs: List[Tensor]
+    ) raises TensorError -> List[Tensor]:
         """Completes the tape and takes it from the runtime."""
         var rt = runtime()
         var st = jit_state()
@@ -358,7 +394,7 @@ struct MiniJit(Movable):
 
     def _state_buffer(
         self, i: Int, input: Int, others: List[Int]
-    ) raises -> Int:
+    ) raises TensorError -> Int:
         """The buffer that the `i`-th tensor updated in the step had before
         it, checked to be one that a replay can write."""
         var st = jit_state()
@@ -371,26 +407,36 @@ struct MiniJit(Movable):
             if s.kind == STEP_KERNEL and s.out == buffer:
                 unrealized = True
         if unrealized:
-            raise Error(
-                "MiniJit: a tensor updated in the step must be realized before"
-                " the capture, in memory of its own: call realize() on it in"
-                " the step"
+            raise TensorError(
+                .state,
+                (
+                    "MiniJit: a tensor updated in the step must be realized"
+                    " before the capture, in memory of its own: call realize()"
+                    " on it in the step"
+                ),
             )
         if input >= 0:
             return buffer
         if buffer in others or buffer in self.inputs:
-            raise Error(
-                "MiniJit: a tensor updated in the step shares its memory with"
-                " an input or another such tensor; give it a copy of its own"
+            raise TensorError(
+                .state,
+                (
+                    "MiniJit: a tensor updated in the step shares its memory"
+                    " with an input or another such tensor; give it a copy of"
+                    " its own"
+                ),
             )
         if t.shape() != old.shape() or t.dtype() != old.dtype():
-            raise Error(
-                t"MiniJit: a tensor updated in the step changes from"
-                t" {old.dtype()} {old.shape()} to {t.dtype()} {t.shape()}"
+            raise TensorError(
+                .state,
+                (
+                    t"MiniJit: a tensor updated in the step changes from"
+                    t" {old.dtype()} {old.shape()} to {t.dtype()} {t.shape()}"
+                ),
             )
         return buffer
 
-    def _settled(self, u: UOp, before: List[Int]) raises -> UOp:
+    def _settled(self, u: UOp, before: List[Int]) raises TensorError -> UOp:
         """`u`, or a copy of it if its buffer is one of `before` or an
         input's."""
         if _buffer(u) not in before and _buffer(u) not in self.inputs:
@@ -399,7 +445,7 @@ struct MiniJit(Movable):
         realize([copy])
         return copy
 
-    def replay(self, inputs: List[Tensor]) raises -> List[Tensor]:
+    def replay(self, inputs: List[Tensor]) raises TensorError -> List[Tensor]:
         """Runs the recorded step on `inputs`: what `__call__` does from
         its third call on.
 
@@ -410,21 +456,27 @@ struct MiniJit(Movable):
             The outputs, on the capture's output buffers.
 
         Raises:
-            Error: If nothing was captured, another step's capture is going on
-                (it would miss what this one does), the inputs differ in number,
-                shape, type, or device from the capture's, or a kernel or an
-                eager operation fails (an index out of range, for example).
+            TensorError: If nothing was captured, another step's capture is
+                going on (it would miss what this one does), the inputs differ
+                in number, shape, type, or device from the capture's, or a
+                kernel or an eager operation fails (an index out of range, for
+                example).
         """
         var g = graph()
         var rt = runtime()
         if not self.captured:
-            raise Error("MiniJit: nothing was captured to replay")
+            raise TensorError(.state, "MiniJit: nothing was captured to replay")
         if rt[].recording:
-            raise Error("MiniJit: a replay inside the capture of another step")
+            raise TensorError(
+                .state, "MiniJit: a replay inside the capture of another step"
+            )
         if len(inputs) != len(self.inputs):
-            raise Error(
-                t"MiniJit: {len(inputs)} inputs, captured with"
-                t" {len(self.inputs)}"
+            raise TensorError(
+                .shape,
+                (
+                    t"MiniJit: {len(inputs)} inputs, captured with"
+                    t" {len(self.inputs)}"
+                ),
             )
         var now = Dict[Int, Int]()
         for i in range(len(inputs)):
@@ -432,15 +484,22 @@ struct MiniJit(Movable):
                 inputs[i].shape() != self.in_shapes[i]
                 or inputs[i].dtype() != self.in_dtypes[i]
             ):
-                raise Error(
-                    t"MiniJit: input {i} is {inputs[i].dtype()}"
-                    t" {inputs[i].shape()}, captured as {self.in_dtypes[i]}"
-                    t" {self.in_shapes[i]}"
+                var same_type = inputs[i].dtype() == self.in_dtypes[i]
+                raise TensorError(
+                    TensorErrorKind.shape if same_type else TensorErrorKind.dtype,
+                    (
+                        t"MiniJit: input {i} is {inputs[i].dtype()}"
+                        t" {inputs[i].shape()}, captured as {self.in_dtypes[i]}"
+                        t" {self.in_shapes[i]}"
+                    ),
                 )
             if inputs[i].device() != self.in_devices[i]:
-                raise Error(
-                    t"MiniJit: input {i} is on {inputs[i].device()}, captured"
-                    t" on {self.in_devices[i]}"
+                raise TensorError(
+                    .device,
+                    (
+                        t"MiniJit: input {i} is on {inputs[i].device()},"
+                        t" captured on {self.in_devices[i]}"
+                    ),
                 )
             now[self.inputs[i]] = _buffer_of(inputs[i])
         var bufs = List[Int]()
@@ -507,7 +566,7 @@ def _buffer(u: UOp) -> Int:
     return graph()[].nodes[u.id].arg[0]
 
 
-def _buffer_of(t: Tensor) raises -> Int:
+def _buffer_of(t: Tensor) raises TensorError -> Int:
     """The buffer holding `t`, realizing it in its own memory if need be.
     A view is copied, and `t` is pointed at the copy, so the step and
     later replays read the buffer the capture recorded."""
@@ -517,7 +576,7 @@ def _buffer_of(t: Tensor) raises -> Int:
     return _buffer(u)
 
 
-def _copy_buffer(src: Int, dst: Int) raises:
+def _copy_buffer(src: Int, dst: Int) raises TensorError:
     var g = graph()
     g[].copy_buffer(
         src, dst, min(g[].buffers[src].nbytes, g[].buffers[dst].nbytes)

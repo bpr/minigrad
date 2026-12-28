@@ -6,6 +6,8 @@ they expect (`string()`, `int()`, `expect("{")`) or skip one
 (`skip_value()`). There is no document tree.
 """
 
+from minigrad.errors import JsonError
+
 
 struct JsonCursor(Movable):
     """A position in a JSON text."""
@@ -24,8 +26,8 @@ struct JsonCursor(Movable):
         self.data = data^
         self.pos = 0
 
-    def _fail(self, what: String) raises:
-        raise Error(t"JSON: {what} at byte {self.pos}")
+    def _fail(self, what: String) raises JsonError:
+        raise JsonError(what, self.pos)
 
     def ws(mut self):
         """Skips whitespace."""
@@ -61,27 +63,28 @@ struct JsonCursor(Movable):
             return True
         return False
 
-    def expect(mut self, c: StaticString) raises:
+    def expect(mut self, c: StaticString) raises JsonError:
         """Consumes the one-byte token `c`, which must come next.
 
         Args:
             c: The token, of one byte.
 
         Raises:
-            Error: If something else comes next, or the text ends.
+            JsonError: If something else comes next, or the text ends.
         """
         if not self.accept(c):
             self._fail(String(t"expected '{c}'"))
 
-    def string(mut self) raises -> String:
+    def string(mut self) raises JsonError -> String:
         """Reads a string, decoding escapes into UTF-8.
 
         Returns:
             The string, without its quotes.
 
         Raises:
-            Error: If no string comes next, the text ends inside it, or a
-                Unicode escape in it does not have four hexadecimal digits.
+            JsonError: If no string comes next, the text ends inside it, or a
+                Unicode escape in it does not have four hexadecimal digits, or
+                is half of a surrogate pair without the other.
         """
         self.expect('"')
         var out = List[UInt8]()
@@ -103,15 +106,21 @@ struct JsonCursor(Movable):
                 case 117:  # u
                     var cp = self._hex4()
                     if cp >= 0xD800 and cp < 0xDC00:
-                        # A surrogate pair.
+                        # The first of a surrogate pair: `\u` and the second
+                        # must follow.
                         if (
-                            self.pos + 1 < len(self.data)
-                            and self.data[self.pos] == 92
-                            and self.data[self.pos + 1] == 117
+                            self.pos + 1 >= len(self.data)
+                            or self.data[self.pos] != 92
+                            or self.data[self.pos + 1] != 117
                         ):
-                            self.pos += 2
-                            var lo = self._hex4()
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            self._fail("lone surrogate")
+                        self.pos += 2
+                        var lo = self._hex4()
+                        if lo < 0xDC00 or lo > 0xDFFF:
+                            self._fail("lone surrogate")
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    elif cp >= 0xDC00 and cp <= 0xDFFF:
+                        self._fail("lone surrogate")
                     _append_utf8(out, cp)
                 case 110:  # n
                     out.append(10)
@@ -127,7 +136,7 @@ struct JsonCursor(Movable):
                     out.append(e)
         return String(unsafe_from_utf8=Span(out))
 
-    def _hex4(mut self) raises -> Int:
+    def _hex4(mut self) raises JsonError -> Int:
         if self.pos + 4 > len(self.data):
             self._fail("truncated \\u escape")
         var v = 0
@@ -147,14 +156,15 @@ struct JsonCursor(Movable):
             v = v * 16 + d
         return v
 
-    def int(mut self) raises -> Int:
+    def int(mut self) raises JsonError -> Int:
         """Reads an integer.
 
         Returns:
             The value. A fraction or an exponent is left unread.
 
         Raises:
-            Error: If no integer comes next.
+            JsonError: If no integer comes next, or its magnitude does not fit
+                in an `Int`.
         """
         self.ws()
         var neg = False
@@ -167,20 +177,22 @@ struct JsonCursor(Movable):
             var c = Int(self.data[self.pos])
             if c < 48 or c > 57:
                 break
+            if v > (Int.max - (c - 48)) // 10:
+                self._fail("integer too large")
             v = v * 10 + (c - 48)
             self.pos += 1
         if self.pos == start:
             self._fail("expected an integer")
         return -v if neg else v
 
-    def int_list(mut self) raises -> List[Int]:
+    def int_list(mut self) raises JsonError -> List[Int]:
         """Reads an array of integers.
 
         Returns:
             The integers, in order.
 
         Raises:
-            Error: If something else comes next, or the text ends inside it.
+            JsonError: If something else comes next, or the text ends inside it.
         """
         var out = List[Int]()
         self.expect("[")
@@ -192,14 +204,14 @@ struct JsonCursor(Movable):
                 return out^
             self.expect(",")
 
-    def skip_value(mut self) raises:
+    def skip_value(mut self) raises JsonError:
         """Skips one value of any kind.
 
         Numbers and names (`true`, `null`) are not checked.
 
         Raises:
-            Error: If no value comes next, or a string, an array, or an object
-                is malformed.
+            JsonError: If no value comes next, or a string, an array, or an
+                object is malformed.
         """
         var c = self.peek()
         if c == 34:

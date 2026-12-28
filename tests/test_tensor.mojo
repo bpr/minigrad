@@ -1,13 +1,20 @@
 """Tensor operations against hand-computed values."""
 
-from std.testing import TestSuite, assert_equal, assert_false, assert_true
+from std.testing import (
+    TestSuite,
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+)
 
+from minigrad import TensorError
 from minigrad.dtype import DT
 from minigrad.tensor import Tensor
 from helpers import assert_close, assert_shape
 
 
-def _m23() -> Tensor:
+def _m23() raises -> Tensor:
     """[[0, 1, 2], [3, 4, 5]]"""
     var data: List[Float64] = [0, 1, 2, 3, 4, 5]
     return Tensor.from_list(data, [2, 3])
@@ -258,6 +265,207 @@ def test_half_storage() raises:
 def test_round() raises:
     var d: List[Float64] = [-2.5, -1.5, -0.5, 0.4, 0.5, 1.5, 2.5, 2.6, -2.6]
     assert_close(Tensor(d).round(), [-2, -2, 0, 0, 0, 2, 2, 3, -3])
+
+
+def _floats(d: List[Float64]) -> Tensor:
+    return Tensor(d)
+
+
+def _ints(d: List[Int]) -> Tensor:
+    return Tensor(d)
+
+
+def _integers() -> List[DT]:
+    return [
+        DT.int8,
+        DT.uint8,
+        DT.int16,
+        DT.uint16,
+        DT.int32,
+        DT.uint32,
+        DT.int64,
+        DT.uint64,
+    ]
+
+
+def test_minimum_of_integers() raises:
+    """0 of an unsigned type and the least value of a signed one, neither of
+    which has a negative, are the smallest all the same."""
+    for dt in _integers():
+        var least = 0.0 if dt.is_unsigned() else -(
+            2.0 ** Float64(8 * dt.itemsize() - 1)
+        )
+        var x = Tensor.from_list([3, least, 7, 5, 2, 9], [2, 3], dt)
+        assert_equal(x.min().dtype(), dt)
+        assert_close(x.min(), [least])
+        assert_close(x.min(1), [least, 2])
+        assert_close(x.min(0, keepdim=True), [3, least, 7])
+        assert_close(x.argmin(1), [1, 1])
+        assert_close(x.argmin(0), [0, 0, 0])
+        var y = Tensor.from_list([4, 4, 4], [3], dt)
+        assert_close(x.minimum(y), [3, least, 4, 4, 2, 4])
+        assert_close(y.minimum(x), [3, least, 4, 4, 2, 4])
+        # Of constants, which are folded.
+        var c = Tensor.full([2], least, dt).minimum(Tensor.full([2], 5, dt))
+        assert_close(c, [least, least])
+        assert_close(Tensor.full([4], least, dt).min(), [least])
+    # Types that are promoted, `bool`, and floats.
+    var small = Tensor.from_list([0, 200], [2], DT.uint8)
+    var signed = Tensor.from_list([-1, 100], [2], DT.int8)
+    assert_equal(small.minimum(signed).dtype(), DT.int16)
+    assert_close(small.minimum(signed), [-1, 100])
+    var flags = Tensor.from_list([1, 0, 1, 1], [2, 2], DT.bool)
+    assert_close(flags.min(1), [0, 1])
+    assert_close(flags.minimum(Tensor.from_list([5, -5], [2])), [1, -5, 1, -5])
+    assert_close(flags.argmin(1), [1, 0])
+    assert_close(_floats([2.0, -3.0, 1.0]).min(), [-3])
+
+
+def test_softmax_of_integers() raises:
+    """Differences from the maximum do not overflow the elements' type."""
+    var expect = _floats([0.0, 1.0, 3.0, 2.0])
+    var soft = expect.softmax().tolist()
+    var logs = expect.log_softmax().tolist()
+    for dt in _integers():
+        var x = Tensor.from_list([0, 1, 3, 2], [4], dt)
+        assert_equal(x.softmax().dtype(), DT.float32)
+        assert_close(x.softmax(), soft)
+        assert_close(x.log_softmax(), logs)
+        assert_close(x.logsumexp(), expect.logsumexp().tolist())
+    # The whole range of a signed type is more than its largest value.
+    var wide = Tensor.from_list([-128, 127], [2], DT.int8)
+    assert_close(wide.softmax(), [0, 1])
+    assert_close(wide.log_softmax(), [-255, 0])
+    # Large integers next to each other, which `float32` cannot tell apart.
+    var big = 2.0**31 - 1.0
+    var near = Tensor.from_list([big - 1.0, big], [2], DT.int32)
+    assert_close(near.softmax(), _floats([0.0, 1.0]).softmax().tolist())
+    var flags = Tensor.from_list([1, 0], [2], DT.bool)
+    assert_close(flags.softmax(), _floats([1.0, 0.0]).softmax().tolist())
+
+
+def test_sigmoid_of_integers() raises:
+    var expect = _floats([0.0, 1.0, 2.0])
+    for dt in _integers():
+        var x = Tensor.from_list([0, 1, 2], [3], dt)
+        assert_close(x.sigmoid(), expect.sigmoid().tolist())
+        assert_close(x.silu(), expect.silu().tolist())
+    var flags = Tensor.from_list([1, 0], [2], DT.bool)
+    assert_close(flags.sigmoid(), _floats([1.0, 0.0]).sigmoid().tolist())
+
+
+def test_integer_constants_are_exact() raises:
+    """Folded as integers: past 2**53 a `Float64` skips some."""
+    var big = Tensor.full([2], 2.0**53, DT.int64)
+    var one = Tensor.full([2], 1, DT.int64)
+    var next = big + one
+    assert_close(next.eq(big), [0, 0])
+    assert_close(big.lt(next), [1, 1])
+    assert_close((next - big).float(), [1, 1])
+    assert_close((next * one).reshape(1, 2).sum() - big.sum(), [2])
+    assert_close((-next + big).float(), [-1, -1])
+    # They wrap around as computed ones do.
+    for dt in _integers():
+        var bits = 8 * dt.itemsize()
+        var most = 2.0 ** Float64(bits if dt.is_unsigned() else bits - 1)
+        # A power of 2 that a `Float64` holds, doubled until it is gone.
+        var half = Tensor.full([2], most / 2.0, dt)
+        var stored = Tensor.from_list([most / 2.0, most / 2.0], [2], dt)
+        assert_close(half + half, (stored + stored).tolist())
+        assert_close((half + half).eq(stored + stored), [1, 1])
+        var minus = Tensor.full([2], -1, dt)
+        var largest = 1.0 if dt.is_unsigned() else 0.0
+        assert_close(minus.maximum(half).eq(minus), [largest, largest])
+    assert_close(Tensor.full([1], 300, DT.uint8), [44])
+    assert_close(Tensor.full([1], 300, DT.uint8).float(), [44])
+    assert_close(Tensor.full([1], 200, DT.int8).cast(DT.int32), [-56])
+    assert_close(Tensor.full([1], 2.0**63, DT.uint64).float(), [2.0**63])
+
+
+def test_constants_convert_as_elements() raises:
+    var half = Tensor.full([2], 0.5)
+    assert_close(half.bool(), [1, 1])
+    assert_close(half.cast(DT.int32), [0, 0])
+    assert_close(Tensor.full([1], -0.5).bool(), [1])
+    assert_close(Tensor.zeros(1).bool(), [0])
+    assert_close(half.logical_and(half), [1, 1])
+    for dt in [DT.float16, DT.bfloat16]:
+        var stored = Tensor.from_list([0.1], [1], dt)
+        assert_close(Tensor.full([1], 0.1, dt).float(), stored.tolist(), 1e-9)
+
+
+def test_logical_broadcast() raises:
+    var x = Tensor.from_list([0, 1, 2, 0, 0, 3], [2, 3])
+    var row = Tensor.from_list([1, 0, 1], [3], DT.int32)
+    assert_close(x.logical_and(row), [0, 0, 1, 0, 0, 1])
+    assert_close(row.logical_and(x), [0, 0, 1, 0, 0, 1])
+    assert_close(x.logical_or(row), [1, 1, 1, 1, 0, 1])
+    assert_equal(x.logical_or(row).dtype(), DT.bool)
+
+
+def test_sign() raises:
+    var flags = Tensor.from_list([1, 0], [2], DT.bool)
+    assert_equal(flags.sign().dtype(), DT.bool)
+    assert_close(flags.sign(), [1, 0])
+    assert_close(_floats([-2.5, 0.0, 3.0]).sign(), [-1, 0, 1])
+    assert_close(Tensor.from_list([0, 200], [2], DT.uint8).sign(), [0, 1])
+
+
+def test_cat_checks_shapes() raises:
+    var x = _m23()
+    assert_close(
+        Tensor.cat([x, Tensor.ones(1, 3)]), [0, 1, 2, 3, 4, 5, 1, 1, 1]
+    )
+    with assert_raises(check=lambda (e: TensorError): e.kind == .shape):
+        _ = Tensor.cat([x, Tensor.ones(1, 1)])
+    with assert_raises(check=lambda (e: TensorError): e.kind == .shape):
+        _ = Tensor.cat([x, Tensor.ones(3)])
+    with assert_raises(check=lambda (e: TensorError): e.kind == .shape):
+        _ = Tensor.stack([x, Tensor.ones(2, 1)])
+
+
+def test_dropout() raises:
+    var x = _m23().requires_grad_()
+    Tensor.train()
+    try:
+        var y = x.dropout(1.0)
+        y.sum().backward()
+        assert_close(x.grad(), [0, 0, 0, 0, 0, 0])
+        assert_close(y, [0, 0, 0, 0, 0, 0])
+        for p in [-0.1, 1.5]:
+            with assert_raises(check=lambda (e: TensorError): e.kind == .value):
+                _ = x.dropout(p)
+        for v in Tensor.ones(100).dropout(0.75).tolist():
+            assert_true(v == 0.0 or v == 4.0)
+    finally:
+        Tensor.train(False)
+    assert_close(x.dropout(1.0), [0, 1, 2, 3, 4, 5])
+
+
+def test_from_list_checks_the_number() raises:
+    with assert_raises(check=lambda (e: TensorError): e.kind == .shape):
+        _ = Tensor.from_list([1, 2, 3], [2, 2])
+    with assert_raises(check=lambda (e: TensorError): e.kind == .shape):
+        _ = Tensor.from_list([1, 2, 3], [2])
+    with assert_raises(check=lambda (e: TensorError): e.kind == .shape):
+        _ = Tensor.from_list([1, 2], [-1, -2])
+    assert_shape(Tensor.from_list(List[Float64](), [0, 3]), [0, 3])
+
+
+def test_put_rows_of_itself() raises:
+    """Rows are read before any of them is overwritten."""
+    var t = _m23()
+    t.put_rows_(_ints([1, 0]), t)
+    assert_close(t, [3, 4, 5, 0, 1, 2])
+    # The indices are the tensor too.
+    var order = _ints([2, 0, 1])
+    order.put_rows_(order, _ints([5, 6, 7]))
+    assert_close(order, [6, 7, 5])
+    order = _ints([1, 2, 0])
+    order.put_rows_(order, order)
+    assert_close(order, [0, 1, 2])
+    t.write_(0, 0, t)
+    assert_close(t, [3, 4, 5, 0, 1, 2])
 
 
 def main() raises:

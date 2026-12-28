@@ -22,7 +22,9 @@ position 1, which the next prompt admitted to that slot overwrites.
 """
 
 from std.collections import Deque
+from std.os import abort
 
+from minigrad.errors import TensorError
 from minigrad.llm.bpe import BPETokenizer
 from minigrad.llm.gpt2 import GPT2, sample
 
@@ -84,28 +86,45 @@ struct Batcher(Movable):
         self.slot_request = List[Int](length=slots, fill=-1)
         self.slot_pos = List[Int](length=slots, fill=0)
 
-    def submit(mut self, prompt: List[Int], max_new_tokens: Int) raises -> Int:
+    def submit(
+        mut self, prompt: List[Int], max_new_tokens: Int
+    ) raises TensorError -> Int:
         """Queues a request.
 
         Args:
-            prompt: At least one token, with room after it within the
-                model's context.
+            prompt: At least one token of the model's vocabulary, with room
+                after them within its context.
             max_new_tokens: The most tokens to generate (at least 1).
 
         Returns:
             The request's id, for `output()` and `finished()`.
 
         Raises:
-            Error: If the prompt is empty or fills the model's context, or
-                `max_new_tokens` is below 1.
+            TensorError: If the prompt is empty, fills the model's context, or
+                has a token outside its vocabulary, or `max_new_tokens` is below
+                1.
         """
         if len(prompt) < 1 or len(prompt) >= self.model.max_context:
-            raise Error(
-                t"Batcher: a prompt of {len(prompt)} tokens for a context of"
-                t" {self.model.max_context}"
+            raise TensorError(
+                .value,
+                (
+                    t"Batcher: a prompt of {len(prompt)} tokens for a context"
+                    t" of {self.model.max_context}"
+                ),
             )
+        for token in prompt:
+            if token < 0 or token >= self.model.config.vocab_size:
+                raise TensorError(
+                    .index,
+                    (
+                        t"Batcher: token {token} outside a vocabulary of"
+                        t" {self.model.config.vocab_size}"
+                    ),
+                )
         if max_new_tokens < 1:
-            raise Error("Batcher: max_new_tokens must be at least 1")
+            raise TensorError(
+                .value, "Batcher: max_new_tokens must be at least 1"
+            )
         self.prompts.append(prompt.copy())
         self.limits.append(max_new_tokens)
         self.outputs.append(List[Int]())
@@ -150,7 +169,7 @@ struct Batcher(Movable):
                 n += 1
         return n
 
-    def step(mut self) raises -> Bool:
+    def step(mut self) raises TensorError -> Bool:
         """Admits waiting requests to free slots, then advances every
         running request by one token.
 
@@ -161,18 +180,27 @@ struct Batcher(Movable):
             Whether any request is still running or waiting.
 
         Raises:
-            Error: If a prompt holds a token outside the model's vocabulary.
+            TensorError: If the model cannot be computed; see
+                `Tensor.realize()`. No request is lost: the next call goes on
+                from where this one was.
         """
         # Admit: process each new prompt into the lowest free slot; its
         # logits give its first token.
         for s in range(len(self.slot_request)):
             if self.slot_request[s] >= 0 or len(self.waiting) == 0:
                 continue
-            var id = self.waiting.popleft()
-            var logits = self.model.forward(self.prompts[id], 0, slot=s)
+            # It leaves the queue only once the model has run.
+            var id = self.waiting[0]
+            var logits = self.model.forward(
+                self.prompts[id], 0, slot=s
+            ).tolist()
+            try:
+                _ = self.waiting.popleft()
+            except:
+                abort("Batcher: the queue lost its first request")
             self.slot_request[s] = id
             self.slot_pos[s] = len(self.prompts[id])
-            self._emit(s, sample(logits.tolist(), self.temperature, self.top_k))
+            self._emit(s, sample(logits, self.temperature, self.top_k))
         # Advance every slot.
         var h = len(self.slot_request)
         if self.active() > 0:

@@ -5,6 +5,7 @@ values come from plain loops over `tolist()` data."""
 from std.math import exp
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
+from minigrad import TensorError
 from minigrad.dtype import DT
 from minigrad.graph import BytePtr, OP_CAST, OP_EXPAND, graph
 from minigrad.runtime.gemm import gemm
@@ -13,7 +14,7 @@ from minigrad.tensor import Tensor
 from helpers import assert_close, assert_shape, deep_step
 
 
-def _seq(shape: List[Int], dtype: DT = DT.float32) -> Tensor:
+def _seq(shape: List[Int], dtype: DT = DT.float32) raises -> Tensor:
     """Distinct, non-monotone values in about [-2, 4]."""
     var n = 1
     for s in shape:
@@ -956,9 +957,9 @@ def test_dropped_values_that_others_hold() raises:
                 for t in held:
                     values.append(t.tolist())
                 continue
-            with assert_raises(contains="out of range"):
+            with assert_raises(check=lambda (e: TensorError): e.kind == .index):
                 Tensor.realize_all(all)
-            with assert_raises(contains="was lost"):
+            with assert_raises(check=lambda (e: TensorError): e.kind == .lost):
                 Tensor.realize_all(all)
             # Each is right or raises.
             for i in range(len(held)):
@@ -969,6 +970,38 @@ def test_dropped_values_that_others_hold() raises:
     finally:
         rt[].recompute_above = above
     assert_true(g[].live_bytes - start < 1 << 16)
+
+
+def test_products_of_flipped_operands() raises:
+    """Offsets that run backward, on each side and over two dimensions of terms
+    or columns, for the numbers of rows that take different loops."""
+    for rows in [2, 40]:
+        for typed in [DT.float32, DT.int8]:
+            var a = _seq([rows, 6, 35])
+            var b = _seq([6, 35, 70]).cast(typed).contiguous().realize()
+            for flips in range(8):
+                var x = a
+                var w = b
+                if flips & 1 != 0:
+                    x = x.flip(1)
+                if flips & 2 != 0:
+                    w = w.flip(0).flip(1)
+                if flips & 4 != 0:
+                    x = x.flip(0).flip(2)
+                    w = w.flip(2)
+                var m = x.contiguous().reshape(rows, 210).tolist()
+                var n = w.contiguous().reshape(210, 70).float().tolist()
+                var want = List[Float64](capacity=rows * 70)
+                for i in range(rows):
+                    for j in range(70):
+                        var s = 0.0
+                        for k in range(210):
+                            s += m[i * 210 + k] * n[k * 70 + j]
+                        want.append(s)
+                var got = (
+                    x.reshape(rows, 6, 35, 1) * w.reshape(1, 6, 35, 70).float()
+                ).sum([1, 2])
+                assert_close(got, want, 2e-2)
 
 
 def main() raises:

@@ -96,9 +96,16 @@ Bazel.
   names like these stay: the rule is mostly for internal code, and names
   that match an external API may be excepted. Existing internal ones are
   not renamed either unless the user asks.
-- **The library raises plain `Error`.** No API declares a typed error
-  yet. Keep existing APIs as they are, and ask the user before
-  introducing a typed error.
+- **The library raises `TensorError`** (`minigrad/errors.mojo`), private
+  functions too: `raise TensorError(.shape, message)`. The JSON
+  reader raises `JsonError`, which converts to it, as does `IOError`.
+  `MiniJit` runs step functions that raise anything, and reports other
+  errors as `.external`. `python/minigrad/_ext.mojo` keeps plain `Error`,
+  which Mojo's Python bindings turn into exceptions.
+  Tests check the kind:
+  `assert_raises(check=lambda (e: TensorError): e.kind == .shape)`. A helper
+  called inside that block must be `raises TensorError` as well, or the
+  block raises plain `Error` and the check never sees the error.
 - **Hot loops keep their spelling.** In `gemm.mojo` and `kernel.mojo`,
   run-time `ceildiv`, `align_up`, and `clamp` changed the generated
   code; compare the assembly before replacing the open-coded forms.

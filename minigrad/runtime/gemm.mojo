@@ -100,21 +100,21 @@ def _micro[
 def _micro_rows[
     dt: DType
 ](
-    a: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     rows: Pointer[Int, MutUnsafeUntrackedOrigin],
     bp: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     kc: Int,
     tile: MutPointer[Scalar[dt], _],
 ):
     """`_micro` reading A in place: row `r` of the tile's A is the `kc`
-    consecutive elements at `a + rows[r]`."""
+    consecutive elements at the address `rows[r]`."""
     comptime W = simd_width_of[dt]()
-    # SAFETY: the caller gives `MR` offsets of rows that have `kc` elements,
+    comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
+    # SAFETY: the caller gives `MR` addresses of rows that have `kc` elements,
     # a panel of `kc * NV * W`, and a tile of `MR * NV * W`.
     var acc = Array[SIMD[dt, W], MR * NV](fill=SIMD[dt, W](0))
-    var ptrs = Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR](fill=a)
-    comptime for r in range(MR):
-        ptrs[r] = a.unsafe_offset(rows.unsafe_offset(r)[])
+    var ptrs = Array[P, MR](fill=P(unsafe_from_address=rows[]))
+    comptime for r in range(1, MR):
+        ptrs[r] = P(unsafe_from_address=rows.unsafe_offset(r)[])
     for k in range(kc):
         var pb = bp.unsafe_offset(k * NV * W)
         comptime for v in range(NV):
@@ -134,31 +134,35 @@ comptime _IntPtr = Pointer[Int, MutUnsafeUntrackedOrigin]
 def _micro_direct[
     dt: DType, bdt: DType
 ](
-    a: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     rows: _IntPtr,
     b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
+    first: Int,
     kc: Int,
     tile: MutPointer[Scalar[dt], _],
 ):
     """`_micro_rows` reading B in place as well: row `k` of the tile's B
-    is the `NV * W` consecutive elements at `b + bk[k]`, converted from
-    `bdt` as they are loaded."""
+    is the `NV * W` consecutive elements at `b + (bk[k] + first)`, converted
+    from `bdt` as they are loaded."""
     comptime W = simd_width_of[dt]()
-    # SAFETY: the caller gives `MR` offsets of rows of A that have `kc`
-    # elements, `kc` offsets of rows of B that have `NV * W`, and a tile of
-    # `MR * NV * W`. A prefetch starts inside the row it is for.
+    comptime P = Pointer[Scalar[dt], MutUnsafeUntrackedOrigin]
+    # SAFETY: the caller gives `MR` addresses of rows of A that have `kc`
+    # elements, `kc` offsets that, with `first`, are those of rows of B that
+    # have `NV * W`, and a tile of `MR * NV * W`. A prefetch starts inside
+    # the row it is for.
     var acc = Array[SIMD[dt, W], MR * NV](fill=SIMD[dt, W](0))
-    var ptrs = Array[Pointer[Scalar[dt], MutUnsafeUntrackedOrigin], MR](fill=a)
-    comptime for r in range(MR):
-        ptrs[r] = a.unsafe_offset(rows.unsafe_offset(r)[])
+    var ptrs = Array[P, MR](fill=P(unsafe_from_address=rows[]))
+    comptime for r in range(1, MR):
+        ptrs[r] = P(unsafe_from_address=rows.unsafe_offset(r)[])
     # The lines of the panel's row PREFETCH_ROWS ahead.
     comptime LINES = ceildiv(NV * W * size_of[Scalar[bdt]](), 64)
     comptime STEP = 64 // size_of[Scalar[bdt]]()
     for k in range(kc):
-        var pb = b.unsafe_offset(bk.unsafe_offset(k)[])
+        var pb = b.unsafe_offset(bk.unsafe_offset(k)[] + first)
         if k + PREFETCH_ROWS < kc:
-            var ahead = b.unsafe_offset(bk.unsafe_offset(k + PREFETCH_ROWS)[])
+            var ahead = b.unsafe_offset(
+                bk.unsafe_offset(k + PREFETCH_ROWS)[] + first
+            )
             comptime for l in range(LINES):
                 prefetch[PrefetchOptions().for_read().high_locality()](
                     ahead.unsafe_offset(l * STEP)
@@ -677,10 +681,9 @@ def _block[dt: DType, bdt: DType](job: _Job):
                     # SAFETY: `i0` is less than `ic + mc`, which is at most
                     # `i_hi`, and `dst` is panel `p < panels` of `apack`. Each
                     # sum of a row's offset and a term's is that of an
-                    # element, and `MR` consecutive rows are `MR` elements.
-                    # Not shown: that `a + ak[k]`, in the last loop, is inside
-                    # the buffer before the row's offset is added. It is not
-                    # if A is flipped along a dimension of the terms.
+                    # element, and `MR` consecutive rows are `MR` elements. A
+                    # term's offset alone need not be, if A is flipped, so the
+                    # two are added first.
                     for p in range(panels):
                         var dst = apack.unsafe_offset(p * kc * MR)
                         var i0 = ic + p * MR
@@ -698,23 +701,20 @@ def _block[dt: DType, bdt: DType](job: _Job):
                             if rows < MR:
                                 unsafe_memset_zero(dst, kc * MR)
                             for k in range(kc):
-                                var src = a.unsafe_offset(ak.unsafe_offset(k)[])
+                                var term = ak.unsafe_offset(k)[]
                                 var d = dst.unsafe_offset(k * MR)
                                 for r in range(rows):
-                                    d.unsafe_offset(r)[] = src.unsafe_offset(
-                                        ai.unsafe_offset(i0 + r)[]
+                                    d.unsafe_offset(r)[] = a.unsafe_offset(
+                                        ai.unsafe_offset(i0 + r)[] + term
                                     )[]
                 # SAFETY: `j0` and `ic + p * MR + r`, for `r < rows`, are inside
                 # the job's columns and rows, the panels inside `bpack` and
                 # `apack`, and `r < MR` inside `edge`. `tile` has `MR * NR`
                 # elements. Each sum of offsets in C is that of an element,
-                # and `NR` consecutive columns are `NR` elements.
-                # Not shown, for the calls below that read A or B in place:
-                # that `a + ak0` and `b + bj[j0]` are inside the buffers
-                # before the other offset is added. They are not if the
-                # operand is flipped along a dimension with others inside it.
-                # And offsets from `zeros` that lead to A leave its
-                # allocation, which `unsafe_offset` does not allow.
+                # and `NR` consecutive columns are `NR` elements. So is each
+                # sum of a row's offset and `ak0` in A, whose address goes
+                # into `edge`, and of a term's and `bj[j0]` in B: one of the
+                # two alone need not be, if the operand is flipped.
                 for jp in range(jpanels):
                     var j0 = jc + jp * NR
                     var nr = min(NR, jc + nc - j0)
@@ -729,55 +729,33 @@ def _block[dt: DType, bdt: DType](job: _Job):
                     )
                     for p in range(panels):
                         var rows = min(MR, mc - p * MR)
-                        if in_place:
-                            # Rows of A by offset from `zeros`, missing
-                            # rows reading zeros, as below.
-                            var base = (Int(a) - Int(zeros)) // size_of[
-                                Scalar[dt]
-                            ]()
+                        if in_place or ak_unit:
+                            # The addresses of the rows of A. Those that are
+                            # missing read zeros.
                             for r in range(MR):
-                                edge.unsafe_offset(r)[] = (
-                                    ai.unsafe_offset(ic + p * MR + r)[]
-                                    + ak0
-                                    + base
-                                ) if r < rows else 0
+                                edge.unsafe_offset(r)[] = Int(a) + (
+                                    ai.unsafe_offset(ic + p * MR + r)[] + ak0
+                                ) * size_of[Scalar[dt]]() if r < rows else Int(
+                                    zeros
+                                )
+                        if in_place:
                             _micro_direct[dt, bdt](
-                                zeros,
                                 edge,
-                                b.unsafe_offset(bj.unsafe_offset(j0)[]),
+                                b,
                                 bk,
+                                bj.unsafe_offset(j0)[],
                                 kc,
                                 tile,
                             )
-                        elif not ak_unit:
+                        elif ak_unit:
+                            _micro_rows[dt](edge, bpanel, kc, tile)
+                        else:
                             _micro[dt](
                                 apack.unsafe_offset(p * kc * MR),
                                 bpanel,
                                 kc,
                                 tile,
                             )
-                        elif rows == MR:
-                            _micro_rows[dt](
-                                a.unsafe_offset(ak0),
-                                ai.unsafe_offset(ic + p * MR),
-                                bpanel,
-                                kc,
-                                tile,
-                            )
-                        else:
-                            for r in range(MR):
-                                edge.unsafe_offset(r)[] = (
-                                    ai.unsafe_offset(ic + p * MR + r)[]
-                                    + ak0 if r
-                                    < rows else 0
-                                )
-                            # Offsets from `zeros`, so missing rows read it.
-                            var base = Int(a) - Int(zeros)
-                            for r in range(rows):
-                                edge.unsafe_offset(r)[] += (
-                                    base // size_of[Scalar[dt]]()
-                                )
-                            _micro_rows[dt](zeros, edge, bpanel, kc, tile)
                         for r in range(rows):
                             var crow = c.unsafe_offset(
                                 ci.unsafe_offset(ic + p * MR + r)[]
@@ -897,21 +875,23 @@ def _gemv_strip[
     arow: Pointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     b: Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin],
     bk: _IntPtr,
+    first: Int,
     nk: Int,
     crow: MutPointer[Scalar[dt], _],
     cj: _IntPtr,
     j: Int,
 ):
-    """Stores `sum_k arow[k] * b[bk[k] + v]` for the `V * W` consecutive
-    columns at `b` in C's row `crow`, at columns `j ..` of `cj`."""
+    """Stores `sum_k arow[k] * b[bk[k] + first + v]` for `V * W` consecutive
+    columns `v` in C's row `crow`, at columns `j ..` of `cj`."""
     comptime W = simd_width_of[dt]()
-    # SAFETY: the caller gives `nk` elements at `arow` and `nk` offsets of
-    # rows with `V * W` elements at `b`, and `cj` has the offsets of columns
-    # `j` to `j + V * W`, which are elements of `crow`'s row.
+    # SAFETY: the caller gives `nk` elements at `arow` and `nk` offsets that,
+    # with `first`, are those of rows with `V * W` elements of B, and `cj` has
+    # the offsets of columns `j` to `j + V * W`, which are elements of `crow`'s
+    # row.
     var acc = Array[SIMD[dt, W], V](fill=SIMD[dt, W](0))
     for k in range(nk):
         var s = SIMD[dt, W](arow.unsafe_offset(k)[])
-        var row = b.unsafe_offset(bk.unsafe_offset(k)[])
+        var row = b.unsafe_offset(bk.unsafe_offset(k)[] + first)
         comptime for v in range(V):
             acc[v] = s.fma(
                 row.unsafe_load[width=W, alignment=1](v * W).cast[dt](), acc[v]
@@ -936,10 +916,8 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
     # SAFETY: the addresses are those of `_gemv_all`'s arguments and packed A,
     # which it keeps until every task is done. Columns `j_lo` to `j_hi`, not
     # an empty range, are inside the tables, and no other task writes to them.
-    # Each sum of two offsets is that of an element.
-    # Not shown: that `b + bj[j]`, where the term's offset is added later, is
-    # inside the buffer. It is not if B is flipped along a dimension of the
-    # columns.
+    # Each sum of two offsets is that of an element. One of them alone need not
+    # be, if B is flipped, so they are added first.
     var c = P(unsafe_from_address=job.c)
     var a = P(unsafe_from_address=job.a)
     var b = Pointer[Scalar[bdt], MutUnsafeUntrackedOrigin](
@@ -974,16 +952,17 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
                 comptime V = STRIP >> e
                 while j + V * W <= nj:
                     _gemv_strip[dt, bdt, V](
-                        arow, b.unsafe_offset(j0 + j), bk, nk, crow, cj_lo, j
+                        arow, b, bk, j0 + j, nk, crow, cj_lo, j
                     )
                     j += V * W
             while j < nj:
                 var sum = Scalar[dt](0)
-                var col = b.unsafe_offset(j0 + j)
                 for k in range(nk):
                     sum += (
                         arow.unsafe_offset(k)[]
-                        * col.unsafe_offset(bk.unsafe_offset(k)[])[].cast[dt]()
+                        * b.unsafe_offset(
+                            bk.unsafe_offset(k)[] + j0 + j
+                        )[].cast[dt]()
                     )
                 crow.unsafe_offset(cj_lo.unsafe_offset(j)[])[] = sum
                 j += 1
@@ -993,11 +972,13 @@ def _gemv[dt: DType, bdt: DType](job: _Job):
         var arow = a.unsafe_offset(i * nk)
         for j in range(nj):
             var s = Scalar[dt](0)
-            var base = b.unsafe_offset(bj_lo.unsafe_offset(j)[])
+            var first = bj_lo.unsafe_offset(j)[]
             for k in range(nk):
                 s += (
                     arow.unsafe_offset(k)[]
-                    * base.unsafe_offset(bk.unsafe_offset(k)[])[].cast[dt]()
+                    * b.unsafe_offset(bk.unsafe_offset(k)[] + first)[].cast[
+                        dt
+                    ]()
                 )
             crow.unsafe_offset(cj_lo.unsafe_offset(j)[])[] = s
 

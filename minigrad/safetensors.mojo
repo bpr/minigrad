@@ -5,12 +5,15 @@ each tensor's name to its element type, shape, and byte range, then the
 data. Each tensor is read straight from the file into a new buffer.
 """
 
+from std.os import SEEK_END
+
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.json import JsonCursor
 from minigrad.tensor import Tensor
 
 
-def _dtype(name: String) raises -> DT:
+def _dtype(name: String) raises TensorError -> DT:
     match name:
         case "F32":
             return DT.float32
@@ -29,12 +32,31 @@ def _dtype(name: String) raises -> DT:
         case "BOOL":
             return DT.bool
         case _:
-            raise Error(t"safetensors: unsupported element type {name}")
+            raise TensorError(
+                .format, t"safetensors: unsupported element type {name}"
+            )
+
+
+def _fills(shape: List[Int], dt: DT, nbytes: Int) -> Bool:
+    """Whether `shape` is one whose elements of type `dt` take `nbytes`."""
+    var empty = False
+    for s in shape:
+        if s < 0:
+            return False
+        empty = empty or s == 0
+    if empty:
+        return nbytes == 0
+    var total = dt.itemsize()
+    for s in shape:
+        if total > nbytes // s:  # so the product cannot overflow
+            return False
+        total *= s
+    return total == nbytes
 
 
 def safe_load(
     path: String, skip_suffix: String = ""
-) raises -> Dict[String, Tensor]:
+) raises TensorError -> Dict[String, Tensor]:
     """Reads every tensor in a safetensors file.
 
     Args:
@@ -46,19 +68,26 @@ def safe_load(
         Realized tensors by name.
 
     Raises:
-        Error: If the file is malformed, or holds an element type minigrad does
-            not have (such as `F16`).
+        TensorError: If the file cannot be read, is malformed or shorter than
+            its header says, or holds an element type minigrad does not have
+            (such as `F16`).
     """
     var out = Dict[String, Tensor]()
     with open(path, "r") as f:
+        var size = Int(f.seek(0, SEEK_END))
+        _ = f.seek(0)
         var head = f.read_bytes(8)
         if len(head) != 8:
-            raise Error(t"{path}: not a safetensors file")
+            raise TensorError(.format, t"{path}: not a safetensors file")
         var n = 0
         for i in range(8):
             n |= Int(head[i]) << (8 * i)
+        # Every size below is checked against the file's before it is used.
+        if n < 0 or n > size - 8:
+            raise TensorError(.format, t"{path}: not a safetensors file")
         var cur = JsonCursor(f.read_bytes(n))
         var base = 8 + n
+        var available = size - base
         cur.expect("{")
         if cur.accept("}"):
             return out^
@@ -90,12 +119,21 @@ def safe_load(
                         break
                     cur.expect(",")
                 var dt = _dtype(dtype_name)
-                var count = 1
-                for s in shape:
-                    count *= s
-                var nbytes = count * dt.itemsize()
-                if len(offsets) != 2 or offsets[1] - offsets[0] != nbytes:
-                    raise Error(t"{path}: bad byte range for {name}")
+                if (
+                    len(offsets) != 2
+                    or offsets[0] < 0
+                    or offsets[1] < offsets[0]
+                    or offsets[1] > available
+                ):
+                    raise TensorError(
+                        .format, t"{path}: bad byte range for {name}"
+                    )
+                var nbytes = offsets[1] - offsets[0]
+                if not _fills(shape, dt, nbytes):
+                    raise TensorError(
+                        .format,
+                        t"{path}: {name} of shape {shape} in {nbytes} bytes",
+                    )
                 var t = Tensor.empty(shape, dt)
                 var p = t.data_ptr()
                 _ = f.seek(base + offsets[0])
@@ -111,7 +149,9 @@ def safe_load(
                         )
                     )
                     if got <= 0:
-                        raise Error(t"{path}: truncated data for {name}")
+                        raise TensorError(
+                            .format, t"{path}: truncated data for {name}"
+                        )
                     done += got
                 out[name] = t
             if cur.accept("}"):

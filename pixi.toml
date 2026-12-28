@@ -7,7 +7,7 @@ channels = [
 ]
 name = "minigrad"
 platforms = ["linux-64"]
-version = "0.1.1"
+version = "0.2.0"
 preview = ["pixi-build"]
 
 # What Mojo Forge gets (docs/publishing.md): the sources, which the user's Mojo

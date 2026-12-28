@@ -22,10 +22,21 @@ from std.math import align_up, exp
 from std.utils.numerics import inf
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.jit import MiniJit
 from minigrad.nn import quantize_int8
 from minigrad.safetensors import safe_load
 from minigrad.tensor import Tensor, _next_uniform
+
+
+def _take(
+    mut w: Dict[String, Tensor], name: String
+) raises TensorError -> Tensor:
+    """Removes and returns a weight."""
+    try:
+        return w.pop(name)
+    except:
+        raise TensorError(.format, t"GPT2: no tensor '{name}' in the weights")
 
 
 @fieldwise_init
@@ -56,7 +67,9 @@ struct Weight(Copyable):
     var scale: Optional[Tensor]
     """For `int8`: the scale of each output, shaped to broadcast."""
 
-    def __init__(out self, w: Tensor, dtype: DT, out_axis: Int) raises:
+    def __init__(
+        out self, w: Tensor, dtype: DT, out_axis: Int
+    ) raises TensorError:
         """Converts `w` to `dtype`, and realizes the result.
 
         Args:
@@ -66,7 +79,7 @@ struct Weight(Copyable):
                 a scale each.
 
         Raises:
-            Error: If `w` is lazy and realizing it fails.
+            TensorError: If `w` is lazy and realizing it fails.
         """
         if dtype == DT.int8:
             var qs = quantize_int8(w, out_axis)
@@ -76,7 +89,7 @@ struct Weight(Copyable):
             self.w = w.cast(dtype).realize()
             self.scale = None
 
-    def __call__(self, x: Tensor) raises -> Tensor:
+    def __call__(self, x: Tensor) raises TensorError -> Tensor:
         """Multiplies by the weight: `x @ w`, for one stored `(in, out)`.
 
         Args:
@@ -86,7 +99,7 @@ struct Weight(Copyable):
             The products, of shape `(..., out)`, with any scale applied.
 
         Raises:
-            Error: If the last dimension of `x` is not `in`.
+            TensorError: If the last dimension of `x` is not `in`.
         """
         var y = x.dot(self.w)
         if case .some(scale) = self.scale:
@@ -137,7 +150,7 @@ struct Block(Copyable):
         slots: Int,
         n_embd: Int,
         dtype: DT,
-    ) raises:
+    ) raises TensorError:
         """Takes a layer's weights out of `w`, and allocates its cache.
 
         Args:
@@ -150,20 +163,22 @@ struct Block(Copyable):
             dtype: How to store the layer's matrices.
 
         Raises:
-            Error: If one of the layer's weights is not in `w`.
+            TensorError: If one of the layer's weights is not in `w`.
         """
-        self.ln1_w = w.pop(prefix + "ln_1.weight")
-        self.ln1_b = w.pop(prefix + "ln_1.bias")
-        self.attn_w = Weight(w.pop(prefix + "attn.c_attn.weight"), dtype, 1)
-        self.attn_b = w.pop(prefix + "attn.c_attn.bias")
-        self.proj_w = Weight(w.pop(prefix + "attn.c_proj.weight"), dtype, 1)
-        self.proj_b = w.pop(prefix + "attn.c_proj.bias")
-        self.ln2_w = w.pop(prefix + "ln_2.weight")
-        self.ln2_b = w.pop(prefix + "ln_2.bias")
-        self.fc_w = Weight(w.pop(prefix + "mlp.c_fc.weight"), dtype, 1)
-        self.fc_b = w.pop(prefix + "mlp.c_fc.bias")
-        self.fc_proj_w = Weight(w.pop(prefix + "mlp.c_proj.weight"), dtype, 1)
-        self.fc_proj_b = w.pop(prefix + "mlp.c_proj.bias")
+        self.ln1_w = _take(w, prefix + "ln_1.weight")
+        self.ln1_b = _take(w, prefix + "ln_1.bias")
+        self.attn_w = Weight(_take(w, prefix + "attn.c_attn.weight"), dtype, 1)
+        self.attn_b = _take(w, prefix + "attn.c_attn.bias")
+        self.proj_w = Weight(_take(w, prefix + "attn.c_proj.weight"), dtype, 1)
+        self.proj_b = _take(w, prefix + "attn.c_proj.bias")
+        self.ln2_w = _take(w, prefix + "ln_2.weight")
+        self.ln2_b = _take(w, prefix + "ln_2.bias")
+        self.fc_w = Weight(_take(w, prefix + "mlp.c_fc.weight"), dtype, 1)
+        self.fc_b = _take(w, prefix + "mlp.c_fc.bias")
+        self.fc_proj_w = Weight(
+            _take(w, prefix + "mlp.c_proj.weight"), dtype, 1
+        )
+        self.fc_proj_b = _take(w, prefix + "mlp.c_proj.bias")
         # Zeros: rows not yet written are masked, and must not be NaN.
         self.k_cache = (
             Tensor.zeros(slots * max_context, n_embd).contiguous().realize()
@@ -179,7 +194,7 @@ struct Block(Copyable):
         row: Int,
         start: Tensor,
         n_head: Int,
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Applies the layer to consecutive tokens of one sequence.
 
         Their keys and values go to the cache, at rows `row ...`. The tokens
@@ -196,8 +211,8 @@ struct Block(Copyable):
             The layer's outputs, `(T, n_embd)`.
 
         Raises:
-            Error: If `x` is not `n_embd` wide, or the rows run past the end
-                of the cache.
+            TensorError: If `x` is not `n_embd` wide, or the rows run past the
+                end of the cache.
         """
         var t = x.shape()[0]
         var c = x.shape()[1]
@@ -222,7 +237,7 @@ struct Block(Copyable):
         n: Int,
         n_head: Int,
         mask: Tensor,
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Applies the layer to one new token of each of several sequences,
         those in slots `0 .. B-1`.
 
@@ -239,8 +254,8 @@ struct Block(Copyable):
             The layer's outputs, `(B, n_embd)`.
 
         Raises:
-            Error: If the shapes do not fit, or a row is past the end of the
-                cache.
+            TensorError: If the shapes do not fit, or a row is past the end of
+                the cache.
         """
         var b = x.shape()[0]
         var c = x.shape()[1]
@@ -259,7 +274,7 @@ struct Block(Copyable):
         var a = q.scaled_dot_product_attention(k, v, m)
         return self._finish(x, a.permute(0, 2, 1, 3).reshape(b, c))
 
-    def _finish(self, x: Tensor, a: Tensor) raises -> Tensor:
+    def _finish(self, x: Tensor, a: Tensor) raises TensorError -> Tensor:
         """The rest of the layer after attention: projection, residual,
         and the MLP."""
         var h = x + (self.proj_w(a) + self.proj_b)
@@ -301,7 +316,7 @@ struct GPT2(Movable):
         max_context: Int = 1024,
         dtype: DT = DT.float32,
         batch: Int = 1,
-    ) raises:
+    ) raises TensorError:
         """Loads a model from a Hugging Face `model.safetensors`.
 
         The sizes are read from the weights, so any of GPT-2's four
@@ -319,11 +334,11 @@ struct GPT2(Movable):
             batch: The most sequences to generate at once (defaults to 1).
 
         Raises:
-            Error: If `dtype` is none of those, or the file cannot be read,
-                is malformed, or lacks one of GPT-2's weights.
+            TensorError: If `dtype` is none of those, or the file cannot be
+                read, is malformed, or lacks one of GPT-2's weights.
         """
         if not (dtype == DT.float32 or dtype.is_half() or dtype == DT.int8):
-            raise Error(t"GPT2: cannot store weights as {dtype}")
+            raise TensorError(.dtype, t"GPT2: cannot store weights as {dtype}")
         var w = safe_load(path, skip_suffix=".attn.bias")
         # Some exports prefix every name with "transformer.".
         if "transformer.wte.weight" in w:
@@ -338,8 +353,8 @@ struct GPT2(Movable):
         var n_layer = 0
         while String(t"h.{n_layer}.ln_1.weight") in w:
             n_layer += 1
-        var wte = w.pop("wte.weight")
-        self.wpe = w.pop("wpe.weight")
+        var wte = _take(w, "wte.weight")
+        self.wpe = _take(w, "wpe.weight")
         var n_embd = wte.shape()[1]
         self.config = GPT2Config(
             n_layer,
@@ -362,8 +377,8 @@ struct GPT2(Movable):
                     dtype,
                 )
             )
-        self.lnf_w = w.pop("ln_f.weight")
-        self.lnf_b = w.pop("ln_f.bias")
+        self.lnf_w = _take(w, "ln_f.weight")
+        self.lnf_b = _take(w, "ln_f.bias")
         self.batch = batch
         self.mask = Tensor.empty([batch * self.max_context])
         self.jits = Dict[Int, MiniJit]()
@@ -374,7 +389,7 @@ struct GPT2(Movable):
         start_pos: Int,
         all_positions: Bool = False,
         slot: Int = 0,
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Computes the logits of the token after `tokens`.
 
         The tokens sit at positions `start_pos ...` of the sequence in
@@ -394,17 +409,20 @@ struct GPT2(Movable):
             `all_positions`.
 
         Raises:
-            Error: If the tokens run past `max_context`, `slot` is not in
+            TensorError: If the tokens run past `max_context`, `slot` is not in
                 `[0, batch)`, or a token is outside the vocabulary.
         """
         var t = len(tokens)
         if start_pos + t > self.max_context:
-            raise Error(
-                t"GPT2: position {start_pos + t} is past the context of"
-                t" {self.max_context}"
+            raise TensorError(
+                .index,
+                (
+                    t"GPT2: position {start_pos + t} is past the context of"
+                    t" {self.max_context}"
+                ),
             )
         if slot < 0 or slot >= self.batch:
-            raise Error(t"GPT2: slot {slot} of {self.batch}")
+            raise TensorError(.index, t"GPT2: slot {slot} of {self.batch}")
         var positions = List[Int]()
         for i in range(start_pos, start_pos + t):
             positions.append(i)
@@ -427,7 +445,7 @@ struct GPT2(Movable):
             logits = logits.reshape(self.config.vocab_size)
         return logits.realize()
 
-    def decode(mut self, token: Int, pos: Int) raises -> Tensor:
+    def decode(mut self, token: Int, pos: Int) raises TensorError -> Tensor:
         """Computes `forward([token], pos)` for the sequence in slot 0,
         through a `MiniJit`; see `decode_batch()`.
 
@@ -441,14 +459,14 @@ struct GPT2(Movable):
             overwrites: read them first.
 
         Raises:
-            Error: If `pos` is not in `[1, max_context)`, or the token is
+            TensorError: If `pos` is not in `[1, max_context)`, or the token is
                 outside the vocabulary.
         """
         return self.decode_batch([token], [pos]).reshape(self.config.vocab_size)
 
     def decode_batch(
         mut self, tokens: List[Int], positions: List[Int]
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Advances the sequences in slots `0 .. B-1` by one token each.
 
         The logits are those of the token after `tokens[b]`, which sits at
@@ -471,22 +489,26 @@ struct GPT2(Movable):
             overwrites: read them first.
 
         Raises:
-            Error: If `tokens` is empty, longer than `batch`, or not as long
-                as `positions`; a position is not in `[1, max_context)`; or
+            TensorError: If `tokens` is empty, longer than `batch`, or not as
+                long as `positions`; a position is not in `[1, max_context)`; or
                 a token is outside the vocabulary.
         """
         var b = len(tokens)
         if b < 1 or b > self.batch or len(positions) != b:
-            raise Error(
-                t"GPT2.decode_batch: {b} tokens and {len(positions)}"
-                t" positions for {self.batch} slots"
+            raise TensorError(
+                .shape,
+                (
+                    t"GPT2.decode_batch: {b} tokens and {len(positions)}"
+                    t" positions for {self.batch} slots"
+                ),
             )
         var longest = 0
         var rows = List[Int]()
         for i in range(b):
             if positions[i] < 1 or positions[i] >= self.max_context:
-                raise Error(
-                    t"GPT2.decode_batch: position {positions[i]} out of range"
+                raise TensorError(
+                    .index,
+                    t"GPT2.decode_batch: position {positions[i]} out of range",
                 )
             longest = max(longest, positions[i])
             rows.append(i * self.max_context + positions[i])
@@ -494,7 +516,9 @@ struct GPT2(Movable):
         var key = b * 65536 + n
         var jit = self.jits.pop(key, MiniJit())
 
-        def step(xs: List[Tensor]) raises {ref self, var n} -> List[Tensor]:
+        def step(
+            xs: List[Tensor],
+        ) raises TensorError {ref self, var n} -> List[Tensor]:
             self.mask.put_rows_(xs[2], Tensor.zeros(xs[2].shape()[0]))
             var mask = self.mask.reshape(self.batch, self.max_context)
             var x = self._embed(xs[0], xs[1])
@@ -506,14 +530,16 @@ struct GPT2(Movable):
         self.jits[key] = jit^
         return out[0]
 
-    def _embed(self, tokens: Tensor, positions: Tensor) raises -> Tensor:
+    def _embed(
+        self, tokens: Tensor, positions: Tensor
+    ) raises TensorError -> Tensor:
         """The token plus position embeddings; both are `int32` tensors."""
         var x = self.wte.w.take_rows(tokens).float()
         if case .some(scale) = self.wte.scale:
             x = x * scale.take_rows(tokens)
         return x + self.wpe.take_rows(positions)
 
-    def _logits(self, x: Tensor) raises -> Tensor:
+    def _logits(self, x: Tensor) raises TensorError -> Tensor:
         """The final normalization and the output projection."""
         var h = x.layernorm(-1, 1e-5) * self.lnf_w + self.lnf_b
         var logits = h.dot(self.wte.w.T())
@@ -521,7 +547,7 @@ struct GPT2(Movable):
             logits = logits * scale.reshape(1, self.config.vocab_size)
         return logits
 
-    def perplexity(self, tokens: List[Int]) raises -> Float64:
+    def perplexity(self, tokens: List[Int]) raises TensorError -> Float64:
         """Measures the model's perplexity on `tokens`: `exp` of the mean
         negative log-likelihood of each token after the first, given those
         before it.
@@ -535,7 +561,7 @@ struct GPT2(Movable):
             The perplexity.
 
         Raises:
-            Error: If there are more than `max_context` tokens, or one is
+            TensorError: If there are more than `max_context` tokens, or one is
                 outside the vocabulary.
         """
         var logits = self.forward(tokens, 0, all_positions=True)
@@ -554,7 +580,7 @@ struct GPT2(Movable):
         count: Int,
         temperature: Float64 = 0.0,
         top_k: Int = 0,
-    ) raises -> List[Int]:
+    ) raises TensorError -> List[Int]:
         """Continues `prompt` by `count` tokens.
 
         Args:
@@ -571,8 +597,8 @@ struct GPT2(Movable):
             The new tokens.
 
         Raises:
-            Error: If the prompt and all but the last new token do not fit in
-                `max_context`, or a token of the prompt is outside the
+            TensorError: If the prompt and all but the last new token do not fit
+                in `max_context`, or a token of the prompt is outside the
                 vocabulary.
         """
         var out = List[Int]()
@@ -592,7 +618,7 @@ struct GPT2(Movable):
         count: Int,
         temperature: Float64 = 0.0,
         top_k: Int = 0,
-    ) raises -> List[List[Int]]:
+    ) raises TensorError -> List[List[Int]]:
         """Continues each prompt by `count` tokens, all at once.
 
         Each prompt is processed in its own slot; then every step adds
@@ -602,7 +628,7 @@ struct GPT2(Movable):
         Args:
             prompts: Up to `batch` prompts, each at least one token,
                 each with room for `count` more within `max_context`.
-            count: How many tokens to add to each.
+            count: How many tokens to add to each: none if it is not positive.
             temperature: As for `generate()` (defaults to 0.0).
             top_k: As for `generate()` (defaults to 0).
 
@@ -610,18 +636,23 @@ struct GPT2(Movable):
             The new tokens of each prompt.
 
         Raises:
-            Error: If there are no prompts or more than `batch`, one does not
-                fit in `max_context` with all but the last of its new tokens,
-                or a token is outside the vocabulary.
+            TensorError: If there are no prompts or more than `batch`, one does
+                not fit in `max_context` with all but the last of its new
+                tokens, or a token is outside the vocabulary.
         """
         var b = len(prompts)
         if b < 1 or b > self.batch:
-            raise Error(t"GPT2: {b} prompts for {self.batch} slots")
+            raise TensorError(
+                .shape, t"GPT2: {b} prompts for {self.batch} slots"
+            )
         var out = List[List[Int]]()
         var next = List[Int]()
         var positions = List[Int]()
         for i in range(b):
             var logits = self.forward(prompts[i], 0, slot=i)
+            if count < 1:
+                out.append(List[Int]())
+                continue
             next.append(sample(logits.tolist(), temperature, top_k))
             positions.append(len(prompts[i]))
             out.append([next[i]])

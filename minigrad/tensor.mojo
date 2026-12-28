@@ -20,6 +20,7 @@ from std.utils.numerics import inf
 
 from minigrad.device import Device
 from minigrad.dtype import DT, promote, sum_acc_dtype
+from minigrad.errors import TensorError
 from minigrad.gradient import compute_gradients
 from minigrad.graph import (
     BytePtr,
@@ -92,9 +93,11 @@ def read_element(dt: DT, p: ImmPointer[Byte, _], i: Int) -> Float64:
     return 0.0
 
 
-def _require_cpu(u: UOp, what: String) raises:
+def _require_cpu(u: UOp, what: String) raises TensorError:
     if u.device() != Device.CPU:
-        raise Error(t"{what} works on the CPU only: use to(Device.CPU)")
+        raise TensorError(
+            .device, t"{what} works on the CPU only: use to(Device.CPU)"
+        )
 
 
 def _record(var s: JitStep):
@@ -211,7 +214,7 @@ def _next_uniform() -> Float64:
     return Float64(_next_u64() >> 11) * (1.0 / 9007199254740992.0)
 
 
-def set_float32_matmul_precision(precision: String) raises:
+def set_float32_matmul_precision(precision: String) raises TensorError:
     """Lets the GPU round the operands of `float32` products.
 
     Its tensor cores then multiply matrices, and convolve, several times faster.
@@ -230,7 +233,7 @@ def set_float32_matmul_precision(precision: String) raises:
             keeps 7.
 
     Raises:
-        Error: If `precision` is none of these.
+        TensorError: If `precision` is none of these.
     """
     runtime()[].set_precision(precision)
 
@@ -317,25 +320,27 @@ struct Tensor(ImplicitlyCopyable, Writable):
         Args:
             data: The elements.
         """
-        self = Tensor.from_list(data, [len(data)], DT.default_float)
+        self = Tensor._from_list(data, [len(data)], DT.default_float)
 
-    def __init__(out self, data: List[List[Float64]]) raises:
+    def __init__(out self, data: List[List[Float64]]) raises TensorError:
         """Creates a 2-dimensional `float32` tensor.
 
         Args:
             data: The rows, all of the same length.
 
         Raises:
-            Error: If the rows have different lengths.
+            TensorError: If the rows have different lengths.
         """
         var flat = List[Float64]()
         var cols = len(data[0]) if len(data) > 0 else 0
         for row in data:
             if len(row) != cols:
-                raise Error("rows of a 2-d tensor have different lengths")
+                raise TensorError(
+                    .shape, "rows of a 2-d tensor have different lengths"
+                )
             for v in row:
                 flat.append(v)
-        self = Tensor.from_list(flat, [len(data), cols], DT.default_float)
+        self = Tensor._from_list(flat, [len(data), cols], DT.default_float)
 
     def __init__(out self, data: List[Int]):
         """Creates a 1-dimensional `int32` tensor.
@@ -346,27 +351,46 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var flat = List[Float64](capacity=len(data))
         for v in data:
             flat.append(Float64(v))
-        self = Tensor.from_list(flat, [len(data)], DT.default_int)
+        self = Tensor._from_list(flat, [len(data)], DT.default_int)
 
     @staticmethod
     def from_list(
         data: List[Float64], shape: List[Int], dtype: DT = DT.default_float
-    ) -> Tensor:
+    ) raises TensorError -> Tensor:
         """Creates a realized tensor from its elements in row-major order.
 
         Args:
-            data: The elements. Those past `prod(shape)` are ignored; if there
-                are fewer, the rest of the tensor is uninitialized.
+            data: The elements, as many as `shape` has.
             shape: The size of each dimension.
             dtype: The element type the values are converted to (defaults to
                 `float32`).
 
         Returns:
             A tensor on the CPU, in memory of its own.
+
+        Raises:
+            TensorError: If `data` has another number of elements than `shape`,
+                or `shape` a negative dimension.
         """
+        for n in shape:
+            if n < 0:
+                raise TensorError(
+                    .shape, t"from_list() of negative dimension: {shape}"
+                )
+        if len(data) != prod(shape):
+            raise TensorError(
+                .shape, t"from_list() of {len(data)} elements in shape {shape}"
+            )
+        return Tensor._from_list(data, shape, dtype)
+
+    @staticmethod
+    def _from_list(data: List[Float64], shape: List[Int], dtype: DT) -> Tensor:
+        """`from_list()` of as many elements as `shape` has."""
         var u = UOp.new_buffer(dtype, shape)
         var p = graph()[].buffer_ptr(u.id)
-        for i in range(min(len(data), prod(shape))):
+        # SAFETY: `u` is alive until it is returned, and its buffer has an
+        # element of type `dtype` for each of `data`, as the caller promises.
+        for i in range(len(data)):
             write_element(dtype, p, i, data[i])
         return Tensor(u)
 
@@ -494,7 +518,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return Tensor(u)
 
     @staticmethod
-    def eye(n: Int, dtype: DT = DT.default_float) raises -> Tensor:
+    def eye(n: Int, dtype: DT = DT.default_float) raises TensorError -> Tensor:
         """Creates an identity matrix.
 
         Args:
@@ -505,7 +529,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             An `n` by `n` tensor with ones on the diagonal and zeros elsewhere.
 
         Raises:
-            Error: Only if `n` is negative.
+            TensorError: Only if `n` is negative.
         """
         var r = Tensor.arange(n)
         return (r.reshape(n, 1).eq(r.reshape(1, n))).cast(dtype)
@@ -746,7 +770,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     # ---- devices
 
-    def to(self, device: Device) raises -> Tensor:
+    def to(self, device: Device) raises TensorError -> Tensor:
         """Returns this tensor on `device`.
 
         A tensor that is there already is returned itself; otherwise the result
@@ -762,7 +786,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             This tensor or its copy.
 
         Raises:
-            Error: If the device is a GPU and there is none.
+            TensorError: If the device is a GPU and there is none.
 
         Examples:
 
@@ -776,7 +800,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             return self
         return Tensor(self.uop().to(device))
 
-    def to(self, device: String) raises -> Tensor:
+    def to(self, device: String) raises TensorError -> Tensor:
         """Returns this tensor on the device of a name.
 
         See the overload taking a `Device`.
@@ -788,12 +812,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             This tensor or its copy.
 
         Raises:
-            Error: If there is no device of that name, or it is a GPU and there
-                is none.
+            TensorError: If there is no device of that name, or it is a GPU and
+                there is none.
         """
         return self.to(Device.named(device))
 
-    def to_(self, device: Device) raises -> Tensor:
+    def to_(self, device: Device) raises TensorError -> Tensor:
         """Moves this tensor (every copy of it) and its gradient to `device`,
         now.
 
@@ -807,8 +831,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             This tensor, realized.
 
         Raises:
-            Error: If the device is a GPU and there is none, or it is out of
-                memory, or the value cannot be computed; see `realize()`.
+            TensorError: If the device is a GPU and there is none, or it is out
+                of memory, or the value cannot be computed; see `realize()`.
 
         Examples:
 
@@ -834,7 +858,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             g[].grad_slots[slot].grad = both[1].id
         return self
 
-    def to_(self, device: String) raises -> Tensor:
+    def to_(self, device: String) raises TensorError -> Tensor:
         """Moves this tensor (every copy of it) and its gradient to the device
         of a name, now.
 
@@ -847,15 +871,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             This tensor, realized.
 
         Raises:
-            Error: If there is no device of that name, it is a GPU and there is
-                none, or it is out of memory, or the value cannot be computed;
-                see `realize()`.
+            TensorError: If there is no device of that name, it is a GPU and
+                there is none, or it is out of memory, or the value cannot be
+                computed; see `realize()`.
         """
         return self.to_(Device.named(device))
 
     # ---- realization and data
 
-    def realize(self) raises -> Tensor:
+    def realize(self) raises TensorError -> Tensor:
         """Computes the tensor's value now.
 
         A realized tensor has no record of how it was computed: call
@@ -865,17 +889,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
             This tensor.
 
         Raises:
-            Error: If the value cannot be computed: an index of a `gather()` or
-                `scatter_reduce()` is out of range, the GPU fails or runs out of
-                memory, or a value needed was lost to such an error before. An
-                index that is out of range on the GPU raises only when memory is
-                next copied to the CPU.
+            TensorError: If the value cannot be computed: an index of a
+                `gather()` or `scatter_reduce()` is out of range, the GPU fails
+                or runs out of memory, or a value needed was lost to such an
+                error before. An index that is out of range on the GPU raises
+                only when memory is next copied to the CPU.
         """
         realize([self.uop()])
         return self
 
     @staticmethod
-    def realize_all(tensors: List[Tensor]) raises:
+    def realize_all(tensors: List[Tensor]) raises TensorError:
         """Computes the values of several tensors in one schedule.
 
         Work they share is done once.
@@ -884,14 +908,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             tensors: The tensors to realize.
 
         Raises:
-            Error: If a value cannot be computed; see `realize()`.
+            TensorError: If a value cannot be computed; see `realize()`.
         """
         var uops = List[UOp](capacity=len(tensors))
         for t in tensors:
             uops.append(t.uop())
         realize(uops)
 
-    def _contiguous_uop(self) raises -> UOp:
+    def _contiguous_uop(self) raises TensorError -> UOp:
         """A realized node holding the elements in row-major order."""
         var u = self.uop()
         if u.op() != OP_BUFFER:
@@ -906,7 +930,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """`x`, made on the CPU, where this tensor is."""
         return Tensor(x.uop().to(self.uop().device()))
 
-    def _host_uop(self) raises -> UOp:
+    def _host_uop(self) raises TensorError -> UOp:
         """A realized node holding the elements in row-major order in the
         CPU's memory: a copy if the tensor is on the GPU."""
         var u = self._contiguous_uop()
@@ -915,15 +939,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             realize([u])
         return u
 
-    def tolist(self) raises -> List[Float64]:
+    def tolist(self) raises TensorError -> List[Float64]:
         """Returns the elements in row-major order, realizing the tensor.
 
         Returns:
             Every element converted to `Float64`.
 
         Raises:
-            Error: If the value cannot be computed (see `realize()`), or copying
-                it from the GPU fails.
+            TensorError: If the value cannot be computed (see `realize()`), or
+                copying it from the GPU fails.
         """
         var u = self._host_uop()
         var p = graph()[].buffer_ptr(u.id)
@@ -936,27 +960,27 @@ struct Tensor(ImplicitlyCopyable, Writable):
         _ = u^
         return out^
 
-    def item(self) raises -> Float64:
+    def item(self) raises TensorError -> Float64:
         """Returns the single element of a one-element tensor, realizing it.
 
         Returns:
             The element converted to `Float64`.
 
         Raises:
-            Error: If the tensor does not have exactly one element, its value
-                cannot be computed (see `realize()`), or copying it from the GPU
-                fails.
+            TensorError: If the tensor does not have exactly one element, its
+                value cannot be computed (see `realize()`), or copying it from
+                the GPU fails.
         """
         if self.numel() != 1:
-            raise Error(
-                t"item() needs one element, the shape is {self.shape()}"
+            raise TensorError(
+                .shape, t"item() needs one element, the shape is {self.shape()}"
             )
         var u = self._host_uop()
         var v = read_element(u.dtype(), graph()[].buffer_ptr(u.id), 0)
         _ = u^  # a copy from the GPU has no other handle
         return v
 
-    def data_ptr(self) raises -> BytePtr:
+    def data_ptr(self) raises TensorError -> BytePtr:
         """Returns the tensor's memory, realizing it in place.
 
         The pointer is valid while this tensor is alive and not reassigned.
@@ -968,20 +992,22 @@ struct Tensor(ImplicitlyCopyable, Writable):
             order.
 
         Raises:
-            Error: If the tensor is a view that is not its own buffer, is on the
-                GPU, or cannot be computed (see `realize()`).
+            TensorError: If the tensor is a view that is not its own buffer, is
+                on the GPU, or cannot be computed (see `realize()`).
         """
         var u = self.uop()
         if u.op() != OP_BUFFER:
             realize([u])
         if u.op() != OP_BUFFER:
-            raise Error("data_ptr() of a view; call contiguous() first")
+            raise TensorError(
+                .state, "data_ptr() of a view; call contiguous() first"
+            )
         _require_cpu(u, "data_ptr()")
         return graph()[].buffer_ptr(u.id)
 
     # ---- eager operations (outside the lazy graph)
 
-    def write_(self, dim: Int, start: Int, value: Tensor) raises:
+    def write_(self, dim: Int, start: Int, value: Tensor) raises TensorError:
         """Overwrites a range of indices of dimension `dim` with `value`, now.
 
         See the overload taking `start` as a tensor, which a `MiniJit` can
@@ -995,19 +1021,23 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 type.
 
         Raises:
-            Error: If the shapes or the range do not fit, `dim` is out of range,
-                the tensor does not own its buffer or is on the GPU, `value` is
-                on the GPU or cannot be computed, or a `MiniJit` is capturing.
+            TensorError: If the shapes or the range do not fit, `dim` is out of
+                range, the tensor does not own its buffer or is on the GPU,
+                `value` is on the GPU or cannot be computed, or a `MiniJit` is
+                capturing.
         """
         if runtime()[].recording:
-            raise Error(
-                "write_() at a host position inside a MiniJit: pass the"
-                " position as a tensor"
+            raise TensorError(
+                .state,
+                (
+                    "write_() at a host position inside a MiniJit: pass the"
+                    " position as a tensor"
+                ),
             )
         var at: List[Float64] = [Float64(start)]
-        self.write_(dim, Tensor.from_list(at, [1], DT.int32), value)
+        self.write_(dim, Tensor._from_list(at, [1], DT.int32), value)
 
-    def write_(self, dim: Int, start: Tensor, value: Tensor) raises:
+    def write_(self, dim: Int, start: Tensor, value: Tensor) raises TensorError:
         """Overwrites a range of indices of dimension `dim` with `value`, now.
 
         The range is `[start, start + n)`, for `n` the size of `value` in that
@@ -1029,30 +1059,40 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 type.
 
         Raises:
-            Error: If the tensor does not own a buffer, the shapes or the range
-                do not fit, `dim` is out of range, `start` is not one `int32` or
-                `int64`, or any of the three is on the GPU or cannot be
-                computed.
+            TensorError: If the tensor does not own a buffer, the shapes or the
+                range do not fit, `dim` is out of range, `start` is not one
+                `int32` or `int64`, or any of the three is on the GPU or cannot
+                be computed.
         """
         var g = graph()
         var u = self.uop()
         if u.op() != OP_BUFFER:
-            raise Error("write_() needs a realized tensor with its own buffer")
+            raise TensorError(
+                .state, "write_() needs a realized tensor with its own buffer"
+            )
         var buffer = g[].nodes[u.id].arg[0]
         if g[].buffers[buffer].rc - g[].buffers[buffer].held != 1:
-            raise Error("write_() on a buffer shared with another tensor")
+            raise TensorError(
+                .state, "write_() on a buffer shared with another tensor"
+            )
         var d = self._axis(dim)
         var shape = u.shape()
         var vshape = value.shape()
         if len(vshape) != len(shape):
-            raise Error(t"write_() of shape {vshape} into {shape}")
+            raise TensorError(
+                .shape, t"write_() of shape {vshape} into {shape}"
+            )
         for i in range(len(shape)):
             if i != d and vshape[i] != shape[i]:
-                raise Error(t"write_() of shape {vshape} into {shape}")
+                raise TensorError(
+                    .shape, t"write_() of shape {vshape} into {shape}"
+                )
         var v = value.cast(u.dtype())._contiguous_uop()
         var at = start._contiguous_uop()
         if at.size() != 1:
-            raise Error("write_(): the start must be a one-element tensor")
+            raise TensorError(
+                .shape, "write_(): the start must be a one-element tensor"
+            )
         for x in [u, v, at]:
             _require_cpu(x, "write_()")
         var st = JitStep(
@@ -1083,7 +1123,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         _ = v^
         _ = at^
 
-    def put_rows_(self, rows: Tensor, value: Tensor) raises:
+    def put_rows_(self, rows: Tensor, value: Tensor) raises TensorError:
         """Overwrites the given indices of dimension 0 with the rows of `value`,
         now.
 
@@ -1098,20 +1138,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 realized and converted to this tensor's type.
 
         Raises:
-            Error: If the tensor does not own a buffer, the shapes do not fit,
-                an index is out of range or not an `int32` or `int64`, or any of
-                the three tensors is on the GPU or cannot be computed. The rows
-                before an index that is out of range are written all the same.
+            TensorError: If the tensor does not own a buffer, the shapes do not
+                fit, an index is out of range or not an `int32` or `int64`, or
+                any of the three tensors is on the GPU or cannot be computed.
+                The rows before an index that is out of range are written all
+                the same.
         """
         var g = graph()
         var u = self.uop()
         if u.op() != OP_BUFFER:
-            raise Error(
-                "put_rows_() needs a realized tensor with its own buffer"
+            raise TensorError(
+                .state,
+                "put_rows_() needs a realized tensor with its own buffer",
             )
         var buffer = g[].nodes[u.id].arg[0]
         if g[].buffers[buffer].rc - g[].buffers[buffer].held != 1:
-            raise Error("put_rows_() on a buffer shared with another tensor")
+            raise TensorError(
+                .state, "put_rows_() on a buffer shared with another tensor"
+            )
         var shape = u.shape()
         var vshape = value.shape()
         var idx = rows._contiguous_uop()
@@ -1121,11 +1165,19 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 if vshape[i] != shape[i]:
                     ok = False
         if not ok or idx.ndim() != 1 or idx.size() != vshape[0]:
-            raise Error(
-                t"put_rows_() of shape {vshape} at {idx.size()} rows into"
-                t" {shape}"
+            raise TensorError(
+                .shape,
+                (
+                    t"put_rows_() of shape {vshape} at {idx.size()} rows into"
+                    t" {shape}"
+                ),
             )
         var v = value.cast(u.dtype())._contiguous_uop()
+        # What is read must not be the memory that is written.
+        if g[].nodes[v.id].arg[0] == buffer:
+            v = Tensor(v.fresh())._contiguous_uop()
+        if g[].nodes[idx.id].arg[0] == buffer:
+            idx = Tensor(idx.fresh())._contiguous_uop()
         for x in [u, v, idx]:
             _require_cpu(x, "put_rows_()")
         var st = JitStep(
@@ -1149,7 +1201,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         _ = v^  # keep the handles alive past the scatter
         _ = idx^
 
-    def to_string(self) raises -> String:
+    def to_string(self) raises TensorError -> String:
         """Returns the elements as nested brackets, realizing the tensor.
 
         Returns:
@@ -1157,8 +1209,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             brackets, and `bool` elements are 0 or 1.
 
         Raises:
-            Error: If the value cannot be computed (see `realize()`), or copying
-                it from the GPU fails.
+            TensorError: If the value cannot be computed (see `realize()`), or
+                copying it from the GPU fails.
         """
         var data = self.tolist()
         var shape = self.shape()
@@ -1210,7 +1262,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """
         return self.cell[].requires_grad == 1
 
-    def backward(self) raises:
+    def backward(self) raises TensorError:
         """Differentiates this scalar with respect to every tensor that requires
         a gradient, adding the results to their gradients.
 
@@ -1219,7 +1271,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         gradients they have.
 
         Raises:
-            Error: If the tensor does not have exactly one element, or is
+            TensorError: If the tensor does not have exactly one element, or is
                 already realized: a realized tensor is a buffer, with no record
                 of how it was computed. Also if computing a value it depends on
                 failed before.
@@ -1227,13 +1279,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var g = graph()
         var root = self.uop()
         if root.size() != 1:
-            raise Error(
-                t"backward() needs a scalar, the shape is {self.shape()}"
+            raise TensorError(
+                .shape,
+                t"backward() needs a scalar, the shape is {self.shape()}",
             )
         if root.is_realized():
-            raise Error(
-                "backward() on a realized tensor: call it before realize(),"
-                " item(), or tolist()"
+            raise TensorError(
+                .state,
+                (
+                    "backward() on a realized tensor: call it before realize(),"
+                    " item(), or tolist()"
+                ),
             )
         var targets = List[Int]()
         for s in range(len(g[].grad_slots)):
@@ -1243,9 +1299,10 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var grads = compute_gradients(root, root.const_like(1.0), targets)
         for s in range(len(g[].grad_slots)):
             var node = g[].grad_slots[s].node
-            if node < 0 or node not in grads:
+            if node < 0:
                 continue
-            var new = grads[node]
+            guard case .some(var new) = grads.get(node) else:
+                continue
             var old = g[].grad_slots[s].grad
             if old >= 0:
                 new = UOp(id=old).alu2(OP_ADD, new)
@@ -1254,18 +1311,18 @@ struct Tensor(ImplicitlyCopyable, Writable):
             if old >= 0:
                 g[].decref(old)
 
-    def grad(self) raises -> Tensor:
+    def grad(self) raises TensorError -> Tensor:
         """Returns the gradient accumulated by `backward()`.
 
         Returns:
             A tensor of this one's shape, lazy unless it was realized.
 
         Raises:
-            Error: If the tensor has no gradient.
+            TensorError: If the tensor has no gradient.
         """
         var slot = self.cell[].slot
         if slot < 0 or graph()[].grad_slots[slot].grad < 0:
-            raise Error("tensor has no gradient")
+            raise TensorError(.state, "tensor has no gradient")
         return Tensor(UOp(id=graph()[].grad_slots[slot].grad))
 
     def has_grad(self) -> Bool:
@@ -1294,7 +1351,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """
         return Tensor(self.uop().detach())
 
-    def gradient(self, targets: List[Tensor]) raises -> List[Tensor]:
+    def gradient(
+        self, targets: List[Tensor]
+    ) raises TensorError -> List[Tensor]:
         """Differentiates this scalar with respect to `targets`, without
         touching their stored gradients.
 
@@ -1305,14 +1364,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             One gradient per target, lazy.
 
         Raises:
-            Error: If this tensor does not have exactly one element, it does not
-                depend on some target (as when it is realized), or computing a
-                value it depends on failed before.
+            TensorError: If this tensor does not have exactly one element, it
+                does not depend on some target (as when it is realized), or
+                computing a value it depends on failed before.
         """
         var root = self.uop()
         if root.size() != 1:
-            raise Error(
-                t"gradient() needs a scalar, the shape is {self.shape()}"
+            raise TensorError(
+                .shape,
+                t"gradient() needs a scalar, the shape is {self.shape()}",
             )
         var ids = List[Int]()
         for t in targets:
@@ -1320,16 +1380,16 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var grads = compute_gradients(root, root.const_like(1.0), ids)
         var out = List[Tensor]()
         for i in ids:
-            if i not in grads:
-                raise Error(
-                    "gradient(): the tensor does not depend on a target"
+            guard case .some(grad) = grads.get(i) else:
+                raise TensorError(
+                    .state, "gradient(): the tensor does not depend on a target"
                 )
-            out.append(Tensor(grads[i]))
+            out.append(Tensor(grad))
         return out^
 
     # ---- assignment
 
-    def assign(self, value: Tensor) raises -> Tensor:
+    def assign(self, value: Tensor) raises TensorError -> Tensor:
         """Gives this tensor (every copy of it) a new value.
 
         The tensor is pointed at `value`'s node; no memory is overwritten, so
@@ -1344,19 +1404,25 @@ struct Tensor(ImplicitlyCopyable, Writable):
             This tensor.
 
         Raises:
-            Error: If the shapes, element types, or devices differ. Constants go
-                to the device of this tensor.
+            TensorError: If the shapes, element types, or devices differ.
+                Constants go to the device of this tensor.
         """
         var u = self.uop()
         var v = value.uop()
         if u.shape() != v.shape():
-            raise Error(t"assign of shape {v.shape()} to {u.shape()}")
+            raise TensorError(
+                .shape, t"assign of shape {v.shape()} to {u.shape()}"
+            )
         if u.dtype() != v.dtype():
-            raise Error(t"assign of dtype {v.dtype()} to {u.dtype()}")
+            raise TensorError(
+                .dtype, t"assign of dtype {v.dtype()} to {u.dtype()}"
+            )
         if v.device() == Device.ANY:
             v = v.to(u.device())
         elif u.device() != Device.ANY and u.device() != v.device():
-            raise Error(t"assign from {v.device()} to a tensor on {u.device()}")
+            raise TensorError(
+                .device, t"assign from {v.device()} to a tensor on {u.device()}"
+            )
         if runtime()[].recording:
             self._remember()
         self._replace(v)
@@ -1382,7 +1448,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     # ---- elementwise helpers
 
-    def _binary(self, op: Int, other: Tensor) raises -> Tensor:
+    def _binary(self, op: Int, other: Tensor) raises TensorError -> Tensor:
         """Broadcasts and promotes both operands, then applies `op`."""
         var a = self.uop()
         var b = other.uop()
@@ -1406,7 +1472,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             return Tensor(UOp.const(dt, v, List[Int]()))
         return Tensor(UOp.const(DT.default_float, v, List[Int]()))
 
-    def _unary(self, op: Int) raises -> Tensor:
+    def _unary(self, op: Int) raises TensorError -> Tensor:
         """Applies a float operation, converting integers to `float32`."""
         var u = self.uop()
         if not u.dtype().is_float():
@@ -1415,7 +1481,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     # ---- arithmetic
 
-    def add(self, other: Tensor) raises -> Tensor:
+    def add(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise sum, with broadcasting.
 
         Args:
@@ -1426,12 +1492,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             their logical or.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_ADD, other)
 
-    def sub(self, other: Tensor) raises -> Tensor:
+    def sub(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise difference, with broadcasting.
 
         Args:
@@ -1441,12 +1507,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The difference in the promoted type of the two.
 
         Raises:
-            Error: If the shapes do not broadcast together, both tensors are
-                `bool`, or they are on different devices.
+            TensorError: If the shapes do not broadcast together, both tensors
+                are `bool`, or they are on different devices.
         """
         return self._binary(OP_SUB, other)
 
-    def mul(self, other: Tensor) raises -> Tensor:
+    def mul(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise product, with broadcasting.
 
         Args:
@@ -1457,12 +1523,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             their logical and.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_MUL, other)
 
-    def div(self, other: Tensor) raises -> Tensor:
+    def div(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise true quotient, with broadcasting.
 
         Args:
@@ -1473,8 +1539,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             is not a float.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         var a = self
         var b = other
@@ -1483,7 +1549,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             b = b.cast(DT.default_float)
         return a._binary(OP_DIV, b)
 
-    def idiv(self, other: Tensor) raises -> Tensor:
+    def idiv(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise quotient truncated toward zero, with
         broadcasting.
 
@@ -1495,14 +1561,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             0 is 0.
 
         Raises:
-            Error: If the shapes do not broadcast together, both tensors are
-                `bool`, or they are on different devices.
+            TensorError: If the shapes do not broadcast together, both tensors
+                are `bool`, or they are on different devices.
         """
         if promote(self.dtype(), other.dtype()).is_float():
             return self._binary(OP_DIV, other).trunc()
         return self._binary(OP_DIV, other)
 
-    def mod(self, other: Tensor) raises -> Tensor:
+    def mod(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise remainder of truncating division, with
         broadcasting.
 
@@ -1514,12 +1580,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             tensor's element. For integers, that of dividing by 0 is 0.
 
         Raises:
-            Error: If the shapes do not broadcast together, both tensors are
-                `bool`, or they are on different devices.
+            TensorError: If the shapes do not broadcast together, both tensors
+                are `bool`, or they are on different devices.
         """
         return self._binary(OP_MOD, other)
 
-    def maximum(self, other: Tensor) raises -> Tensor:
+    def maximum(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise maximum, with broadcasting.
 
         Args:
@@ -1529,17 +1595,13 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The larger elements, in the promoted type of the two.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_MAX, other)
 
-    def minimum(self, other: Tensor) raises -> Tensor:
+    def minimum(self, other: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise minimum, with broadcasting.
-
-        It is computed as `-max(-x, -y)`, so it is wrong where negation is: for
-        0 in an unsigned type, the least value of a signed one, and a `bool`
-        tensor with one of numbers.
 
         Args:
             other: What to compare with.
@@ -1548,12 +1610,22 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The smaller elements, in the promoted type of the two.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
-        return self.neg().maximum(other.neg()).neg()
+        var dt = promote(self.dtype(), other.dtype())
+        var x = self.cast(dt)._reversed()
+        return x.maximum(other.cast(dt)._reversed())._reversed()
 
-    def neg(self) raises -> Tensor:
+    def _reversed(self) raises TensorError -> Tensor:
+        """The elements mapped one to one so that their order is reversed; doing
+        it twice gives them back. Unlike `neg()`, it holds for every integer."""
+        var u = self.uop()
+        if u.dtype().is_int():
+            return Tensor(u.alu2(OP_XOR, u.const_like(-1.0)))
+        return self.neg()
+
+    def neg(self) raises TensorError -> Tensor:
         """Returns the elementwise negation.
 
         Returns:
@@ -1561,15 +1633,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             elements are inverted.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var u = self.uop()
         if u.dtype().is_bool():
             return self.logical_not()
         return Tensor(u.alu1(OP_NEG))
 
-    def __add__(self, rhs: Tensor) raises -> Tensor:
+    def __add__(self, rhs: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise sum; see `add()`.
 
         Args:
@@ -1579,12 +1651,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The sum in the promoted type of the two.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_ADD, rhs)
 
-    def __add__(self, rhs: Float64) raises -> Tensor:
+    def __add__(self, rhs: Float64) raises TensorError -> Tensor:
         """Adds a number to every element.
 
         Args:
@@ -1594,12 +1666,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._binary(OP_ADD, self._scalar(rhs, False))
 
-    def __add__(self, rhs: Int) raises -> Tensor:
+    def __add__(self, rhs: Int) raises TensorError -> Tensor:
         """Adds an integer to every element.
 
         Args:
@@ -1609,12 +1681,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._binary(OP_ADD, self._scalar(Float64(rhs), True))
 
-    def __radd__(self, lhs: Float64) raises -> Tensor:
+    def __radd__(self, lhs: Float64) raises TensorError -> Tensor:
         """Adds a number to every element.
 
         Args:
@@ -1624,12 +1696,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(lhs, False)._binary(OP_ADD, self)
 
-    def __radd__(self, lhs: Int) raises -> Tensor:
+    def __radd__(self, lhs: Int) raises TensorError -> Tensor:
         """Adds an integer to every element.
 
         Args:
@@ -1639,12 +1711,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(Float64(lhs), True)._binary(OP_ADD, self)
 
-    def __sub__(self, rhs: Tensor) raises -> Tensor:
+    def __sub__(self, rhs: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise difference; see `sub()`.
 
         Args:
@@ -1654,12 +1726,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The difference in the promoted type of the two.
 
         Raises:
-            Error: If the shapes do not broadcast together, both tensors are
-                `bool`, or they are on different devices.
+            TensorError: If the shapes do not broadcast together, both tensors
+                are `bool`, or they are on different devices.
         """
         return self._binary(OP_SUB, rhs)
 
-    def __sub__(self, rhs: Float64) raises -> Tensor:
+    def __sub__(self, rhs: Float64) raises TensorError -> Tensor:
         """Subtracts a number from every element.
 
         Args:
@@ -1669,12 +1741,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._binary(OP_SUB, self._scalar(rhs, False))
 
-    def __sub__(self, rhs: Int) raises -> Tensor:
+    def __sub__(self, rhs: Int) raises TensorError -> Tensor:
         """Subtracts an integer from every element.
 
         Args:
@@ -1684,12 +1756,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._binary(OP_SUB, self._scalar(Float64(rhs), True))
 
-    def __rsub__(self, lhs: Float64) raises -> Tensor:
+    def __rsub__(self, lhs: Float64) raises TensorError -> Tensor:
         """Subtracts every element from a number.
 
         Args:
@@ -1699,12 +1771,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(lhs, False)._binary(OP_SUB, self)
 
-    def __rsub__(self, lhs: Int) raises -> Tensor:
+    def __rsub__(self, lhs: Int) raises TensorError -> Tensor:
         """Subtracts every element from an integer.
 
         Args:
@@ -1714,12 +1786,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(Float64(lhs), True)._binary(OP_SUB, self)
 
-    def __mul__(self, rhs: Tensor) raises -> Tensor:
+    def __mul__(self, rhs: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise product; see `mul()`.
 
         Args:
@@ -1729,12 +1801,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The product in the promoted type of the two.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_MUL, rhs)
 
-    def __mul__(self, rhs: Float64) raises -> Tensor:
+    def __mul__(self, rhs: Float64) raises TensorError -> Tensor:
         """Multiplies every element by a number.
 
         Args:
@@ -1744,12 +1816,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._binary(OP_MUL, self._scalar(rhs, False))
 
-    def __mul__(self, rhs: Int) raises -> Tensor:
+    def __mul__(self, rhs: Int) raises TensorError -> Tensor:
         """Multiplies every element by an integer.
 
         Args:
@@ -1759,12 +1831,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._binary(OP_MUL, self._scalar(Float64(rhs), True))
 
-    def __rmul__(self, lhs: Float64) raises -> Tensor:
+    def __rmul__(self, lhs: Float64) raises TensorError -> Tensor:
         """Multiplies every element by a number.
 
         Args:
@@ -1774,12 +1846,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(lhs, False)._binary(OP_MUL, self)
 
-    def __rmul__(self, lhs: Int) raises -> Tensor:
+    def __rmul__(self, lhs: Int) raises TensorError -> Tensor:
         """Multiplies every element by an integer.
 
         Args:
@@ -1789,12 +1861,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(Float64(lhs), True)._binary(OP_MUL, self)
 
-    def __truediv__(self, rhs: Tensor) raises -> Tensor:
+    def __truediv__(self, rhs: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise true quotient; see `div()`.
 
         Args:
@@ -1805,12 +1877,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             is not a float.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self.div(rhs)
 
-    def __truediv__(self, rhs: Float64) raises -> Tensor:
+    def __truediv__(self, rhs: Float64) raises TensorError -> Tensor:
         """Divides every element by a number.
 
         Args:
@@ -1820,12 +1892,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.div(self._scalar(rhs, False))
 
-    def __truediv__(self, rhs: Int) raises -> Tensor:
+    def __truediv__(self, rhs: Int) raises TensorError -> Tensor:
         """Divides every element by an integer, without rounding.
 
         Args:
@@ -1835,12 +1907,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.div(self._scalar(Float64(rhs), True))
 
-    def __rtruediv__(self, lhs: Float64) raises -> Tensor:
+    def __rtruediv__(self, lhs: Float64) raises TensorError -> Tensor:
         """Divides a number by every element.
 
         Args:
@@ -1851,12 +1923,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(lhs, False).div(self._in_full())
 
-    def __rtruediv__(self, lhs: Int) raises -> Tensor:
+    def __rtruediv__(self, lhs: Int) raises TensorError -> Tensor:
         """Divides an integer by every element, without rounding.
 
         Args:
@@ -1867,12 +1939,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._scalar(Float64(lhs), True).div(self._in_full())
 
-    def __floordiv__(self, rhs: Tensor) raises -> Tensor:
+    def __floordiv__(self, rhs: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise quotient truncated toward zero; see `idiv()`.
 
         Unlike Python's `//`, it does not round down: -7 by 2 gives -3.
@@ -1884,12 +1956,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The quotient in the promoted type of the two.
 
         Raises:
-            Error: If the shapes do not broadcast together, both tensors are
-                `bool`, or they are on different devices.
+            TensorError: If the shapes do not broadcast together, both tensors
+                are `bool`, or they are on different devices.
         """
         return self.idiv(rhs)
 
-    def __floordiv__(self, rhs: Int) raises -> Tensor:
+    def __floordiv__(self, rhs: Int) raises TensorError -> Tensor:
         """Divides every element by an integer, truncating toward zero.
 
         Unlike Python's `//`, it does not round down: -7 by 2 gives -3.
@@ -1901,12 +1973,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.idiv(self._scalar(Float64(rhs), True))
 
-    def __mod__(self, rhs: Tensor) raises -> Tensor:
+    def __mod__(self, rhs: Tensor) raises TensorError -> Tensor:
         """Returns the elementwise remainder of truncating division; see
         `mod()`.
 
@@ -1918,12 +1990,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             tensor's element.
 
         Raises:
-            Error: If the shapes do not broadcast together, both tensors are
-                `bool`, or they are on different devices.
+            TensorError: If the shapes do not broadcast together, both tensors
+                are `bool`, or they are on different devices.
         """
         return self.mod(rhs)
 
-    def __mod__(self, rhs: Int) raises -> Tensor:
+    def __mod__(self, rhs: Int) raises TensorError -> Tensor:
         """Returns the remainder of dividing every element by an integer,
         truncating.
 
@@ -1935,12 +2007,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             remainder has the sign of this tensor's element.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.mod(self._scalar(Float64(rhs), True))
 
-    def __neg__(self) raises -> Tensor:
+    def __neg__(self) raises TensorError -> Tensor:
         """Returns the elementwise negation; see `neg()`.
 
         Returns:
@@ -1948,12 +2020,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             elements are inverted.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.neg()
 
-    def __matmul__(self, rhs: Tensor) raises -> Tensor:
+    def __matmul__(self, rhs: Tensor) raises TensorError -> Tensor:
         """Returns the matrix product; see `dot()`.
 
         Args:
@@ -1964,12 +2036,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             second-to-last of `rhs`.
 
         Raises:
-            Error: If either tensor is a scalar, the shapes do not fit, or the
-                tensors are on different devices.
+            TensorError: If either tensor is a scalar, the shapes do not fit, or
+                the tensors are on different devices.
         """
         return self.dot(rhs)
 
-    def __iadd__(mut self, rhs: Tensor) raises:
+    def __iadd__(mut self, rhs: Tensor) raises TensorError:
         """Points this tensor at its sum with `rhs`.
 
         Every copy of this tensor sees the new value, and no memory is
@@ -1981,12 +2053,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 takes the broadcast shape and promoted type.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         self._update(self + rhs)
 
-    def __iadd__(mut self, rhs: Float64) raises:
+    def __iadd__(mut self, rhs: Float64) raises TensorError:
         """Points this tensor at its sum with a number.
 
         Every copy of this tensor sees the new value, and no memory is
@@ -1997,12 +2069,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             rhs: What to add. An integer tensor becomes `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         self._update(self + rhs)
 
-    def __isub__(mut self, rhs: Tensor) raises:
+    def __isub__(mut self, rhs: Tensor) raises TensorError:
         """Points this tensor at its difference with `rhs`.
 
         Every copy of this tensor sees the new value, and no memory is
@@ -2014,12 +2086,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 tensor takes the broadcast shape and promoted type.
 
         Raises:
-            Error: If the shapes do not broadcast together, both tensors are
-                `bool`, or they are on different devices.
+            TensorError: If the shapes do not broadcast together, both tensors
+                are `bool`, or they are on different devices.
         """
         self._update(self - rhs)
 
-    def __isub__(mut self, rhs: Float64) raises:
+    def __isub__(mut self, rhs: Float64) raises TensorError:
         """Points this tensor at its difference with a number.
 
         Every copy of this tensor sees the new value, and no memory is
@@ -2030,12 +2102,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             rhs: What to subtract. An integer tensor becomes `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         self._update(self - rhs)
 
-    def __imul__(mut self, rhs: Tensor) raises:
+    def __imul__(mut self, rhs: Tensor) raises TensorError:
         """Points this tensor at its product with `rhs`.
 
         Every copy of this tensor sees the new value, and no memory is
@@ -2047,12 +2119,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 tensor takes the broadcast shape and promoted type.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         self._update(self * rhs)
 
-    def __imul__(mut self, rhs: Float64) raises:
+    def __imul__(mut self, rhs: Float64) raises TensorError:
         """Points this tensor at its product with a number.
 
         Every copy of this tensor sees the new value, and no memory is
@@ -2063,12 +2135,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             rhs: The factor. An integer tensor becomes `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         self._update(self * rhs)
 
-    def __pow__(self, e: Float64) raises -> Tensor:
+    def __pow__(self, e: Float64) raises TensorError -> Tensor:
         """Raises every element to a constant power; see `pow()`.
 
         Args:
@@ -2079,12 +2151,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             `float32` for others.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.pow(e)
 
-    def __pow__(self, e: Int) raises -> Tensor:
+    def __pow__(self, e: Int) raises TensorError -> Tensor:
         """Raises every element to a constant power; see `pow()`.
 
         Args:
@@ -2095,12 +2167,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             `float32` for others.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.pow(Float64(e))
 
-    def __pow__(self, e: Tensor) raises -> Tensor:
+    def __pow__(self, e: Tensor) raises TensorError -> Tensor:
         """Raises every element to the power of that of `e`; see `pow()`.
 
         Args:
@@ -2110,12 +2182,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The powers, of a float type.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self.pow(e)
 
-    def pow(self, e: Float64) raises -> Tensor:
+    def pow(self, e: Float64) raises TensorError -> Tensor:
         """Raises every element to the constant power `e`.
 
         Small integer powers multiply, and `0.5`, `-0.5`, and `-1` use `sqrt`
@@ -2129,8 +2201,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             `float32` for others.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         if e == 0.0:
             return self.ones_like()
@@ -2156,7 +2228,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             x = x.cast(DT.default_float)
         return x._binary(OP_POW, x._scalar(e, False))
 
-    def pow(self, e: Tensor) raises -> Tensor:
+    def pow(self, e: Tensor) raises TensorError -> Tensor:
         """Raises every element to the power of that of `e`, with broadcasting.
 
         Args:
@@ -2167,8 +2239,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             not a float.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         var x = self._in_full()
         var y = e._in_full()
@@ -2178,7 +2250,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     # ---- comparison and logic
 
-    def lt(self, other: Tensor) raises -> Tensor:
+    def lt(self, other: Tensor) raises TensorError -> Tensor:
         """Compares elementwise, `self < other`, with broadcasting.
 
         Args:
@@ -2188,12 +2260,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_CMPLT, other)
 
-    def gt(self, other: Tensor) raises -> Tensor:
+    def gt(self, other: Tensor) raises TensorError -> Tensor:
         """Compares elementwise, `self > other`, with broadcasting.
 
         Args:
@@ -2203,12 +2275,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return other._binary(OP_CMPLT, self)
 
-    def le(self, other: Tensor) raises -> Tensor:
+    def le(self, other: Tensor) raises TensorError -> Tensor:
         """Compares elementwise, `self <= other`, with broadcasting.
 
         It is computed as `not self > other`, so it is true where either element
@@ -2221,12 +2293,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self.gt(other).logical_not()
 
-    def ge(self, other: Tensor) raises -> Tensor:
+    def ge(self, other: Tensor) raises TensorError -> Tensor:
         """Compares elementwise, `self >= other`, with broadcasting.
 
         It is computed as `not self < other`, so it is true where either element
@@ -2239,12 +2311,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self.lt(other).logical_not()
 
-    def eq(self, other: Tensor) raises -> Tensor:
+    def eq(self, other: Tensor) raises TensorError -> Tensor:
         """Compares elementwise, `self == other`, with broadcasting.
 
         Args:
@@ -2254,12 +2326,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_CMPEQ, other)
 
-    def ne(self, other: Tensor) raises -> Tensor:
+    def ne(self, other: Tensor) raises TensorError -> Tensor:
         """Compares elementwise, `self != other`, with broadcasting.
 
         Args:
@@ -2269,12 +2341,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self._binary(OP_CMPNE, other)
 
-    def lt(self, other: Float64) raises -> Tensor:
+    def lt(self, other: Float64) raises TensorError -> Tensor:
         """Compares every element with a number, `self < other`.
 
         Args:
@@ -2284,12 +2356,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.lt(self._scalar(other, False))
 
-    def gt(self, other: Float64) raises -> Tensor:
+    def gt(self, other: Float64) raises TensorError -> Tensor:
         """Compares every element with a number, `self > other`.
 
         Args:
@@ -2299,12 +2371,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.gt(self._scalar(other, False))
 
-    def le(self, other: Float64) raises -> Tensor:
+    def le(self, other: Float64) raises TensorError -> Tensor:
         """Compares every element with a number, `self <= other`.
 
         Args:
@@ -2314,12 +2386,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor, true also where the element is NaN.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.le(self._scalar(other, False))
 
-    def ge(self, other: Float64) raises -> Tensor:
+    def ge(self, other: Float64) raises TensorError -> Tensor:
         """Compares every element with a number, `self >= other`.
 
         Args:
@@ -2329,12 +2401,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor, true also where the element is NaN.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.ge(self._scalar(other, False))
 
-    def eq(self, other: Float64) raises -> Tensor:
+    def eq(self, other: Float64) raises TensorError -> Tensor:
         """Compares every element with a number, `self == other`.
 
         Args:
@@ -2344,12 +2416,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.eq(self._scalar(other, False))
 
-    def ne(self, other: Float64) raises -> Tensor:
+    def ne(self, other: Float64) raises TensorError -> Tensor:
         """Compares every element with a number, `self != other`.
 
         Args:
@@ -2359,42 +2431,39 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `bool` tensor.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.ne(self._scalar(other, False))
 
-    def logical_not(self) raises -> Tensor:
+    def logical_not(self) raises TensorError -> Tensor:
         """Returns whether each element is zero.
 
         Returns:
             A `bool` tensor.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var u = self.uop()
         if u.dtype().is_bool():
             return Tensor(u.alu2(OP_XOR, u.const_like(1.0)))
         return Tensor(u.alu2(OP_CMPEQ, u.const_like(0.0)))
 
-    def bool(self) raises -> Tensor:
+    def bool(self) raises TensorError -> Tensor:
         """Returns whether each element is nonzero.
-
-        The elements of a constant (`full()`) are truncated first, so 0.5 gives
-        false there.
 
         Returns:
             A `bool` tensor.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.cast(DT.bool)
 
-    def where(self, a: Tensor, b: Tensor) raises -> Tensor:
+    def where(self, a: Tensor, b: Tensor) raises TensorError -> Tensor:
         """Selects from `a` where this tensor is true (nonzero) and from `b`
         elsewhere, broadcasting all three.
 
@@ -2406,8 +2475,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The selected elements, in the promoted type of `a` and `b`.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         var c = self.uop().cast(DT.bool)
         var x = a.uop()
@@ -2422,7 +2491,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             )
         )
 
-    def where(self, a: Tensor, b: Float64) raises -> Tensor:
+    def where(self, a: Tensor, b: Float64) raises TensorError -> Tensor:
         """Selects from `a` where this tensor is true (nonzero), and a number
         elsewhere.
 
@@ -2435,12 +2504,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             `float32`.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self.where(a, a._scalar(b, False))
 
-    def where(self, a: Float64, b: Tensor) raises -> Tensor:
+    def where(self, a: Float64, b: Tensor) raises TensorError -> Tensor:
         """Selects a number where this tensor is true (nonzero), and from `b`
         elsewhere.
 
@@ -2453,12 +2522,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             `float32`.
 
         Raises:
-            Error: If the shapes do not broadcast together, or the tensors are
-                on different devices.
+            TensorError: If the shapes do not broadcast together, or the tensors
+                are on different devices.
         """
         return self.where(b._scalar(a, False), b)
 
-    def where(self, a: Float64, b: Float64) raises -> Tensor:
+    def where(self, a: Float64, b: Float64) raises TensorError -> Tensor:
         """Selects one number where this tensor is true (nonzero), and another
         elsewhere.
 
@@ -2470,8 +2539,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A `float32` tensor of this one's shape.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.where(Tensor(a), Tensor(b))
 
@@ -2516,7 +2585,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """
         return self.cast(DT.int32)
 
-    def exp(self) raises -> Tensor:
+    def exp(self) raises TensorError -> Tensor:
         """Returns `e ** x` for every element `x`.
 
         Returns:
@@ -2524,12 +2593,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._in_full()._unary(OP_EXP)
 
-    def log(self) raises -> Tensor:
+    def log(self) raises TensorError -> Tensor:
         """Returns the natural logarithm of every element.
 
         Returns:
@@ -2537,24 +2606,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._in_full()._unary(OP_LOG)
 
-    def sqrt(self) raises -> Tensor:
+    def sqrt(self) raises TensorError -> Tensor:
         """Returns the square root of every element.
 
         Returns:
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._unary(OP_SQRT)
 
-    def rsqrt(self) raises -> Tensor:
+    def rsqrt(self) raises TensorError -> Tensor:
         """Returns `1 / sqrt(x)` for every element `x`.
 
         Returns:
@@ -2562,12 +2631,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._in_full()._unary(OP_SQRT).reciprocal()
 
-    def reciprocal(self) raises -> Tensor:
+    def reciprocal(self) raises TensorError -> Tensor:
         """Returns `1 / x` for every element `x`.
 
         Returns:
@@ -2575,36 +2644,36 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._in_full()._unary(OP_RECIP)
 
-    def sin(self) raises -> Tensor:
+    def sin(self) raises TensorError -> Tensor:
         """Returns the sine of every element, in radians.
 
         Returns:
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self._unary(OP_SIN)
 
-    def cos(self) raises -> Tensor:
+    def cos(self) raises TensorError -> Tensor:
         """Returns the cosine of every element, in radians.
 
         Returns:
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return (pi / 2.0 - self).sin()
 
-    def tan(self) raises -> Tensor:
+    def tan(self) raises TensorError -> Tensor:
         """Returns the tangent of every element, in radians.
 
         Returns:
@@ -2612,13 +2681,13 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var x = self._in_full()
         return x.sin() / x.cos()
 
-    def trunc(self) raises -> Tensor:
+    def trunc(self) raises TensorError -> Tensor:
         """Rounds every element toward zero.
 
         Returns:
@@ -2626,14 +2695,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             floats.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         if not self.dtype().is_float():
             return self
         return self._unary(OP_TRUNC)
 
-    def floor(self) raises -> Tensor:
+    def floor(self) raises TensorError -> Tensor:
         """Rounds every element down.
 
         Returns:
@@ -2641,15 +2710,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             floats.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         if not self.dtype().is_float():
             return self
         var b = self.trunc()
         return self.lt(b).where(b - 1.0, b)
 
-    def round(self) raises -> Tensor:
+    def round(self) raises TensorError -> Tensor:
         """Rounds every element to the nearest integer, ties to even.
 
         Returns:
@@ -2657,8 +2726,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             floats.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         if not self.dtype().is_float():
             return self
@@ -2668,37 +2737,37 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var up = d.gt(0.5).logical_or(d.eq(0.5).logical_and(odd))
         return up.where(b + 1.0, b)
 
-    def logical_and(self, other: Tensor) raises -> Tensor:
-        """Returns whether both elements are nonzero, elementwise.
+    def logical_and(self, other: Tensor) raises TensorError -> Tensor:
+        """Returns whether both elements are nonzero, with broadcasting.
 
         Args:
-            other: The right operand, of this tensor's shape.
+            other: The right operand.
 
         Returns:
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes differ (they are not broadcast), or the tensors
+            TensorError: If the shapes do not broadcast together, or the tensors
                 are on different devices.
         """
-        return Tensor(self.bool().uop().alu2(OP_AND, other.bool().uop()))
+        return self.bool()._binary(OP_AND, other.bool())
 
-    def logical_or(self, other: Tensor) raises -> Tensor:
-        """Returns whether either element is nonzero, elementwise.
+    def logical_or(self, other: Tensor) raises TensorError -> Tensor:
+        """Returns whether either element is nonzero, with broadcasting.
 
         Args:
-            other: The right operand, of this tensor's shape.
+            other: The right operand.
 
         Returns:
             A `bool` tensor.
 
         Raises:
-            Error: If the shapes differ (they are not broadcast), or the tensors
+            TensorError: If the shapes do not broadcast together, or the tensors
                 are on different devices.
         """
-        return Tensor(self.bool().uop().alu2(OP_OR, other.bool().uop()))
+        return self.bool()._binary(OP_OR, other.bool())
 
-    def ceil(self) raises -> Tensor:
+    def ceil(self) raises TensorError -> Tensor:
         """Rounds every element up.
 
         Returns:
@@ -2706,15 +2775,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             floats.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         if not self.dtype().is_float():
             return self
         var b = self.trunc()
         return self.gt(b).where(b + 1.0, b)
 
-    def square(self) raises -> Tensor:
+    def square(self) raises TensorError -> Tensor:
         """Returns `x * x` for every element `x`.
 
         Returns:
@@ -2722,78 +2791,80 @@ struct Tensor(ImplicitlyCopyable, Writable):
             give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var x = self._in_full()
         return x * x
 
-    def abs(self) raises -> Tensor:
+    def abs(self) raises TensorError -> Tensor:
         """Returns the absolute value of every element.
 
         Returns:
             A tensor of the same type.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.lt(0.0).where(self.neg(), self)
 
-    def sign(self) raises -> Tensor:
+    def sign(self) raises TensorError -> Tensor:
         """Returns the sign of every element.
 
         Returns:
-            A tensor of the same type holding -1, 0, or 1.
+            A tensor of the same type holding -1, 0, or 1: this tensor itself if
+            it is `bool`.
 
         Raises:
-            Error: If the tensor is `bool`.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
+        if self.dtype().is_bool():
+            return self
         return self.gt(0.0).cast(self.dtype()) - self.lt(0.0).cast(self.dtype())
 
-    def relu(self) raises -> Tensor:
+    def relu(self) raises TensorError -> Tensor:
         """Returns `max(x, 0)` for every element `x`.
 
         Returns:
             A tensor of this one's type, or `int32` if that is `bool`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.maximum(self._scalar(0.0, True))
 
-    def sigmoid(self) raises -> Tensor:
+    def sigmoid(self) raises TensorError -> Tensor:
         """Returns the logistic function `1 / (1 + exp(-x))` of every element.
-
-        Convert `bool` and unsigned tensors to a float first: `-x` is computed
-        in their type.
 
         Returns:
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
-        var y = (1.0 + self.neg().exp()).reciprocal()
+        var x = self if self.dtype().is_float() else self.float()
+        var y = (1.0 + x.neg().exp()).reciprocal()
         return y.cast(self.dtype()) if self.dtype().is_half() else y
 
-    def tanh(self) raises -> Tensor:
+    def tanh(self) raises TensorError -> Tensor:
         """Returns the hyperbolic tangent of every element.
 
         Returns:
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var x = self._in_full()
         var y = 2.0 * (2.0 * x).sigmoid() - 1.0
         return y.cast(self.dtype()) if self.dtype().is_half() else y
 
-    def gelu(self) raises -> Tensor:
+    def gelu(self) raises TensorError -> Tensor:
         """Returns the Gaussian error linear unit of every element, by its tanh
         approximation.
 
@@ -2801,8 +2872,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         # The gradient builds the gate again from `x` (`_gelu_slope`), so
         # that `x` is all the backward pass needs kept. `detach` makes this
@@ -2813,14 +2884,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var y = Tensor((fixed * fixed._gelu_gate()).uop().as_gelu(x.uop()))
         return y.cast(self.dtype()) if self.dtype().is_half() else y
 
-    def _gelu_gate(self) raises -> Tensor:
+    def _gelu_gate(self) raises TensorError -> Tensor:
         """What `gelu` multiplies `x` by: `(1 + tanh(u)) / 2`, which is
         `sigmoid(2 * u)`, for `u = sqrt(2 / pi) * (x + 0.044715 * x**3)`."""
         return (
             _GELU_SCALE * (self + _GELU_CUBIC * self * self * self)
         ).sigmoid()
 
-    def _gelu_slope(self) raises -> Tensor:
+    def _gelu_slope(self) raises TensorError -> Tensor:
         """The derivative of `gelu`, for `gradient`."""
         var gate = self._gelu_gate()
         # Multiplied in this order, a large `x` is made small by the gate
@@ -2828,25 +2899,24 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var t = self * gate * (1.0 - gate) * _GELU_SCALE
         return gate + t + t * self * self * (3.0 * _GELU_CUBIC)
 
-    def silu(self) raises -> Tensor:
+    def silu(self) raises TensorError -> Tensor:
         """Returns the sigmoid linear unit `x * sigmoid(x)` (swish) of every
         element.
-
-        Convert `bool` and unsigned tensors to a float first: `-x` is computed
-        in their type.
 
         Returns:
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var x = self._in_full()
         var y = x * x.sigmoid()
         return y.cast(self.dtype()) if self.dtype().is_half() else y
 
-    def leaky_relu(self, neg_slope: Float64 = 0.01) raises -> Tensor:
+    def leaky_relu(
+        self, neg_slope: Float64 = 0.01
+    ) raises TensorError -> Tensor:
         """Returns `x` for every element that is not negative, `neg_slope * x`
         for the others.
 
@@ -2857,12 +2927,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.lt(0.0).where(self * neg_slope, self)
 
-    def softplus(self, beta: Float64 = 1.0) raises -> Tensor:
+    def softplus(self, beta: Float64 = 1.0) raises TensorError -> Tensor:
         """Returns `log(1 + exp(beta * x)) / beta` for every element `x`.
 
         Args:
@@ -2874,13 +2944,13 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var x = self._in_full()
         return (1.0 + (x * beta).exp()).log() * (1.0 / beta)
 
-    def clip(self, lo: Float64, hi: Float64) raises -> Tensor:
+    def clip(self, lo: Float64, hi: Float64) raises TensorError -> Tensor:
         """Limits every element to [`lo`, `hi`].
 
         Args:
@@ -2892,8 +2962,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of this one's type if that is a float, else `float32`.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.maximum(self._scalar(lo, False)).minimum(
             self._scalar(hi, False)
@@ -2901,15 +2971,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     # ---- movement
 
-    def _axis(self, axis: Int) raises -> Int:
+    def _axis(self, axis: Int) raises TensorError -> Int:
         """`axis` as a nonnegative dimension index."""
         var n = self.ndim()
         var a = axis + n if axis < 0 else axis
         if a < 0 or a >= n:
-            raise Error(t"axis {axis} out of range for {n} dimensions")
+            raise TensorError(
+                .index, t"axis {axis} out of range for {n} dimensions"
+            )
         return a
 
-    def reshape(self, shape: List[Int]) raises -> Tensor:
+    def reshape(self, shape: List[Int]) raises TensorError -> Tensor:
         """Reinterprets the elements, in row-major order, as another shape.
 
         Args:
@@ -2920,8 +2992,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the new shape.
 
         Raises:
-            Error: If the number of elements differs, more than one size is -1,
-                or one is less than that.
+            TensorError: If the number of elements differs, more than one size
+                is -1, or one is less than that.
         """
         var sh = shape.copy()
         var known = 1
@@ -2929,17 +3001,21 @@ struct Tensor(ImplicitlyCopyable, Writable):
         for i in range(len(sh)):
             if sh[i] == -1:
                 if infer >= 0:
-                    raise Error("only one dimension of a reshape can be -1")
+                    raise TensorError(
+                        .value, "only one dimension of a reshape can be -1"
+                    )
                 infer = i
             else:
                 known *= sh[i]
         if infer >= 0:
             if known == 0 or self.numel() % known != 0:
-                raise Error(t"cannot reshape {self.shape()} to {shape}")
+                raise TensorError(
+                    .shape, t"cannot reshape {self.shape()} to {shape}"
+                )
             sh[infer] = self.numel() // known
         return Tensor(self.uop().reshape(sh))
 
-    def reshape(self, *shape: Int) raises -> Tensor:
+    def reshape(self, *shape: Int) raises TensorError -> Tensor:
         """Reinterprets the elements, in row-major order, as another shape.
 
         Args:
@@ -2950,12 +3026,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the new shape.
 
         Raises:
-            Error: If the number of elements differs, more than one size is -1,
-                or one is less than that.
+            TensorError: If the number of elements differs, more than one size
+                is -1, or one is less than that.
         """
         return self.reshape(_list(shape))
 
-    def flatten(self, start: Int = 0, end: Int = -1) raises -> Tensor:
+    def flatten(
+        self, start: Int = 0, end: Int = -1
+    ) raises TensorError -> Tensor:
         """Merges dimensions `start` through `end` into one.
 
         Args:
@@ -2968,8 +3046,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             1.
 
         Raises:
-            Error: If `start` or `end` is out of range for a tensor that is not
-                a scalar.
+            TensorError: If `start` or `end` is out of range for a tensor that
+                is not a scalar.
         """
         if self.ndim() == 0:
             return self.reshape(1)
@@ -2987,7 +3065,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
                     out.append(merged)
         return Tensor(self.uop().reshape(out))
 
-    def unsqueeze(self, dim: Int) raises -> Tensor:
+    def unsqueeze(self, dim: Int) raises TensorError -> Tensor:
         """Inserts a dimension of size 1 at `dim`.
 
         Args:
@@ -2997,17 +3075,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of one more dimension.
 
         Raises:
-            Error: If `dim` is out of range for the result.
+            TensorError: If `dim` is out of range for the result.
         """
         var n = self.ndim()
         var d = dim + n + 1 if dim < 0 else dim
         if d < 0 or d > n:
-            raise Error(t"unsqueeze dim {dim} out of range")
+            raise TensorError(.index, t"unsqueeze dim {dim} out of range")
         var shape = self.shape()
         shape.insert(d, 1)
         return Tensor(self.uop().reshape(shape))
 
-    def squeeze(self, dim: Int) raises -> Tensor:
+    def squeeze(self, dim: Int) raises TensorError -> Tensor:
         """Removes dimension `dim` if its size is 1.
 
         Args:
@@ -3017,7 +3095,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of one dimension less, or this one if the size is not 1.
 
         Raises:
-            Error: If `dim` is out of range.
+            TensorError: If `dim` is out of range.
         """
         var d = self._axis(dim)
         var shape = self.shape()
@@ -3026,15 +3104,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
         _ = shape.pop(d)
         return Tensor(self.uop().reshape(shape))
 
-    def squeeze(self) raises -> Tensor:
+    def squeeze(self) raises TensorError -> Tensor:
         """Removes every dimension of size 1.
 
         Returns:
             A tensor of the same elements.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var out = List[Int]()
         for s in self.shape():
@@ -3042,7 +3120,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 out.append(s)
         return Tensor(self.uop().reshape(out))
 
-    def permute(self, axes: List[Int]) raises -> Tensor:
+    def permute(self, axes: List[Int]) raises TensorError -> Tensor:
         """Reorders the dimensions.
 
         Args:
@@ -3053,14 +3131,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the same elements, rearranged.
 
         Raises:
-            Error: If `axes` does not hold every dimension once.
+            TensorError: If `axes` does not hold every dimension once.
         """
         var a = List[Int]()
         for x in axes:
             a.append(self._axis(x))
         return Tensor(self.uop().permute(a))
 
-    def permute(self, *axes: Int) raises -> Tensor:
+    def permute(self, *axes: Int) raises TensorError -> Tensor:
         """Reorders the dimensions.
 
         Args:
@@ -3071,11 +3149,13 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the same elements, rearranged.
 
         Raises:
-            Error: If `axes` does not hold every dimension once.
+            TensorError: If `axes` does not hold every dimension once.
         """
         return self.permute(_list(axes))
 
-    def transpose(self, dim0: Int = 1, dim1: Int = 0) raises -> Tensor:
+    def transpose(
+        self, dim0: Int = 1, dim1: Int = 0
+    ) raises TensorError -> Tensor:
         """Swaps two dimensions.
 
         Args:
@@ -3086,7 +3166,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the same elements, rearranged.
 
         Raises:
-            Error: If either dimension is out of range.
+            TensorError: If either dimension is out of range.
         """
         var a = self._axis(dim0)
         var b = self._axis(dim1)
@@ -3097,15 +3177,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
         axes[b] = a
         return Tensor(self.uop().permute(axes))
 
-    def T(self) raises -> Tensor:
+    def T(self) raises TensorError -> Tensor:
         """Reverses the order of the dimensions, which transposes a matrix.
 
         Returns:
             A tensor of the same elements, rearranged.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         var axes = List[Int]()
         var n = self.ndim()
@@ -3113,7 +3193,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             axes.append(n - 1 - d)
         return Tensor(self.uop().permute(axes))
 
-    def expand(self, shape: List[Int]) raises -> Tensor:
+    def expand(self, shape: List[Int]) raises TensorError -> Tensor:
         """Broadcasts to another shape: repeats dimensions of size 1, and adds
         leading ones.
 
@@ -3124,8 +3204,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the new shape.
 
         Raises:
-            Error: If a dimension changes whose size is not 1, there are fewer
-                than before, or a new one is -1.
+            TensorError: If a dimension changes whose size is not 1, there are
+                fewer than before, or a new one is -1.
         """
         var mine = self.shape()
         var sh = shape.copy()
@@ -3133,11 +3213,13 @@ struct Tensor(ImplicitlyCopyable, Writable):
         for i in range(len(sh)):
             if sh[i] == -1:
                 if i < lead:
-                    raise Error("expand: -1 for a new leading dimension")
+                    raise TensorError(
+                        .value, "expand: -1 for a new leading dimension"
+                    )
                 sh[i] = mine[i - lead]
         return Tensor(self.uop().broadcast_to(sh))
 
-    def expand(self, *shape: Int) raises -> Tensor:
+    def expand(self, *shape: Int) raises TensorError -> Tensor:
         """Broadcasts to another shape: repeats dimensions of size 1, and adds
         leading ones.
 
@@ -3148,12 +3230,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the new shape.
 
         Raises:
-            Error: If a dimension changes whose size is not 1, there are fewer
-                than before, or a new one is -1.
+            TensorError: If a dimension changes whose size is not 1, there are
+                fewer than before, or a new one is -1.
         """
         return self.expand(_list(shape))
 
-    def pad(self, padding: List[Int]) raises -> Tensor:
+    def pad(self, padding: List[Int]) raises TensorError -> Tensor:
         """Pads with zeros.
 
         Args:
@@ -3164,12 +3246,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor larger by the padding.
 
         Raises:
-            Error: If there are not two numbers for each dimension, or one is
-                negative.
+            TensorError: If there are not two numbers for each dimension, or one
+                is negative.
         """
         return Tensor(self.uop().pad(padding))
 
-    def shrink(self, bounds: List[Int]) raises -> Tensor:
+    def shrink(self, bounds: List[Int]) raises TensorError -> Tensor:
         """Keeps a range of the indices of each dimension.
 
         Args:
@@ -3180,12 +3262,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the elements within all ranges.
 
         Raises:
-            Error: If there are not two numbers for each dimension, or a range
-                is out of bounds or ends before it starts.
+            TensorError: If there are not two numbers for each dimension, or a
+                range is out of bounds or ends before it starts.
         """
         return Tensor(self.uop().shrink(bounds))
 
-    def slice(self, dim: Int, start: Int, end: Int) raises -> Tensor:
+    def slice(
+        self, dim: Int, start: Int, end: Int
+    ) raises TensorError -> Tensor:
         """Keeps a range of the indices of dimension `dim`.
 
         Args:
@@ -3198,8 +3282,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the elements within the range.
 
         Raises:
-            Error: If `dim` is out of range, or the range starts out of bounds
-                or after it ends.
+            TensorError: If `dim` is out of range, or the range starts out of
+                bounds or after it ends.
         """
         var d = self._axis(dim)
         var shape = self.shape()
@@ -3212,7 +3296,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             arg.append(hi if i == d else shape[i])
         return Tensor(self.uop().shrink(arg))
 
-    def select(self, dim: Int, index: Int) raises -> Tensor:
+    def select(self, dim: Int, index: Int) raises TensorError -> Tensor:
         """Takes one index of dimension `dim`, dropping the dimension.
 
         Args:
@@ -3223,18 +3307,20 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of one dimension less.
 
         Raises:
-            Error: If `dim` or `index` is out of range.
+            TensorError: If `dim` or `index` is out of range.
         """
         var d = self._axis(dim)
         var shape = self.shape()
         var i = index + shape[d] if index < 0 else index
         if i < 0 or i >= shape[d]:
-            raise Error(t"index {index} out of range for size {shape[d]}")
+            raise TensorError(
+                .index, t"index {index} out of range for size {shape[d]}"
+            )
         var s = self.slice(d, i, i + 1)
         _ = shape.pop(d)
         return s.reshape(shape)
 
-    def gather(self, dim: Int, index: Tensor) raises -> Tensor:
+    def gather(self, dim: Int, index: Tensor) raises TensorError -> Tensor:
         """Takes the elements at `index` along dimension `dim`.
 
         For a matrix and `dim` 0 it is `out[i][j] = self[index[i][j]][j]`.
@@ -3251,29 +3337,36 @@ struct Tensor(ImplicitlyCopyable, Writable):
             index is negative or past the end.
 
         Raises:
-            Error: If the shapes do not fit, `dim` is out of range, the indices
-                are not integers, or the tensors are on different devices.
+            TensorError: If the shapes do not fit, `dim` is out of range, the
+                indices are not integers, or the tensors are on different
+                devices.
         """
         var d = self._axis(dim)
         var shape = self.shape()
         var index_shape = index.shape()
         if len(index_shape) != len(shape):
-            raise Error(
-                t"gather(): indices of shape {index_shape} for a tensor of"
-                t" shape {shape}"
+            raise TensorError(
+                .shape,
+                (
+                    t"gather(): indices of shape {index_shape} for a tensor of"
+                    t" shape {shape}"
+                ),
             )
         var keep = List[Int]()
         for i in range(len(shape)):
             if i != d and index_shape[i] > shape[i]:
-                raise Error(
-                    t"gather(): indices of shape {index_shape} for a tensor"
-                    t" of shape {shape}"
+                raise TensorError(
+                    .shape,
+                    (
+                        t"gather(): indices of shape {index_shape} for a tensor"
+                        t" of shape {shape}"
+                    ),
                 )
             keep.append(0)
             keep.append(shape[i] if i == d else index_shape[i])
         return Tensor(self.uop().shrink(keep).gather(d, index.uop()))
 
-    def take_rows(self, rows: Tensor) raises -> Tensor:
+    def take_rows(self, rows: Tensor) raises TensorError -> Tensor:
         """Takes the given indices of dimension 0: an embedding lookup.
 
         The gradient reaches this tensor, and adds up over an index that occurs
@@ -3288,12 +3381,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             raises an error if an index is negative or past the end.
 
         Raises:
-            Error: If this tensor is a scalar, the indices are not integers, or
-                the tensors are on different devices.
+            TensorError: If this tensor is a scalar, the indices are not
+                integers, or the tensors are on different devices.
         """
         var shape = self.shape()
         if len(shape) == 0:
-            raise Error("take_rows() of a scalar")
+            raise TensorError(.shape, "take_rows() of a scalar")
         # One index for each row, seen at every element of it.
         var column = List[Int](length=len(shape), fill=1)
         column[0] = rows.numel()
@@ -3306,7 +3399,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             out_shape
         )
 
-    def take_rows(self, rows: List[Int]) raises -> Tensor:
+    def take_rows(self, rows: List[Int]) raises TensorError -> Tensor:
         """Takes the given indices of dimension 0.
 
         See the overload taking a tensor of indices, which a `MiniJit` can
@@ -3320,12 +3413,16 @@ struct Tensor(ImplicitlyCopyable, Writable):
             an error if an index is negative or past the end.
 
         Raises:
-            Error: If this tensor is a scalar, or a `MiniJit` is capturing.
+            TensorError: If this tensor is a scalar, or a `MiniJit` is
+                capturing.
         """
         if runtime()[].recording:
-            raise Error(
-                "take_rows() with host indices inside a MiniJit: pass the"
-                " indices as a tensor"
+            raise TensorError(
+                .state,
+                (
+                    "take_rows() with host indices inside a MiniJit: pass the"
+                    " indices as a tensor"
+                ),
             )
         return self.take_rows(self._beside(Tensor(rows)))
 
@@ -3336,7 +3433,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         src: Tensor,
         reduce: String,
         include_self: Bool = True,
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Adds elements of `src` to this tensor's at `index` along dimension
         `dim`.
 
@@ -3360,15 +3457,18 @@ struct Tensor(ImplicitlyCopyable, Writable):
             index is negative or past the end.
 
         Raises:
-            Error: If the shapes do not fit, `dim` is out of range, the types
-                differ or are `bool`, the indices are not integers, `reduce` is
-                not `"sum"`, or the tensors are on different devices.
+            TensorError: If the shapes do not fit, `dim` is out of range, the
+                types differ or are `bool`, the indices are not integers,
+                `reduce` is not `"sum"`, or the tensors are on different
+                devices.
         """
         if reduce != "sum":
-            raise Error(t"scatter_reduce(): '{reduce}' is not supported")
+            raise TensorError(
+                .value, t"scatter_reduce(): '{reduce}' is not supported"
+            )
         if src.dtype() != self.dtype():
-            raise Error(
-                t"scatter_reduce() of {src.dtype()} into {self.dtype()}"
+            raise TensorError(
+                .dtype, t"scatter_reduce() of {src.dtype()} into {self.dtype()}"
             )
         var d = self._axis(dim)
         var shape = self.shape()
@@ -3383,9 +3483,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 ):
                     fits = False
         if not fits:
-            raise Error(
-                t"scatter_reduce() of {src_shape} into {shape} by indices of"
-                t" shape {index_shape}"
+            raise TensorError(
+                .shape,
+                (
+                    t"scatter_reduce() of {src_shape} into {shape} by indices"
+                    t" of shape {index_shape}"
+                ),
             )
         var keep = List[Int]()
         var pad = List[Int]()
@@ -3404,7 +3507,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var count = Tensor(ones.scatter_add(d, index.uop(), shape[d]).pad(pad))
         return count.gt(0).where(added, self)
 
-    def __getitem__(self, *index: Int) raises -> Tensor:
+    def __getitem__(self, *index: Int) raises TensorError -> Tensor:
         """Indexes the leading dimensions, dropping them.
 
         Args:
@@ -3415,15 +3518,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the dimensions that are left.
 
         Raises:
-            Error: If an index is out of range, or there are more indices than
-                dimensions.
+            TensorError: If an index is out of range, or there are more indices
+                than dimensions.
         """
         var out = self
         for i in index:
             out = out.select(0, i)
         return out
 
-    def __getitem__(self, index: Tensor) raises -> Tensor:
+    def __getitem__(self, index: Tensor) raises TensorError -> Tensor:
         """Takes the given indices of dimension 0, negative ones counting from
         the end.
 
@@ -3437,8 +3540,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             raises an error if an index is out of range.
 
         Raises:
-            Error: If this tensor is a scalar, the indices are not integers, or
-                the tensors are on different devices.
+            TensorError: If this tensor is a scalar, the indices are not
+                integers, or the tensors are on different devices.
         """
         var dt = index.dtype()
         if self.ndim() == 0 or not dt.is_int() or dt.is_unsigned():
@@ -3454,7 +3557,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Tensor(from_end.where(i.alu2(OP_ADD, i.const_like(n)), i))
         )
 
-    def flip(self, *axes: Int) raises -> Tensor:
+    def flip(self, *axes: Int) raises TensorError -> Tensor:
         """Reverses the order of the elements along the given dimensions.
 
         Args:
@@ -3464,7 +3567,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the same shape.
 
         Raises:
-            Error: If a dimension is out of range.
+            TensorError: If a dimension is out of range.
         """
         var flags = List[Int](length=self.ndim(), fill=0)
         for a in axes:
@@ -3481,7 +3584,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         """
         return Tensor(self.uop().contiguous())
 
-    def repeat(self, repeats: List[Int]) raises -> Tensor:
+    def repeat(self, repeats: List[Int]) raises TensorError -> Tensor:
         """Tiles the tensor along each dimension.
 
         Args:
@@ -3492,12 +3595,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor `repeats[d]` times as large in each dimension `d`.
 
         Raises:
-            Error: If there are fewer counts than dimensions.
+            TensorError: If there are fewer counts than dimensions.
         """
         var shape = self.shape()
         var lead = len(repeats) - len(shape)
         if lead < 0:
-            raise Error("repeat needs a count for every dimension")
+            raise TensorError(
+                .value, "repeat needs a count for every dimension"
+            )
         var base = List[Int](length=lead, fill=1)
         for s in shape:
             base.append(s)
@@ -3513,14 +3618,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return self.reshape(unsq).expand(exp).reshape(final)
 
     @staticmethod
-    def cat(tensors: List[Tensor], dim: Int = 0) raises -> Tensor:
+    def cat(tensors: List[Tensor], dim: Int = 0) raises TensorError -> Tensor:
         """Joins tensors along dimension `dim`.
 
-        The other dimensions should be equal, but are not checked to be: they
-        are broadcast.
-
         Args:
-            tensors: The tensors, all of as many dimensions.
+            tensors: The tensors, all of the same shape but for `dim`.
             dim: The dimension to join along; negative counts from the end
                 (defaults to 0).
 
@@ -3528,16 +3630,30 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the promoted type, as large along `dim` as all together.
 
         Raises:
-            Error: If there are no tensors, `dim` is out of range, the other
-                dimensions do not broadcast together, or the tensors are on
+            TensorError: If there are no tensors, `dim` is out of range, their
+                shapes differ in another dimension, or the tensors are on
                 different devices.
         """
         if len(tensors) == 0:
-            raise Error("cat of no tensors")
+            raise TensorError(.shape, "cat of no tensors")
         var d = tensors[0]._axis(dim)
+        var first = tensors[0].shape()
         var total = 0
         for t in tensors:
-            total += t.shape()[d]
+            var shape = t.shape()
+            var fits = len(shape) == len(first)
+            if fits:
+                for i in range(len(shape)):
+                    fits = fits and (i == d or shape[i] == first[i])
+            if not fits:
+                raise TensorError(
+                    .shape,
+                    (
+                        t"cannot join shapes {first} and {shape} along"
+                        t" dimension {d}"
+                    ),
+                )
+            total += shape[d]
         # Pad each to the full size at its position; the sum is the join.
         var out = tensors[0]
         var before = 0
@@ -3552,7 +3668,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         return out
 
     @staticmethod
-    def stack(tensors: List[Tensor], dim: Int = 0) raises -> Tensor:
+    def stack(tensors: List[Tensor], dim: Int = 0) raises TensorError -> Tensor:
         """Joins tensors along a new dimension.
 
         Args:
@@ -3564,8 +3680,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the promoted type, of size `len(tensors)` along `dim`.
 
         Raises:
-            Error: If there are no tensors, `dim` is out of range, the shapes do
-                not broadcast together, or the tensors are on different devices.
+            TensorError: If there are no tensors, `dim` is out of range, the
+                shapes differ, or the tensors are on different devices.
         """
         var parts = List[Tensor]()
         for t in tensors:
@@ -3576,7 +3692,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def _reduce(
         self, rop: Int, axes: List[Int], keepdim: Bool
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Reduces over `axes` (all dimensions when empty)."""
         var n = self.ndim()
         var flags = List[Bool](length=n, fill=False)
@@ -3598,7 +3714,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             r = r.reshape(out_shape)
         return Tensor(r)
 
-    def sum(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
+    def sum(
+        self, *axis: Int, keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the sum over the given dimensions.
 
         Args:
@@ -3613,12 +3731,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             back, as in tinygrad, except where `autocast` is on.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         return self.sum(_list(axis), keepdim)
 
-    def sum(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
+    def sum(
+        self, axes: List[Int], keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the sum over the given dimensions.
 
         Args:
@@ -3633,8 +3753,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             back, as in tinygrad, except where `autocast` is on.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         var x = self.cast(sum_acc_dtype(self.dtype()))
         var s = x._reduce(REDUCE_SUM, axes, keepdim)
@@ -3642,7 +3762,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             return s.cast(self.dtype())
         return s
 
-    def max(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
+    def max(
+        self, *axis: Int, keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the maximum over the given dimensions.
 
         Args:
@@ -3655,12 +3777,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The largest elements, in this tensor's type.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         return self._reduce(REDUCE_MAX, _list(axis), keepdim)
 
-    def max(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
+    def max(
+        self, axes: List[Int], keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the maximum over the given dimensions.
 
         Args:
@@ -3673,16 +3797,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The largest elements, in this tensor's type.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         return self._reduce(REDUCE_MAX, axes, keepdim)
 
-    def min(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
+    def min(
+        self, *axis: Int, keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the minimum over the given dimensions.
-
-        It is computed as `-max(-x)`, so it is wrong where negation is: for 0 in
-        an unsigned type, and the least value of a signed one.
 
         Args:
             axis: The dimensions; negative ones count from the end. None stand
@@ -3694,16 +3817,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The smallest elements, in this tensor's type.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         return self.min(_list(axis), keepdim)
 
-    def min(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
+    def min(
+        self, axes: List[Int], keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the minimum over the given dimensions.
-
-        It is computed as `-max(-x)`, so it is wrong where negation is: for 0 in
-        an unsigned type, and the least value of a signed one.
 
         Args:
             axes: The dimensions; negative ones count from the end. An empty
@@ -3715,12 +3837,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The smallest elements, in this tensor's type.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
-        return self.neg()._reduce(REDUCE_MAX, axes, keepdim).neg()
+        return self._reversed()._reduce(REDUCE_MAX, axes, keepdim)._reversed()
 
-    def _count(self, axes: List[Int]) raises -> Int:
+    def _count(self, axes: List[Int]) raises TensorError -> Int:
         """The number of elements reduced over `axes`."""
         if len(axes) == 0:
             return self.numel()
@@ -3734,7 +3856,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 c *= shape[d]
         return c
 
-    def mean(self, *axis: Int, keepdim: Bool = False) raises -> Tensor:
+    def mean(
+        self, *axis: Int, keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the mean over the given dimensions.
 
         Args:
@@ -3748,12 +3872,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             latter are converted back.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         return self.mean(_list(axis), keepdim)
 
-    def mean(self, axes: List[Int], keepdim: Bool = False) raises -> Tensor:
+    def mean(
+        self, axes: List[Int], keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns the mean over the given dimensions.
 
         Args:
@@ -3767,8 +3893,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             latter are converted back.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         var x = self
         if not x.dtype().is_float() or x.dtype().is_half():
@@ -3780,7 +3906,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def `var`(
         self, *axis: Int, keepdim: Bool = False, correction: Int = 1
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Returns the variance over the given dimensions.
 
         Args:
@@ -3796,14 +3922,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The latter are converted back.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         return self.`var`(_list(axis), keepdim, correction)
 
     def `var`(
         self, axes: List[Int], keepdim: Bool = False, correction: Int = 1
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Returns the variance over the given dimensions.
 
         Args:
@@ -3819,8 +3945,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             The latter are converted back.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         var x = self
         if not x.dtype().is_float() or x.dtype().is_half():
@@ -3835,7 +3961,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def std(
         self, *axis: Int, keepdim: Bool = False, correction: Int = 1
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Returns the standard deviation over the given dimensions.
 
         Args:
@@ -3851,14 +3977,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             integers and 16-bit floats. The latter are converted back.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         return self.std(_list(axis), keepdim, correction)
 
     def std(
         self, axes: List[Int], keepdim: Bool = False, correction: Int = 1
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Returns the standard deviation over the given dimensions.
 
         Args:
@@ -3874,15 +4000,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             integers and 16-bit floats. The latter are converted back.
 
         Raises:
-            Error: If a dimension is out of range, or one that is reduced has
-                size 0.
+            TensorError: If a dimension is out of range, or one that is reduced
+                has size 0.
         """
         if self.dtype().is_half():
             var y = self.float().`var`(axes, keepdim, correction).sqrt()
             return y.cast(self.dtype())
         return self.`var`(axes, keepdim, correction).sqrt()
 
-    def argmax(self, axis: Int = -1) raises -> Tensor:
+    def argmax(self, axis: Int = -1) raises TensorError -> Tensor:
         """Returns the index of the first maximum along `axis`.
 
         Args:
@@ -3893,7 +4019,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             An `int32` tensor.
 
         Raises:
-            Error: If `axis` is out of range or has size 0.
+            TensorError: If `axis` is out of range or has size 0.
         """
         var a = self._axis(axis)
         var n = self.shape()[a]
@@ -3905,11 +4031,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var hit = (m.cast(DT.int32) * w)._reduce(REDUCE_MAX, [a], False)
         return n - hit
 
-    def argmin(self, axis: Int = -1) raises -> Tensor:
+    def argmin(self, axis: Int = -1) raises TensorError -> Tensor:
         """Returns the index of the first minimum along `axis`.
-
-        It is `argmax()` of `-x`, so it is wrong where negation is: for 0 in an
-        unsigned type, and the least value of a signed one.
 
         Args:
             axis: The dimension, which the result lacks; negative counts from
@@ -3919,15 +4042,31 @@ struct Tensor(ImplicitlyCopyable, Writable):
             An `int32` tensor.
 
         Raises:
-            Error: If `axis` is out of range or has size 0.
+            TensorError: If `axis` is out of range or has size 0.
         """
-        return self.neg().argmax(axis)
+        return self._reversed().argmax(axis)
 
-    def logsumexp(self, axis: Int = -1, keepdim: Bool = False) raises -> Tensor:
+    def _minus(self, m: Tensor) raises TensorError -> Tensor:
+        """`self - m` in floats, for an `m` of the same type that no element
+        exceeds: integers are subtracted as such, without overflow."""
+        if self.dtype().is_float():
+            return self - m
+        var dt = DT.uint8  # for `bool` too
+        match self.dtype().itemsize():
+            case 2:
+                dt = DT.uint16
+            case 4:
+                dt = DT.uint32
+            case 8:
+                dt = DT.uint64
+            case _:
+                pass
+        return (m.cast(dt) - self.cast(dt)).float().neg()
+
+    def logsumexp(
+        self, axis: Int = -1, keepdim: Bool = False
+    ) raises TensorError -> Tensor:
         """Returns `log(sum(exp(x)))` along `axis`, computed stably.
-
-        Convert unsigned tensors to a float first: the maximum is subtracted in
-        their type.
 
         Args:
             axis: The dimension; negative counts from the end (defaults to -1).
@@ -3939,21 +4078,17 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: If `axis` is out of range or has size 0, or the tensor is
-                `bool`.
+            TensorError: If `axis` is out of range or has size 0.
         """
         var x = self._in_full()
         var m = x._reduce(REDUCE_MAX, [axis], True).detach()
-        var s = (x - m).exp()._reduce(REDUCE_SUM, [axis], True).log() + m
+        var s = x._minus(m).exp()._reduce(REDUCE_SUM, [axis], True).log() + m
         if keepdim:
             return s
         return s.squeeze(axis)
 
-    def softmax(self, axis: Int = -1) raises -> Tensor:
+    def softmax(self, axis: Int = -1) raises TensorError -> Tensor:
         """Returns the exponentials normalized to sum to 1 along `axis`.
-
-        Convert unsigned tensors to a float first: the maximum is subtracted in
-        their type.
 
         Args:
             axis: The dimension; negative counts from the end (defaults to -1).
@@ -3963,19 +4098,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: If `axis` is out of range or has size 0, or the tensor is
-                `bool`.
+            TensorError: If `axis` is out of range or has size 0.
         """
         var x = self._in_full()
-        var m = x - x._reduce(REDUCE_MAX, [axis], True).detach()
+        var m = x._minus(x._reduce(REDUCE_MAX, [axis], True).detach())
         var e = m.exp()
         return e / e._reduce(REDUCE_SUM, [axis], True)
 
-    def log_softmax(self, axis: Int = -1) raises -> Tensor:
+    def log_softmax(self, axis: Int = -1) raises TensorError -> Tensor:
         """Returns the logarithm of `softmax()`, computed stably.
-
-        Convert unsigned tensors to a float first: the maximum is subtracted in
-        their type.
 
         Args:
             axis: The dimension; negative counts from the end (defaults to -1).
@@ -3985,16 +4116,15 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: If `axis` is out of range or has size 0, or the tensor is
-                `bool`.
+            TensorError: If `axis` is out of range or has size 0.
         """
         var x = self._in_full()
-        var m = x - x._reduce(REDUCE_MAX, [axis], True).detach()
+        var m = x._minus(x._reduce(REDUCE_MAX, [axis], True).detach())
         return m - m.exp()._reduce(REDUCE_SUM, [axis], True).log()
 
     # ---- linear algebra
 
-    def dot(self, w: Tensor) raises -> Tensor:
+    def dot(self, w: Tensor) raises TensorError -> Tensor:
         """Returns the matrix product of this tensor and `w`.
 
         It sums over the last dimension of this tensor and the second-to-last of
@@ -4010,23 +4140,25 @@ struct Tensor(ImplicitlyCopyable, Writable):
             converted to its type.
 
         Raises:
-            Error: If either tensor is a scalar, the shapes do not fit, or the
-                tensors are on different devices.
+            TensorError: If either tensor is a scalar, the shapes do not fit, or
+                the tensors are on different devices.
         """
         return self._dot(w, rounded=True)
 
-    def _dot(self, w: Tensor, *, rounded: Bool) raises -> Tensor:
+    def _dot(self, w: Tensor, *, rounded: Bool) raises TensorError -> Tensor:
         """`dot`, whose result for two 16-bit floats is the sum in `float32`
         if not `rounded`."""
         var n1 = self.ndim()
         var n2 = w.ndim()
         if n1 == 0 or n2 == 0:
-            raise Error("dot needs tensors of at least 1 dimension")
+            raise TensorError(
+                .shape, "dot needs tensors of at least 1 dimension"
+            )
         var sx = self.shape()
         var sw = w.shape()
         var k = min(n2, 2)
         if sx[n1 - 1] != sw[n2 - k]:
-            raise Error(t"cannot multiply shapes {sx} and {sw}")
+            raise TensorError(.shape, t"cannot multiply shapes {sx} and {sw}")
         var ones = min(min(n1 - 1, n2 - 1), 1)
         var xs = List[Int]()
         for i in range(n1 - 1):
@@ -4048,7 +4180,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             return x._sum_product(y, [x.ndim() - 1], False, rounded=rounded)
         return (x * y).sum(-1)
 
-    def matmul(self, w: Tensor) raises -> Tensor:
+    def matmul(self, w: Tensor) raises TensorError -> Tensor:
         """Returns the matrix product of this tensor and `w`; see `dot()`.
 
         Args:
@@ -4059,14 +4191,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             second-to-last of `w`.
 
         Raises:
-            Error: If either tensor is a scalar, the shapes do not fit, or the
-                tensors are on different devices.
+            TensorError: If either tensor is a scalar, the shapes do not fit, or
+                the tensors are on different devices.
         """
         return self.dot(w)
 
     def linear(
         self, weight: Tensor, bias: Optional[Tensor] = None
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Returns `self @ weight + bias`.
 
         Args:
@@ -4077,8 +4209,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor whose last dimension is of size `out` instead of `in`.
 
         Raises:
-            Error: If this tensor is a scalar, the shapes do not fit, or the
-                tensors are on different devices.
+            TensorError: If this tensor is a scalar, the shapes do not fit, or
+                the tensors are on different devices.
         """
         var y = self.dot(weight)
         if case .some(b) = bias:
@@ -4092,7 +4224,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         keepdim: Bool,
         *,
         rounded: Bool = True,
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """The sum of `self * other` over `axes`, in their promoted type. For
         two 16-bit floats it is computed in `float32`, which holds each
         product exactly, and rounded once, or not at all if not `rounded`.
@@ -4109,7 +4241,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     def _pool(
         self, kernel: List[Int], stride: List[Int], dilation: List[Int]
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Sliding windows over the last `len(kernel)` dimensions: the
         leading dimensions, then the window positions, then the offsets
         within a window. Trailing input that does not fill a window is
@@ -4138,8 +4270,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             axes.append(i)
         for j in range(nk):
             if kernel[j] > shape[p + j]:
-                raise Error(
-                    t"pool window {kernel} is larger than the input {shape}"
+                raise TensorError(
+                    .shape,
+                    t"pool window {kernel} is larger than the input {shape}",
                 )
             var o = (shape[p + j] - kernel[j]) // stride[j] + 1
             # The last window may end past o s - (s - k): pad to o s.
@@ -4175,7 +4308,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         stride: Int = 1,
         dilation: Int = 1,
         padding: Int = 0,
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Convolves this (batch, channels, spatial...) tensor with `weight`.
 
         Works for any number of spatial dimensions. As in tinygrad, the
@@ -4198,21 +4331,23 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of shape (batch, out channels, out spatial...).
 
         Raises:
-            Error: If the shapes and `groups` do not fit, a window is larger
-                than the padded input, `stride` or `dilation` is less than 1,
-                `padding` is negative, or the tensors are on different devices.
+            TensorError: If the shapes and `groups` do not fit, a window is
+                larger than the padded input, `stride` or `dilation` is less
+                than 1, `padding` is negative, or the tensors are on different
+                devices.
         """
         var xs = self.shape()
         var ws = weight.shape()
         var nd = len(ws) - 2
         if len(xs) != len(ws) or nd < 1:
-            raise Error(t"conv of input {xs} with weight {ws}")
+            raise TensorError(.shape, t"conv of input {xs} with weight {ws}")
         var bs = xs[0]
         var cout = ws[0]
         var cin = ws[1]
         if groups * cin != xs[1] or cout % groups != 0:
-            raise Error(
-                t"conv of input {xs} with weight {ws} and {groups} groups"
+            raise TensorError(
+                .shape,
+                t"conv of input {xs} with weight {ws} and {groups} groups",
             )
         var kernel = List[Int]()
         var strides = List[Int]()
@@ -4276,7 +4411,9 @@ struct Tensor(ImplicitlyCopyable, Writable):
             return ret + b._for_product().reshape(bsh)
         return ret
 
-    def max_pool2d(self, kernel: Int = 2, stride: Int = -1) raises -> Tensor:
+    def max_pool2d(
+        self, kernel: Int = 2, stride: Int = -1
+    ) raises TensorError -> Tensor:
         """Returns the maximum over square windows of the last two dimensions.
 
         Trailing input that does not fill a window is dropped.
@@ -4290,7 +4427,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor whose last two dimensions are the windows' positions.
 
         Raises:
-            Error: If a window is larger than the input, or `stride` is 0.
+            TensorError: If a window is larger than the input, or `stride` is 0.
 
         Preconditions:
             The tensor has at least 2 dimensions.
@@ -4306,11 +4443,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
             return ret
         return Tensor(ret.uop().as_max_pool(self.uop(), kernel, s))
 
-    def avg_pool2d(self, kernel: Int = 2, stride: Int = -1) raises -> Tensor:
+    def avg_pool2d(
+        self, kernel: Int = 2, stride: Int = -1
+    ) raises TensorError -> Tensor:
         """Returns the mean over square windows of the last two dimensions.
 
-        Trailing input that does not fill a window is dropped. Integers are
-        summed in their own type, which can overflow: convert narrow ones first.
+        Trailing input that does not fill a window is dropped.
 
         Args:
             kernel: The size of a window in each dimension (defaults to 2).
@@ -4318,11 +4456,12 @@ struct Tensor(ImplicitlyCopyable, Writable):
                 `kernel`).
 
         Returns:
-            A tensor whose last two dimensions are the windows' positions, of
-            `float32` if this one is not of floats.
+            A tensor whose last two dimensions are the windows' positions. The
+            means are computed in `float32` for integers and 16-bit floats. The
+            latter are converted back.
 
         Raises:
-            Error: If a window is larger than the input, or `stride` is 0.
+            TensorError: If a window is larger than the input, or `stride` is 0.
 
         Preconditions:
             The tensor has at least 2 dimensions.
@@ -4331,13 +4470,11 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var k: List[Int] = [kernel, kernel]
         var st: List[Int] = [s, s]
         var n = self.ndim()
-        return self._pool(k, st, [1, 1])._reduce(
-            REDUCE_SUM, [n, n + 1], False
-        ) * (1.0 / Float64(kernel * kernel))
+        return self._pool(k, st, [1, 1]).mean([n, n + 1])
 
     def batchnorm(
         self, weight: Tensor, bias: Tensor, mean: Tensor, invstd: Tensor
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Returns `(self - mean) * invstd * weight + bias`, by channels.
 
         The four vectors hold a value for each index of dimension 1, along which
@@ -4354,8 +4491,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             the type of the others and rounded once to this tensor's.
 
         Raises:
-            Error: If the vectors do not fit dimension 1, or the tensors are on
-                different devices.
+            TensorError: If the vectors do not fit dimension 1, or the tensors
+                are on different devices.
 
         Preconditions:
             The tensor has at least 2 dimensions.
@@ -4374,7 +4511,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         value: Tensor,
         attn_mask: Optional[Tensor] = None,
         is_causal: Bool = False,
-    ) raises -> Tensor:
+    ) raises TensorError -> Tensor:
         """Returns `softmax(self @ key.T / sqrt(d) + mask) @ value`, over the
         last two dimensions.
 
@@ -4397,8 +4534,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of shape `(..., T, dv)`.
 
         Raises:
-            Error: If the shapes do not fit, or the tensors are on different
-                devices.
+            TensorError: If the shapes do not fit, or the tensors are on
+                different devices.
         """
         var d = self.shape()[self.ndim() - 1]
         var scores = self._dot(key.transpose(-1, -2), rounded=False) * (
@@ -4423,7 +4560,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             weights = weights.cast(value.dtype())
         return weights.dot(value)
 
-    def tril(self, diagonal: Int = 0) raises -> Tensor:
+    def tril(self, diagonal: Int = 0) raises TensorError -> Tensor:
         """Zeros the elements above a diagonal of the last two dimensions.
 
         Args:
@@ -4434,8 +4571,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the same shape.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
 
         Preconditions:
             The tensor has at least 2 dimensions.
@@ -4449,7 +4586,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         )
         return keep.where(self, self._scalar(0.0, True))
 
-    def triu(self, diagonal: Int = 0) raises -> Tensor:
+    def triu(self, diagonal: Int = 0) raises TensorError -> Tensor:
         """Zeros the elements below a diagonal of the last two dimensions.
 
         Args:
@@ -4460,8 +4597,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A tensor of the same shape.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
 
         Preconditions:
             The tensor has at least 2 dimensions.
@@ -4477,7 +4614,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
 
     # ---- functional
 
-    def one_hot(self, num_classes: Int) raises -> Tensor:
+    def one_hot(self, num_classes: Int) raises TensorError -> Tensor:
         """Encodes each element, an index, as a vector that is 1 there and 0
         elsewhere.
 
@@ -4489,12 +4626,14 @@ struct Tensor(ImplicitlyCopyable, Writable):
             index out of range is all zeros.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: Not raised for any input; declared because the
+                operations it calls are.
         """
         return self.unsqueeze(-1).eq(self._beside(Tensor.arange(num_classes)))
 
-    def sparse_categorical_crossentropy(self, target: Tensor) raises -> Tensor:
+    def sparse_categorical_crossentropy(
+        self, target: Tensor
+    ) raises TensorError -> Tensor:
         """Returns the mean cross-entropy between these logits and class labels.
 
         A label out of range adds 0 to the sum, but still counts in the mean.
@@ -4507,8 +4646,8 @@ struct Tensor(ImplicitlyCopyable, Writable):
             A scalar.
 
         Raises:
-            Error: If the shapes do not fit, there are no classes, the logits
-                are `bool`, or the tensors are on different devices.
+            TensorError: If the shapes do not fit, there are no classes, the
+                logits are `bool`, or the tensors are on different devices.
 
         Preconditions:
             This tensor is not a scalar.
@@ -4519,7 +4658,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
         var picked = y.where(logp, 0.0)
         return picked.sum().neg() * (1.0 / Float64(target.numel()))
 
-    def dropout(self, p: Float64 = 0.5) raises -> Tensor:
+    def dropout(self, p: Float64 = 0.5) raises TensorError -> Tensor:
         """Zeros random elements in training mode, and scales the rest to make
         up for it.
 
@@ -4527,22 +4666,25 @@ struct Tensor(ImplicitlyCopyable, Writable):
         replays the choice made in its capture.
 
         Args:
-            p: The probability of zeroing an element, less than 1 (defaults to
-                0.5). The rest are multiplied by `1 / (1 - p)`.
+            p: The probability of zeroing an element (defaults to 0.5). The rest
+                are multiplied by `1 / (1 - p)`; there are none if it is 1.
 
         Returns:
             A tensor of the same shape.
 
         Raises:
-            Error: Not raised for any input; declared because the operations it
-                calls are.
+            TensorError: If `p` is not from 0 to 1.
         """
+        if not (p >= 0.0 and p <= 1.0):
+            raise TensorError(.value, t"dropout with probability {p}")
         if not graph()[].training or p == 0.0:
             return self
         var keep = self._beside(Tensor.uniform(self.shape(), 0.0, 1.0)).ge(p)
-        return keep.where(self, 0.0) * (1.0 / (1.0 - p))
+        return keep.where(self, 0.0) * (1.0 / (1.0 - p) if p < 1.0 else 1.0)
 
-    def layernorm(self, axis: Int = -1, eps: Float64 = 1e-5) raises -> Tensor:
+    def layernorm(
+        self, axis: Int = -1, eps: Float64 = 1e-5
+    ) raises TensorError -> Tensor:
         """Normalizes to zero mean and unit variance along `axis`.
 
         Args:
@@ -4554,7 +4696,7 @@ struct Tensor(ImplicitlyCopyable, Writable):
             Where `autocast` is on, 16-bit floats also give `float32`.
 
         Raises:
-            Error: If `axis` is out of range or has size 0.
+            TensorError: If `axis` is out of range or has size 0.
         """
         var x = self._in_full()
         var y = x - x.mean(axis, keepdim=True)

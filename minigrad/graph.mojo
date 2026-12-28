@@ -24,7 +24,9 @@ from std.os import abort
 
 from minigrad.device import Device
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.runtime.cuda import cuda
+
 
 comptime BytePtr = Pointer[Byte, MutUnsafeUntrackedOrigin]
 """Points into a buffer's memory, which `Buffer.rc` keeps alive, not the
@@ -844,7 +846,9 @@ struct Graph(Movable):
                 ptr = unsafe_alloc[Byte](size, alignment=64)
         return self._new_buffer(ptr, size, Device.CPU)
 
-    def alloc_buffer(mut self, nbytes: Int, device: Device) raises -> Int:
+    def alloc_buffer(
+        mut self, nbytes: Int, device: Device
+    ) raises TensorError -> Int:
         """Allocates a buffer like `alloc_buffer(nbytes)` on `device`.
 
         Args:
@@ -855,8 +859,8 @@ struct Graph(Movable):
             The buffer id, with a reference count of zero.
 
         Raises:
-            Error: If `device` is the GPU, and there is no usable one or it does
-                not have enough memory.
+            TensorError: If `device` is the GPU, and there is no usable one or
+                it does not have enough memory.
         """
         if device.or_cpu() == Device.CPU:
             return self.alloc_buffer(nbytes)
@@ -965,7 +969,9 @@ struct Graph(Movable):
         self.buffers[id].held -= 1
         self.release_buffer(id)
 
-    def copy_buffer(mut self, src: Int, dst: Int, count: Int) raises:
+    def copy_buffer(
+        mut self, src: Int, dst: Int, count: Int
+    ) raises TensorError:
         """Copies the first `count` bytes of buffer `src` into `dst`,
         whichever devices they are on.
 
@@ -975,8 +981,9 @@ struct Graph(Movable):
             count: The number of bytes, at most the size of either buffer.
 
         Raises:
-            Error: If one of them is on the GPU and its driver refuses, or `src`
-                is and a kernel started there before met an index out of range.
+            TensorError: If one of them is on the GPU and its driver refuses, or
+                `src` is and a kernel started there before met an index out of
+                range.
         """
         ref s = self.buffers[src]
         ref d = self.buffers[dst]

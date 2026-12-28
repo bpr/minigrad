@@ -18,5 +18,6 @@ Layers and optimizers are in `minigrad.nn`; the MNIST loader is in
 from .autocast import autocast
 from .device import Device
 from .dtype import DT, promote
+from .errors import JsonError, TensorError, TensorErrorKind
 from .graph import graph
 from .tensor import Tensor, set_float32_matmul_precision

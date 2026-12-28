@@ -9,6 +9,7 @@ model built from layers implements it by concatenating its layers' lists
 from std.math import sqrt
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.tensor import Tensor
 from .optim import Adam, AdamW, SGD
 
@@ -71,7 +72,7 @@ struct Linear(Copyable, Module):
         else:
             self.bias = None
 
-    def __call__(self, x: Tensor) raises -> Tensor:
+    def __call__(self, x: Tensor) raises TensorError -> Tensor:
         """Applies the layer to the last dimension of `x`.
 
         Args:
@@ -81,8 +82,8 @@ struct Linear(Copyable, Module):
             A tensor of shape (..., out_features).
 
         Raises:
-            Error: If the last dimension of `x` is not `in_features`, or `x` and
-                the layer are on different devices.
+            TensorError: If the last dimension of `x` is not `in_features`, or
+                `x` and the layer are on different devices.
         """
         return x.linear(self.weight.transpose(), self.bias)
 
@@ -116,7 +117,7 @@ struct Embedding(Copyable, Module):
         """
         self.weight = Tensor.glorot_uniform([vocab_size, embed_size])
 
-    def __call__(self, index: Tensor) raises -> Tensor:
+    def __call__(self, index: Tensor) raises TensorError -> Tensor:
         """Looks up vectors.
 
         Args:
@@ -127,8 +128,8 @@ struct Embedding(Copyable, Module):
             if an index is negative or past the end.
 
         Raises:
-            Error: If the indices are not integers, or they and the table are on
-                different devices.
+            TensorError: If the indices are not integers, or they and the table
+                are on different devices.
         """
         return self.weight.take_rows(index)
 
@@ -198,7 +199,7 @@ struct Conv2d(Copyable, Module):
         self.dilation = dilation
         self.groups = groups
 
-    def __call__(self, x: Tensor) raises -> Tensor:
+    def __call__(self, x: Tensor) raises TensorError -> Tensor:
         """Convolves `x` with the filters.
 
         Args:
@@ -208,8 +209,8 @@ struct Conv2d(Copyable, Module):
             A tensor of shape (batch, out_channels, out height, out width).
 
         Raises:
-            Error: If `x` is not of that shape, the kernel is larger than the
-                padded input, or `x` and the layer are on different devices.
+            TensorError: If `x` is not of that shape, the kernel is larger than
+                the padded input, or `x` and the layer are on different devices.
         """
         return x.conv2d(
             self.weight,
@@ -264,7 +265,7 @@ struct BatchNorm(Copyable, Module):
 
     def __init__(
         out self, features: Int, eps: Float64 = 1e-5, momentum: Float64 = 0.1
-    ) raises:
+    ) raises TensorError:
         """Starts with scale 1, shift 0, mean 0, and variance 1.
 
         Args:
@@ -274,8 +275,8 @@ struct BatchNorm(Copyable, Module):
                 (defaults to 0.1).
 
         Raises:
-            Error: Not raised for any input; declared because realizing the
-                running estimates can.
+            TensorError: Not raised for any input; declared because realizing
+                the running estimates can.
         """
         self.weight = Tensor.ones(features).contiguous()
         self.bias = Tensor.zeros(features).contiguous()
@@ -286,7 +287,7 @@ struct BatchNorm(Copyable, Module):
         self.eps = eps
         self.momentum = momentum
 
-    def __call__(self, x: Tensor) raises -> Tensor:
+    def __call__(self, x: Tensor) raises TensorError -> Tensor:
         """Normalizes `x`, and in training mode updates the running estimates.
 
         Args:
@@ -296,9 +297,9 @@ struct BatchNorm(Copyable, Module):
             A tensor of the shape of `x`.
 
         Raises:
-            Error: If dimension 1 of `x` is not of size `features`, `x` and the
-                layer are on different devices, or, in training mode, `x` is
-                `float64`, which the running estimates cannot hold, or empty.
+            TensorError: If dimension 1 of `x` is not of size `features`, `x`
+                and the layer are on different devices, or, in training mode,
+                `x` is empty.
 
         Preconditions:
             The input has at least 2 dimensions.
@@ -326,13 +327,15 @@ struct BatchNorm(Copyable, Module):
         var y = wide - mean.detach().reshape(shape)
         var variance = (y * y)._reduce(0, axes, False) * (1.0 / Float64(count))
         var unbiased = Float64(count) / Float64(max(1, count - 1))
+        # The estimates keep their type, whatever that of `x`.
+        var stored = self.running_mean.dtype()
         _ = self.running_mean.assign(
             self.running_mean * (1.0 - self.momentum)
-            + mean.detach() * self.momentum
+            + mean.detach().cast(stored) * self.momentum
         )
         _ = self.running_var.assign(
             self.running_var * (1.0 - self.momentum)
-            + variance.detach() * (self.momentum * unbiased)
+            + variance.detach().cast(stored) * (self.momentum * unbiased)
         )
         return x.batchnorm(
             self.weight, self.bias, mean, (variance + self.eps).rsqrt()
@@ -370,7 +373,7 @@ struct LayerNorm(Copyable, Module):
         self.bias = Tensor.zeros(features).contiguous()
         self.eps = eps
 
-    def __call__(self, x: Tensor) raises -> Tensor:
+    def __call__(self, x: Tensor) raises TensorError -> Tensor:
         """Normalizes the last dimension of `x`, then scales and shifts it.
 
         Args:
@@ -380,8 +383,8 @@ struct LayerNorm(Copyable, Module):
             A tensor of the shape of `x`.
 
         Raises:
-            Error: If the last dimension of `x` does not fit `features`, or `x`
-                and the layer are on different devices.
+            TensorError: If the last dimension of `x` does not fit `features`,
+                or `x` and the layer are on different devices.
         """
         return x.layernorm(-1, self.eps) * self.weight + self.bias
 
@@ -405,7 +408,7 @@ struct Quantized(Copyable):
     the quantized axis."""
 
 
-def quantize_int8(w: Tensor, axis: Int) raises -> Quantized:
+def quantize_int8(w: Tensor, axis: Int) raises TensorError -> Quantized:
     """Quantizes a tensor to `int8`, symmetrically, with one scale per index of
     `axis`.
 
@@ -416,17 +419,16 @@ def quantize_int8(w: Tensor, axis: Int) raises -> Quantized:
         w: The tensor to quantize.
         axis: The dimension that keeps its own scales (a layer's output
             dimension, so each output has one); negative counts from the end.
-            One out of range is not noticed: there is then one scale for
-            everything.
 
     Returns:
         The integers and the scales.
 
     Raises:
-        Error: If `w` is empty or cannot be computed; see `Tensor.realize()`.
+        TensorError: If `axis` is out of range, or `w` is empty or cannot be
+            computed; see `Tensor.realize()`.
     """
     var others = List[Int]()
-    var a = axis + w.ndim() if axis < 0 else axis
+    var a = w._axis(axis)
     for d in range(w.ndim()):
         if d != a:
             others.append(d)

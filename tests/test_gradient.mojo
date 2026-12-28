@@ -43,7 +43,7 @@ def _pos() -> List[Float64]:
     return [0.3, 1.2, 2.5, 0.7, 0.4, 1.9]
 
 
-def _w(shape: List[Int]) -> Tensor:
+def _w(shape: List[Int]) raises -> Tensor:
     """Fixed weights, so sums are not symmetric in their inputs."""
     var n = 1
     for s in shape:

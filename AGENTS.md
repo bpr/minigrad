@@ -86,6 +86,7 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 
 | Path | Contents |
 |---|---|
+| `minigrad/errors.mojo` | `TensorError`, which everything here raises, with its kind; `JsonError` |
 | `minigrad/dtype.mojo` | `DT`, the element types, and their promotion lattice |
 | `minigrad/device.mojo` | `Device`: the CPU, or the first NVIDIA GPU |
 | `minigrad/view.mojo` | `View`: strided, masked views; every movement op as a view-to-view map |

@@ -7,6 +7,7 @@ from std.math import isnan, nan
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from minigrad.dtype import DT
+from minigrad.errors import TensorError
 from minigrad.graph import (
     OP_ADD,
     OP_AND,
@@ -894,7 +895,7 @@ def test_precision() raises:
                     assert_true(error < limit, String(t"{name}: {error}"))
                 else:
                     assert_true(error > 1e-2, String(t"{name}, not {other}"))
-        with assert_raises(contains="unknown precision"):
+        with assert_raises(check=lambda (e: TensorError): e.kind == .value):
             set_float32_matmul_precision("low")
     finally:
         rt[].tile_all_products = False
@@ -1236,6 +1237,22 @@ def test_constants() raises:
         var x = a.to("CUDA").realize()
         for k in [3, 100, 5]:
             _check(x * k + (k + 1), a * k + (k + 1), "constants")
+
+
+def test_order_of_integers() raises:
+    """`min` and `softmax` of integers, whose negatives may not exist."""
+    if not _has_gpu():
+        return
+    for c in range(DT.COUNT):
+        var dt = DT(c)
+        if dt.is_float():
+            continue
+        var a = _values(dt).slice(0, 0, 20).reshape(4, 5).contiguous().realize()
+        var x = a.to("CUDA").realize()
+        _check(x.min(1), a.min(1), "min")
+        _check(x.argmin(0), a.argmin(0), "argmin")
+        _check(x.minimum(x.flip(0)), a.minimum(a.flip(0)), "minimum")
+        _check(x.log_softmax(), a.log_softmax(), "log_softmax", 8)
 
 
 def main() raises:
