@@ -5,7 +5,6 @@ from std.testing import TestSuite, assert_equal, assert_true
 from std.time import perf_counter_ns, sleep
 
 from minigrad.runtime.pool import (
-    _SLICE_NS,
     pool_threads,
     run_parallel,
     threads_in_use,
@@ -79,41 +78,6 @@ def test_fewer_threads_when_waiting() raises:
         most = max(most, threads_in_use())
     assert_true(most > before or before == pool_threads())
     _check_counts(even^, 64, times)
-
-
-def _slice_ns() -> Int:
-    """How long this thread may run at a time according to the system, in
-    nanoseconds; 0 if it does not say."""
-    try:
-        var text = open("/proc/thread-self/sched", "r").read()
-        for line in text.split("\n"):
-            if line.startswith("se.slice"):
-                return atol(String(List(line.split(":"))[1]).strip())
-    except:
-        pass
-    return 0
-
-
-def _store_slice(ctx: Int, i: Int):
-    """Stores how long this thread may run at a time as number `i`."""
-    sleep(0.001)  # So that other threads get tasks too.
-    # SAFETY: `ctx` is the address of a list with an element for each task,
-    # which `test_short_slices()` keeps, and only this task writes number `i`.
-    var slices = Pointer[Int64, MutUnsafeUntrackedOrigin](
-        unsafe_from_address=ctx
-    )
-    slices.unsafe_offset(i)[] = Int64(_slice_ns())
-
-
-def test_short_slices() raises:
-    """The caller and the pool's threads ask for short turns."""
-    var usual = _slice_ns()
-    if pool_threads() == 1 or usual == 0:
-        return  # No pool, or the system does not tell.
-    var slices = List[Int64](length=16, fill=0)
-    run_parallel[_store_slice](Int(slices.unsafe_ptr()), 16)
-    for ns in slices:
-        assert_equal(ns, Int64(_SLICE_NS))
 
 
 def main() raises:

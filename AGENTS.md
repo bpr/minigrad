@@ -25,7 +25,7 @@ aggressive fusion) and replaces the implementation underneath.
 
 ## Commands
 
-All tooling runs through pixi (linux-64 only):
+All tooling runs through pixi (linux-64, linux-aarch64, and osx-arm64):
 
 ```sh
 pixi install                 # Mojo 1.3.0, and molina from Mojo Forge
@@ -67,9 +67,9 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
   commit that. molina needs no MAX (its parallel loops run on its own
   POSIX-threads pool). The Python bindings use the pixi environment's
   Python and NumPy (NumPy is optional for the package itself).
-- `.github/workflows/test.yml` runs the tests on GitHub, for each push to
-  `master` and each pull request; the job `nightly` runs them every Monday
-  with the newest Mojo nightly. The machines have no GPU: tests that need one
+- `.github/workflows/test.yml` runs the tests on GitHub, on Linux x86-64,
+  Linux ARM, and macOS, for each push to `master` and each pull request; the
+  job `nightly` runs them every Monday with the newest Mojo nightly. The machines have no GPU: tests that need one
   skip themselves there.
 - Stdlib sources: `~/src/mojo/repos/modular/Mojo/stdlib/std`
 - Language docs and changelog: `~/src/mojo/repos/modular/Mojo/docs`
@@ -271,6 +271,12 @@ Design points that span several files:
   one output's sum, so results do not depend on the thread count, which
   the pool lowers by itself while other programs keep the processors busy
   (`threads_in_use`). Time CPU code on an idle machine.
+- **One source for every platform**: no system calls of one system, no CPU
+  intrinsics, no branches for a platform. The pool calls only POSIX functions.
+  If one source can't do it, use MAX before platform-specific code. What
+  threads share without a lock is `Atomic`: ARM does not keep plain writes in
+  order. `mojo build --sanitize thread` finds those that are not; run the
+  program under `setarch -R`.
 
 ## Mojo traps this project has hit
 

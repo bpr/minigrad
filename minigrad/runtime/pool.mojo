@@ -3,17 +3,20 @@
 `run_parallel[f](ctx, n)` runs `f(ctx, i)` for `i` in `0..n` on the
 pool's threads and the calling thread, and returns when all are done.
 The threads are started on first use. Between jobs they spin briefly,
-then sleep on a futex, so an idle process uses no CPU and a burst of
-small jobs pays no wake-up latency. At exit the Mojo runtime destroys
+then sleep on a condition variable, so an idle process uses no CPU and a
+burst of small jobs pays no wake-up latency. At exit the Mojo runtime destroys
 the pool, which stops and joins the threads: under `mojo run` the
 program's code is unmapped after that, and a thread still spinning in it
 would crash the process.
 
 Other programs that keep the processors busy make threads wait for a turn,
-and a job waits for its last thread. So the calling thread and the pool's
-ask for short turns (`_ask_short_slices`), and a job runs on fewer threads
-if that gets more done (`_account`): eight threads on a machine with four
-processors to spare are slower than four.
+and a job waits for its last thread. So a thread that polls lets others go
+first (`sched_yield`), and a job runs on fewer threads if that gets more
+done (`_account`): eight threads on a machine with four processors to spare
+are slower than four.
+
+The pool calls only POSIX functions, so the same code runs on Linux and
+macOS, on x86-64 and ARM.
 
 Tasks are claimed with a compare-and-swap on a counter tagged with the
 job's generation, so a thread that wakes late cannot claim a task of a
@@ -24,7 +27,6 @@ job that has already moved on.
 
 from std.atomic import Atomic
 from std.ffi import _get_global, external_call
-from std.memory import OpaquePointer
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv
 from std.sys import num_physical_cores
@@ -42,10 +44,9 @@ often a few hundred microseconds."""
 comptime _WAIT_NS = 50_000
 """How long the caller polls for the last tasks before it sleeps."""
 
-comptime _SLICE_NS = 100_000
-"""How long a thread asks to run at a time, the least Linux grants. The
-usual 3 ms mean a thread can also wait 3 ms for its turn, far longer than
-most jobs take."""
+comptime _STACK_BYTES = 8 << 20
+"""A thread's stack: what the main thread has by default. macOS would give
+other threads 512 KB."""
 
 comptime _WINDOW_NS = 10_000_000
 """How long jobs run on a number of threads before their speed is judged."""
@@ -55,8 +56,13 @@ comptime _STALE = 24
 """After this many windows, the speed on a number of threads is out of date."""
 
 
-def _noop(ctx: Int, i: Int):
-    pass
+comptime _Pad = SIMD[DType.int64, 16]
+"""Keeps what is on its two sides on different cache lines, which are 128
+bytes long on Apple's processors."""
+
+comptime _Lock = Array[UInt64, 16]
+"""Room for a `pthread_mutex_t`, a `pthread_cond_t`, or a `pthread_attr_t`,
+of which the largest has 64 bytes (on macOS)."""
 
 
 struct _State:
@@ -66,29 +72,40 @@ struct _State:
     var gen: Int32
     """The current job; changes when a job is posted."""
     var sleepers: Int32
-    """Threads asleep on `gen`."""
-    var _pad0: SIMD[DType.int64, 8]
+    """Threads asleep on `posted`, or about to be."""
+    var _pad0: _Pad
     var next: Int64
     """`gen << 32 | the next task to claim`."""
-    var _pad1: SIMD[DType.int64, 8]
+    var _pad1: _Pad
     var done: Int64
     """Tasks of the current job completed."""
-    var _pad2: SIMD[DType.int64, 8]
+    var _pad2: _Pad
     var waiting: Int32
-    """Whether the caller sleeps, or is about to, on `done`."""
+    """Whether the caller sleeps, or is about to, on `finished`."""
+    # The job. Atomic, so that a thread that reads a new value also sees that
+    # nothing of the last job can be claimed: see `run_parallel`.
     var ntasks: Int64
     var ctx: Int
-    var task: TaskFn
+    var task: Int
+    """The address of the `TaskFn`."""
     var stop: Int32
     """Set at exit: threads return."""
     var workers: Int
     var started: Int32
     """Threads that have taken their number."""
-    var _pad3: SIMD[DType.int64, 8]
+    var _pad3: _Pad
     var limit: Int32
     """The most threads a job runs on, the caller included. The others are
-    asleep on it."""
-    var _pad4: SIMD[DType.int64, 8]
+    asleep on `raised`."""
+    var _pad4: _Pad
+    var mutex: _Lock
+    """What the three condition variables need."""
+    var posted: _Lock
+    """`gen` has changed."""
+    var finished: _Lock
+    """`done` has reached the number of tasks."""
+    var raised: _Lock
+    """`limit` has grown."""
     # Only the caller uses these: see `_account`.
     var busy_ns: Int
     """How long the jobs of this window took..."""
@@ -112,39 +129,37 @@ struct _State:
 comptime _StatePtr = Pointer[_State, MutUnsafeUntrackedOrigin]
 
 
-def _futex(addr: Pointer[Int32, MutUnsafeUntrackedOrigin], op: Int, val: Int):
-    _ = external_call["syscall", Int, num_fixed_args=1](
-        202, Int(addr), op, val, 0, 0, 0
+def _addr(ref lock: _Lock) -> Int:
+    return Int(Pointer(to=lock))
+
+
+def _lock(s: _StatePtr):
+    _ = external_call["pthread_mutex_lock", Int32](_addr(s[].mutex))
+
+
+def _unlock(s: _StatePtr):
+    _ = external_call["pthread_mutex_unlock", Int32](_addr(s[].mutex))
+
+
+def _sleep(s: _StatePtr, ref condition: _Lock):
+    """Sleeps until `_wake` is called for `condition`, or for no reason. The
+    mutex must be locked, and is again on return."""
+    _ = external_call["pthread_cond_wait", Int32](
+        _addr(condition), _addr(s[].mutex)
     )
 
 
-def _ask_short_slices():
-    """Asks the system to run this thread, and those it starts from now on,
-    in short turns. Its share of the processors stays the same. Linux before
-    6.12 ignores this."""
-    # A `sched_attr`: its size, the policy, the flags (8 bytes), the nice
-    # value, the priority, the turn's length (8 bytes), then two more
-    # numbers of 8 bytes.
-    # SAFETY: `attr` has the 48 bytes the first call may fill and the second
-    # reads, and lives until after both.
-    var attr = List[UInt32](length=12, fill=0)
-    var got = external_call["syscall", Int, num_fixed_args=1](
-        315, 0, attr.unsafe_ptr(), 48, 0
-    )  # sched_getattr
-    # Only under the normal policy; for others the number means another thing.
-    if got == 0 and attr[1] == 0:
-        attr[6] = _SLICE_NS
-        attr[7] = 0
-        _ = external_call["syscall", Int, num_fixed_args=1](
-            314, 0, attr.unsafe_ptr(), 0
-        )  # sched_setattr
+def _wake(s: _StatePtr, ref condition: _Lock):
+    """Wakes all threads that sleep on `condition`, after a change to what
+    they wait for.
 
-
-def _done_word(s: _StatePtr) -> Pointer[Int32, MutUnsafeUntrackedOrigin]:
-    """The low half of `done`, which a futex can wait for."""
-    # SAFETY: the first 4 of the 8 bytes of `done` are its low half on the
-    # little-endian machines this runs on, and are aligned for an `Int32`.
-    return Pointer(to=s[].done).unsafe_bitcast[Int32]()
+    They hold the mutex from their last look at it until they sleep. So once
+    this thread has had the mutex, they have seen the change or will hear the
+    call.
+    """
+    _lock(s)
+    _unlock(s)
+    _ = external_call["pthread_cond_broadcast", Int32](_addr(condition))
 
 
 def _wait(s: _StatePtr, n: Int64):
@@ -160,11 +175,12 @@ def _wait(s: _StatePtr, n: Int64):
         if deadline == 0:
             deadline = now + _WAIT_NS
         elif now > deadline:
+            _lock(s)
             Atomic[Int32].store(Pointer(to=s[].waiting), 1)
-            var done = Atomic[Int64].load(Pointer(to=s[].done))
-            if done < n:
-                _futex(_done_word(s), 128, Int(done))  # FUTEX_WAIT_PRIVATE
+            while Atomic[Int64].load(Pointer(to=s[].done)) < n:
+                _sleep(s, s[].finished)
             Atomic[Int32].store(Pointer(to=s[].waiting), 0)
+            _unlock(s)
 
 
 struct _Typical(Movable):
@@ -200,7 +216,7 @@ def _set_limit(s: _StatePtr, limit: Int):
     var more = limit > Int(s[].limit)
     Atomic[Int32].store(Pointer(to=s[].limit), Int32(limit))
     if more:
-        _futex(Pointer(to=s[].limit), 129, 1 << 30)  # FUTEX_WAKE_PRIVATE
+        _wake(s, s[].raised)
 
 
 def _account(s: _StatePtr, busy: Int, work: Int, lost: Int):
@@ -280,9 +296,11 @@ def _account(s: _StatePtr, busy: Int, work: Int, lost: Int):
 def _run_tasks(s: _StatePtr, gen: Int64) -> Int:
     """Claims and runs tasks of job `gen` until none are left. Returns how
     long one takes, in nanoseconds, or 0 if there were none."""
-    var f = s[].task
-    var ctx = s[].ctx
-    var n = s[].ntasks
+    var address = Atomic[Int].load(Pointer(to=s[].task))
+    # SAFETY: `run_parallel` stored the bits of a `TaskFn`.
+    var f = Pointer(to=address).unsafe_bitcast[TaskFn]()[]
+    var ctx = Atomic[Int].load(Pointer(to=s[].ctx))
+    var n = Atomic[Int64].load(Pointer(to=s[].ntasks))
     var typical = _Typical()
     var before = Int(perf_counter_ns())
     while True:
@@ -293,45 +311,50 @@ def _run_tasks(s: _StatePtr, gen: Int64) -> Int:
             f(ctx, Int(v & 0xFFFFFFFF))
             var done = Atomic[Int64].fetch_add(Pointer(to=s[].done), 1) + 1
             if done == n and Atomic[Int32].load(Pointer(to=s[].waiting)) != 0:
-                _futex(_done_word(s), 129, 1)  # FUTEX_WAKE_PRIVATE
+                _wake(s, s[].finished)
             var now = Int(perf_counter_ns())
             typical.add(now - before)
             before = now
 
 
-def _worker(arg: OpaquePointer[MutAnyOrigin]) -> OpaquePointer[MutAnyOrigin]:
+def _worker(arg: Int) abi("C") -> Int:
+    """A thread of the pool: runs tasks of one job after another until the
+    pool stops."""
     # SAFETY: `_pool_init` passes the address of the `_State`, which is
     # initialized before the thread starts and never freed.
-    var s = _StatePtr(unsafe_from_address=Int(arg))
+    var s = _StatePtr(unsafe_from_address=arg)
     # The caller is thread 0.
     var me = Atomic[Int32].fetch_add(Pointer(to=s[].started), 1) + 1
     var seen = Atomic[Int32].load(Pointer(to=s[].gen))
     while True:
-        var limit = Atomic[Int32].load(Pointer(to=s[].limit))
-        while me >= limit:
-            if Atomic[Int32].load(Pointer(to=s[].stop)) != 0:
-                return arg
-            _futex(Pointer(to=s[].limit), 128, Int(limit))
-            limit = Atomic[Int32].load(Pointer(to=s[].limit))
+        if me >= Atomic[Int32].load(Pointer(to=s[].limit)):
+            _lock(s)
+            while me >= Atomic[Int32].load(Pointer(to=s[].limit)):
+                _sleep(s, s[].raised)
+            _unlock(s)
         var spins = 0
         var deadline = Int(perf_counter_ns()) + _SPIN_NS
         var g = Atomic[Int32].load(Pointer(to=s[].gen))
         if Atomic[Int32].load(Pointer(to=s[].stop)) != 0:
-            return arg
+            return 0
         while g == seen:
             spins += 1
+            if (spins & 255) == 0:
+                _ = external_call["sched_yield", Int32]()
             if (spins & 1023) == 0 and Int(perf_counter_ns()) > deadline:
+                _lock(s)
+                # Before the last look at `gen`, which the caller changes
+                # before it looks at `sleepers`: one sees the other.
                 _ = Atomic[Int32].fetch_add(Pointer(to=s[].sleepers), 1)
-                # Sleeps only if the generation is still `seen`.
-                _futex(
-                    Pointer(to=s[].gen), 128, Int(seen)
-                )  # FUTEX_WAIT_PRIVATE
+                while Atomic[Int32].load(Pointer(to=s[].gen)) == seen:
+                    _sleep(s, s[].posted)
                 _ = Atomic[Int32].fetch_add(Pointer(to=s[].sleepers), -1)
+                _unlock(s)
                 deadline = Int(perf_counter_ns()) + _SPIN_NS
             g = Atomic[Int32].load(Pointer(to=s[].gen))
         seen = g
         if Atomic[Int32].load(Pointer(to=s[].stop)) != 0:
-            return arg
+            return 0
         _ = _run_tasks(s, Int64(g))
 
 
@@ -358,7 +381,7 @@ def _pool_init() -> _Opaque:
     # thread starts, and none has a value to destroy first. `t` and `w` are
     # inside the arrays of `workers + 2` and `workers` entries. The memory is
     # never freed, so the pointer returned, and the threads', stay valid.
-    var s = unsafe_alloc[_State](1, alignment=64)
+    var s = unsafe_alloc[_State](1, alignment=128)
     s[].gen = 0
     s[].sleepers = 0
     s[].next = 0
@@ -366,7 +389,7 @@ def _pool_init() -> _Opaque:
     s[].waiting = 0
     s[].ntasks = 0
     s[].ctx = 0
-    s[].task = _noop
+    s[].task = 0
     s[].stop = 0
     s[].workers = workers
     s[].started = 0
@@ -382,20 +405,29 @@ def _pool_init() -> _Opaque:
         s[].judged.unsafe_offset(t)[] = 0
     s[].best = workers + 1
     s[].tids = unsafe_alloc[UInt64](max(1, workers))
-    if workers > 0:
-        _ask_short_slices()
+    _ = external_call["pthread_mutex_init", Int32](_addr(s[].mutex), Int(0))
+    _ = external_call["pthread_cond_init", Int32](_addr(s[].posted), Int(0))
+    _ = external_call["pthread_cond_init", Int32](_addr(s[].finished), Int(0))
+    _ = external_call["pthread_cond_init", Int32](_addr(s[].raised), Int(0))
+    var attr = _Lock(fill=0)
+    _ = external_call["pthread_attr_init", Int32](_addr(attr))
+    _ = external_call["pthread_attr_setstacksize", Int32](
+        _addr(attr), _STACK_BYTES
+    )
     var entry = _worker
     var running = 0
     for w in range(workers):
         var failed = external_call["pthread_create", Int32](
             s[].tids.unsafe_offset(w),
-            Int(0),
+            _addr(attr),
             entry,
-            OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(s)),
+            Int(s),
         )
         if failed != 0:
             break
         running += 1
+    _ = external_call["pthread_attr_destroy", Int32](_addr(attr))
+    _ = attr^  # An address taken as a number does not keep it.
     if running < workers:
         # The system allows no more threads: do with those there are. They do
         # not read `workers` or `best`.
@@ -413,10 +445,9 @@ def _pool_destroy(p: _Opaque):
         var s = _StatePtr(unsafe_from_address=Int(state))
         Atomic[Int32].store(Pointer(to=s[].stop), 1)
         _ = Atomic[Int32].fetch_add(Pointer(to=s[].gen), 1)
-        _futex(Pointer(to=s[].gen), 129, 1 << 30)  # FUTEX_WAKE_PRIVATE
-        # A changed value, as a thread may be about to sleep on it.
+        _wake(s, s[].posted)
         Atomic[Int32].store(Pointer(to=s[].limit), Int32(s[].workers + 2))
-        _futex(Pointer(to=s[].limit), 129, 1 << 30)
+        _wake(s, s[].raised)
         for w in range(s[].workers):
             _ = external_call["pthread_join", Int32](
                 s[].tids.unsafe_offset(w)[], Int(0)
@@ -490,19 +521,23 @@ def run_parallel[task: TaskFn](ctx: Int, n: Int):
         return
     var gen = Int64(s[].gen) + 1
     # First of all, nothing can be claimed: a thread still looking for a task
-    # of the last job could take its count for one of this job's.
+    # of the last job could take its count for one of this job's. The job is
+    # stored in atomics, as plain writes could be seen before this one on ARM.
     Atomic[Int64].store(
         Pointer(to=s[].next), (gen & 0x7FFFFFFF) << 32 | 0xFFFFFFFF
     )
-    s[].task = task
-    s[].ctx = ctx
-    s[].ntasks = Int64(n)
+    var f: TaskFn = task
+    # SAFETY: a `TaskFn` is an address, with the size of an `Int`.
+    var address = Pointer(to=f).unsafe_bitcast[Int]()[]
+    Atomic[Int].store(Pointer(to=s[].task), address)
+    Atomic[Int].store(Pointer(to=s[].ctx), ctx)
+    Atomic[Int64].store(Pointer(to=s[].ntasks), Int64(n))
     Atomic[Int64].store(Pointer(to=s[].done), 0)
     Atomic[Int64].store(Pointer(to=s[].next), (gen & 0x7FFFFFFF) << 32)
     var g32 = Int32(gen & 0x7FFFFFFF)
     Atomic[Int32].store(Pointer(to=s[].gen), g32)
     if Atomic[Int32].load(Pointer(to=s[].sleepers)) > 0:
-        _futex(Pointer(to=s[].gen), 129, 1 << 30)  # FUTEX_WAKE_PRIVATE
+        _wake(s, s[].posted)
     var each = _run_tasks(s, Int64(g32))
     var alone = Int(perf_counter_ns())
     _wait(s, Int64(n))

@@ -575,7 +575,7 @@ the block executor at 1.4 GFLOPS); after, 0.19 s.
 created per call, which cost about 50 µs each and made small products
 serial. Workers claim tasks with a compare-and-swap on a counter tagged
 with the job's generation; between jobs they spin for 2 ms, then sleep
-on a futex. Products split into several column chunks per thread, so a
+on a condition variable. Products split into several column chunks per thread, so a
 thread the system preempts delays only its chunk; except when A must be
 packed (its terms not consecutive, as in a weight gradient), since each
 column chunk packs all of A: then one chunk per thread.
@@ -583,9 +583,10 @@ column chunk packs all of A: then one chunk per thread.
 Other programs can still make a job wait for its last thread, for the 3 ms
 that Linux usually lets a program run at a time; a planning round of mojepa
 is 720 jobs of 15 to 170 µs. Three things limit that. The caller sleeps if
-the last tasks take long, instead of keeping a processor from them. The
-caller and the pool's threads ask for turns of 0.1 ms (`sched_setattr`, which
-needs no rights and leaves their share of the processors the same). And when
+the last tasks take long, instead of keeping a processor from them. Threads
+that spin offer their turn to others (`sched_yield`): beside 12 busy programs
+that does as much for such a round as asking Linux for turns of 0.1 ms
+(`sched_setattr`), which the pool did before it ran on other systems. And when
 jobs lose time, `_account` tries other numbers of threads now and then and
 uses the one that gets the most done; on a machine that is not busy that is
 always all of them.
