@@ -1,6 +1,7 @@
 """The thread pool: every task runs once, whatever the number of threads."""
 
 from std.atomic import Atomic
+from std.ffi import external_call
 from std.testing import TestSuite, assert_equal, assert_true
 from std.time import perf_counter_ns, sleep
 
@@ -21,19 +22,30 @@ def _count(ctx: Int, i: Int):
     _ = Atomic[Int64].fetch_add(counts.unsafe_offset(i), 1)
 
 
-def _uneven(ctx: Int, i: Int):
-    """`_count`, where the last task takes far longer than the others."""
-    if i == 63:
-        sleep(0.004)
-    _count(ctx, i)
-
-
 def _busy(ctx: Int, i: Int):
     """`_count` after some microseconds of work."""
     var end = perf_counter_ns() + 5_000
     while perf_counter_ns() < end:
         pass
     _count(ctx, i)
+
+
+def _this_thread() -> Int64:
+    return external_call["pthread_self", Int64]()
+
+
+def _held_up(ctx: Int, i: Int):
+    """`_busy`, but far longer on every thread except the caller, whose
+    `_this_thread()` is number 64 at `ctx`. So the caller waits for the
+    others, as when other programs keep the processors busy."""
+    # SAFETY: `ctx` is the address of a list of 65 elements, which
+    # `test_fewer_threads_when_waiting()` keeps, and no task writes the last.
+    var caller = Pointer[Int64, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=ctx
+    ).unsafe_offset(64)[]
+    if _this_thread() != caller:
+        sleep(0.004)
+    _busy(ctx, i)
 
 
 def _check_counts(var counts: List[Int64], n: Int, times: Int) raises:
@@ -60,12 +72,14 @@ def test_fewer_threads_when_waiting() raises:
     if pool_threads() == 1:
         return
     var counts = List[Int64](length=64, fill=0)
+    counts.append(_this_thread())
     var least = pool_threads()
     for _ in range(60):
-        run_parallel[_uneven](Int(counts.unsafe_ptr()), 64)
+        run_parallel[_held_up](Int(counts.unsafe_ptr()), 64)
         least = min(least, threads_in_use())
     assert_true(least < pool_threads(), String(least))
     assert_true(least >= 1)
+    _ = counts.pop()
     _check_counts(counts^, 64, 60)
     # Even jobs bring threads back.
     var even = List[Int64](length=64, fill=0)

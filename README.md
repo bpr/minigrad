@@ -118,7 +118,7 @@ macOS (Apple silicon). To use it in a [pixi](https://pixi.sh) project, add
 `pixi.toml`, and then minigrad:
 
 ```toml
-channels = ["https://conda.modular.com/max", "https://forge.mojolang.org", "conda-forge"]
+channels = ["https://conda.modular.com/max", "conda-forge", "https://forge.mojolang.org"]
 ```
 
 ```sh
