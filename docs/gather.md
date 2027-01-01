@@ -176,9 +176,9 @@ in its place. The GPU stays usable, which it does not after PyTorch's
 device-side assert. The note is only read if a kernel that computes indices
 has run since the last copy.
 
-**Tested without a GPU**, by a stand-in for `libcuda` that runs PTX on the
-CPU and checks every address, and by compiling the programs with NVIDIA's
-`ptxas`. Then the tests passed on an A10 and `benchmarks/gpu_kernels.mojo`
+**Tested without a GPU**, by a stand-in for `libcuda`
+(`tests/fakecuda`) that runs PTX on the CPU and checks every address, and by
+compiling the programs with NVIDIA's `ptxas`. Then the tests passed on an A10 and `benchmarks/gpu_kernels.mojo`
 ran there (2026-12-25): looking up 65,536 tokens of width 768 takes 0.93 ms,
 and its gradient 1.62 ms, against 10.6 and 48.2 on 8 threads of its CPU.
 

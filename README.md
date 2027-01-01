@@ -131,7 +131,8 @@ are not in the package. To work on minigrad itself, in a checkout, with pixi
 
 ```sh
 pixi install
-pixi run test                                  # 206 tests, about a minute
+pixi run test                                  # 262 tests, about a minute
+pixi run test-gpu                              # the GPU's tests, on the CPU (Linux, g++ 13)
 
 bash examples/get_mnist.sh                     # 55 MB into data/mnist/
 pixi run mojo run -I . examples/mnist.mojo     # 70 steps, batch 512

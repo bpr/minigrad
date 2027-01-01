@@ -32,6 +32,8 @@ molina = ">=0.2.2,<0.3"
 [tasks]
 # `pixi run test [FILES]`: every tests/test_*.mojo, or the given files
 test = "bash tests/run_all.sh"
+# The tests that need a GPU, on a stand-in for its driver that runs PTX on the CPU
+test-gpu = "bash tests/fakecuda/run.sh"
 format = "mojo format minigrad tests examples benchmarks"
 # fails on a public symbol without a complete doc string
 doc-check = "mojo doc --diagnose-missing-doc-strings -Werror -o /dev/null minigrad"

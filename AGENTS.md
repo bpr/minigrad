@@ -31,6 +31,7 @@ All tooling runs through pixi (linux-64, linux-aarch64, and osx-arm64):
 pixi install                 # Mojo 1.3.0, and molina from Mojo Forge
 pixi run test                # every tests/test_*.mojo
 pixi run test tests/test_view.mojo   # one file
+pixi run test-gpu            # the tests that need a GPU, without one (Linux, g++ 13)
 pixi run format              # mojo format
 pixi run doc-check           # doc string warnings: must be none
 pixi run package             # build/minigrad.mojoc
@@ -69,8 +70,9 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
   Python and NumPy (NumPy is optional for the package itself).
 - `.github/workflows/test.yml` runs the tests on GitHub, on Linux x86-64,
   Linux ARM, and macOS, for each push to `master` and each pull request; the
-  job `nightly` runs them every Monday with the newest Mojo nightly. The machines have no GPU: tests that need one
-  skip themselves there.
+  job `nightly` runs them every Monday with the newest Mojo nightly. The
+  machines have no GPU: tests that need one skip themselves in `test`, and
+  run in the job `gpu` (Linux only) with `pixi run test-gpu`.
 - Stdlib sources: `~/src/mojo/repos/modular/Mojo/stdlib/std`
 - Language docs and changelog: `~/src/mojo/repos/modular/Mojo/docs`
   (`docs/site/reference/cheat-sheets/` is the fastest way in; check
@@ -119,7 +121,7 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 | `minigrad/llm/` | `bpe.mojo` (GPT-2's tokenizer), `gpt2.mojo` (the model, with a key-value cache per slot), `batching.mojo` (`Batcher`: continuous batching) |
 | `python/minigrad/` | The Python package: `_ext.mojo` (the extension module: handles and dispatch by name), `tensor.py` (tinygrad's `Tensor` API), `jit.py` (`TinyJit` over `MiniJit`), `nn/` (layers, optimizers, `state`, `datasets`). `docs/python.md` |
 | `python/tests/` | The Python package against NumPy |
-| `tests/` | One `test_*.mojo` per area; `helpers.mojo` has `assert_close` |
+| `tests/` | One `test_*.mojo` per area; `helpers.mojo` has `assert_close`; `fakecuda/` runs the GPU tests without a GPU |
 | `examples/` | `mnist.mojo`, `gpt2.mojo` (need `examples/get_mnist.sh`, `examples/get_gpt2.sh` first) |
 | `benchmarks/` | Mojo programs and their tinygrad counterparts in `benchmarks/tinygrad/` |
 
@@ -383,6 +385,14 @@ Each of these cost a debugging session.
   attention against a direct computation, and the pool; with
   `data/gpt2` present, the tokenizer against tiktoken's ids and GPT-2's
   greedy output against tinygrad's.
+- `pixi run test-gpu [FILES]` runs the tests that need a GPU on
+  `tests/fakecuda/fake.cpp`, a stand-in for `libcuda` that runs PTX on the
+  CPU and checks every address. It knows only the driver calls and the
+  instructions minigrad uses, and aborts on others: a kernel that uses a new
+  one needs it there too, written from NVIDIA's PTX manual. It shows that
+  results are right, not that `ptxas` takes the PTX, nor how fast it is. A
+  new test file that uses the GPU goes in the list in
+  `tests/fakecuda/run.sh`.
 - Larger checks against references live in the benchmark harness:
   `benchmarks/gpt2_bench.mojo` and `benchmarks/tinygrad/gpt2_bench.py`
   have matching `logits` and `greedy` actions (see
