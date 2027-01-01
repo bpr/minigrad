@@ -57,8 +57,12 @@ Tests import `tests/helpers.mojo`, so they need `-I tests` as well
 
 ## Tech stack
 
-- Mojo 1.3 (stable), managed with pixi. The engine has no other
-  dependencies: no MAX, no Python, no C compiler at run time.
+- Mojo 1.3 (stable), managed with pixi. The engine has one other
+  dependency, and needs no MAX, no Python, no C compiler at run time.
+  That one is `libc` (https://github.com/magmalake/libc.mojo), from Mojo
+  Forge as sources: it declares each C function once, since Mojo rejects a
+  program with two different declarations of one. Call C functions through
+  it, not with `external_call`.
   `minigrad.linalg` uses the dense routines of molina
   (https://github.com/bpr/molina, a sibling checkout at `../molina`),
   the linear algebra split out of MojoDEC. It comes from Mojo Forge as
