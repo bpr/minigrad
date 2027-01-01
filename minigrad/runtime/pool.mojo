@@ -25,8 +25,9 @@ job that has already moved on.
 `MINIGRAD_THREADS` caps the threads, the caller included (1: no pool).
 """
 
+import libc
 from std.atomic import Atomic
-from std.ffi import _get_global, external_call
+from std.ffi import _get_global
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv
 from std.sys import num_physical_cores
@@ -129,24 +130,26 @@ struct _State:
 comptime _StatePtr = Pointer[_State, MutUnsafeUntrackedOrigin]
 
 
-def _addr(ref lock: _Lock) -> Int:
-    return Int(Pointer(to=lock))
+def _ptr(ref lock: _Lock) -> Pointer[_Lock, MutUnsafeUntrackedOrigin]:
+    # SAFETY: the locks are in the `_State`, which is never freed, except for
+    # the thread attributes, which `_pool_init` keeps to their last use.
+    return Pointer[_Lock, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(Pointer(to=lock))
+    )
 
 
 def _lock(s: _StatePtr):
-    _ = external_call["pthread_mutex_lock", Int32](_addr(s[].mutex))
+    _ = libc.pthread_mutex_lock(_ptr(s[].mutex))
 
 
 def _unlock(s: _StatePtr):
-    _ = external_call["pthread_mutex_unlock", Int32](_addr(s[].mutex))
+    _ = libc.pthread_mutex_unlock(_ptr(s[].mutex))
 
 
 def _sleep(s: _StatePtr, ref condition: _Lock):
     """Sleeps until `_wake` is called for `condition`, or for no reason. The
     mutex must be locked, and is again on return."""
-    _ = external_call["pthread_cond_wait", Int32](
-        _addr(condition), _addr(s[].mutex)
-    )
+    _ = libc.pthread_cond_wait(_ptr(condition), _ptr(s[].mutex))
 
 
 def _wake(s: _StatePtr, ref condition: _Lock):
@@ -159,7 +162,7 @@ def _wake(s: _StatePtr, ref condition: _Lock):
     """
     _lock(s)
     _unlock(s)
-    _ = external_call["pthread_cond_broadcast", Int32](_addr(condition))
+    _ = libc.pthread_cond_broadcast(_ptr(condition))
 
 
 def _wait(s: _StatePtr, n: Int64):
@@ -317,12 +320,12 @@ def _run_tasks(s: _StatePtr, gen: Int64) -> Int:
             before = now
 
 
-def _worker(arg: Int) abi("C") -> Int:
+def _worker(arg: libc.ThreadArg) -> libc.ThreadArg:
     """A thread of the pool: runs tasks of one job after another until the
     pool stops."""
     # SAFETY: `_pool_init` passes the address of the `_State`, which is
     # initialized before the thread starts and never freed.
-    var s = _StatePtr(unsafe_from_address=arg)
+    var s = arg.unsafe_bitcast[_State]()
     # The caller is thread 0.
     var me = Atomic[Int32].fetch_add(Pointer(to=s[].started), 1) + 1
     var seen = Atomic[Int32].load(Pointer(to=s[].gen))
@@ -336,11 +339,11 @@ def _worker(arg: Int) abi("C") -> Int:
         var deadline = Int(perf_counter_ns()) + _SPIN_NS
         var g = Atomic[Int32].load(Pointer(to=s[].gen))
         if Atomic[Int32].load(Pointer(to=s[].stop)) != 0:
-            return 0
+            return arg
         while g == seen:
             spins += 1
             if (spins & 255) == 0:
-                _ = external_call["sched_yield", Int32]()
+                _ = libc.sched_yield()
             if (spins & 1023) == 0 and Int(perf_counter_ns()) > deadline:
                 _lock(s)
                 # Before the last look at `gen`, which the caller changes
@@ -354,7 +357,7 @@ def _worker(arg: Int) abi("C") -> Int:
             g = Atomic[Int32].load(Pointer(to=s[].gen))
         seen = g
         if Atomic[Int32].load(Pointer(to=s[].stop)) != 0:
-            return 0
+            return arg
         _ = _run_tasks(s, Int64(g))
 
 
@@ -405,28 +408,25 @@ def _pool_init() -> _Opaque:
         s[].judged.unsafe_offset(t)[] = 0
     s[].best = workers + 1
     s[].tids = unsafe_alloc[UInt64](max(1, workers))
-    _ = external_call["pthread_mutex_init", Int32](_addr(s[].mutex), Int(0))
-    _ = external_call["pthread_cond_init", Int32](_addr(s[].posted), Int(0))
-    _ = external_call["pthread_cond_init", Int32](_addr(s[].finished), Int(0))
-    _ = external_call["pthread_cond_init", Int32](_addr(s[].raised), Int(0))
+    _ = libc.pthread_mutex_init(_ptr(s[].mutex))
+    _ = libc.pthread_cond_init(_ptr(s[].posted))
+    _ = libc.pthread_cond_init(_ptr(s[].finished))
+    _ = libc.pthread_cond_init(_ptr(s[].raised))
     var attr = _Lock(fill=0)
-    _ = external_call["pthread_attr_init", Int32](_addr(attr))
-    _ = external_call["pthread_attr_setstacksize", Int32](
-        _addr(attr), _STACK_BYTES
-    )
-    var entry = _worker
+    _ = libc.pthread_attr_init(_ptr(attr))
+    _ = libc.pthread_attr_setstacksize(_ptr(attr), UInt(_STACK_BYTES))
     var running = 0
     for w in range(workers):
-        var failed = external_call["pthread_create", Int32](
+        var failed = libc.pthread_create(
             s[].tids.unsafe_offset(w),
-            _addr(attr),
-            entry,
-            Int(s),
+            _ptr(attr),
+            _worker,
+            s.unsafe_bitcast[UInt8](),
         )
         if failed != 0:
             break
         running += 1
-    _ = external_call["pthread_attr_destroy", Int32](_addr(attr))
+    _ = libc.pthread_attr_destroy(_ptr(attr))
     _ = attr^  # An address taken as a number does not keep it.
     if running < workers:
         # The system allows no more threads: do with those there are. They do
@@ -449,9 +449,7 @@ def _pool_destroy(p: _Opaque):
         Atomic[Int32].store(Pointer(to=s[].limit), Int32(s[].workers + 2))
         _wake(s, s[].raised)
         for w in range(s[].workers):
-            _ = external_call["pthread_join", Int32](
-                s[].tids.unsafe_offset(w)[], Int(0)
-            )
+            _ = libc.pthread_join(s[].tids.unsafe_offset(w)[])
 
 
 @inline(.always)
